@@ -614,6 +614,15 @@ pub mod ffi {
             bytes: usize,
             stream: DsStream,
         ) -> i32;
+        /// Wave 38A: Queues an asynchronous peer-to-peer copy (`cudaMemcpyPeerAsync`) across GPUs.
+        pub fn ds_cuda_memcpy_peer(
+            dst: *mut c_void,
+            dst_dev: i32,
+            src: *const c_void,
+            src_dev: i32,
+            bytes: usize,
+            stream: DsStream,
+        ) -> i32;
         /// Queues a copy on the default stream, bypassing any capture-visible ordering of the given stream.
         pub fn ds_cuda_memcpy_default(
             dst: *mut c_void,
@@ -1054,6 +1063,78 @@ pub mod ffi {
             index_head_dim: i32,
             rope_dim: i32,
             eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Linear MXFP8 KV norm+RoPE writer (`528` B/tok) for CP4 sequence-parallel KV All-Gather.
+        pub fn ds_kv_norm_rope_linear_mxfp8(
+            kv_src: *const u16,
+            src_stride: i32,
+            kv_norm_w: *const u16,
+            rope_cos_sin: *const f32,
+            pos_ids: *const i32,
+            dst_linear: *mut u8,
+            n_tokens: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Scatters linear `[n_tokens, 528]` MXFP8 window KV into ring `[(start_pos + tok) % ring_cap]`.
+        pub fn ds_prefill_win_kv_scatter_linear_to_ring(
+            src_linear: *const u8,
+            dst_ring: *mut u8,
+            start_pos: i32,
+            n_tokens: i32,
+            ring_cap: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Packs FP4 compressed KV (`288` B) + MXFP4 index K (`68` B) + `12` B pad (`368` B/entry) linearly for CP4 All-Gather.
+        pub fn ds_indexer_append_k_and_rope_latent_fp4_pack_linear(
+            idx_k_raw_f32: *const f32,
+            idx_k_norm_w: *const u16,
+            comp_latent: *const u16,
+            rope_cos_sin: *const f32,
+            pos_ids: *const i32,
+            dst_packed: *mut u8,
+            base_comp_slot: i32,
+            n_tokens: i32,
+            ratio: i32,
+            head_dim: i32,
+            index_head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Scatters packed `368` B/entry FP4 KV rows into paged `index_k_pool` & `compress_kv_pool`.
+        pub fn ds_paged_kv_scatter_packed_fp4(
+            src_packed: *const u8,
+            index_k_pool: *mut u8,
+            compress_kv_pool: *mut u8,
+            page_table: *const i32,
+            max_pages: i32,
+            slot: i32,
+            base_comp_slot: i32,
+            n_comp: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Packs one odd-end `ratio==2` dangling-even compressor state pair (`4096` B) for CP4 sync.
+        pub fn ds_comp_state_pack_dangling_pair(
+            comp_kv_state: *const f32,
+            comp_sc_state: *const f32,
+            dst_4k: *mut u8,
+            slot: i32,
+            pair_ring: i32,
+            head_dim: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Scatters one `4096` B dangling-even compressor state pair into `comp_{kv,sc}_state`.
+        pub fn ds_comp_state_scatter_dangling_pair(
+            src_4k: *const u8,
+            comp_kv_state: *mut f32,
+            comp_sc_state: *mut f32,
+            slot: i32,
+            pair_ring: i32,
+            head_dim: i32,
             stream: DsStream,
         ) -> i32;
         /// Wave 25: In-place 1-warp/tok RoPE shift of ONLY the 64 RoPE dims in paged FP4 KV pools.
@@ -1969,6 +2050,92 @@ pub mod ffi {
         ) -> i32;
         /// Records this device's max local routed experts per layer (including Wave 23C replicas) for `sm120_ep_max_tiles`.
         pub fn ds_moe_set_ep_max_local_experts(max_local_experts: i32);
+        /// Wave 38B: Returns `SAGE_PREFILL_NVFP4_ACT` mode (`0` W4A8, `1` W13 NVFP4, `2` W4A4-MX default).
+        pub fn ds_moe_prefill_nvfp4_act_mode() -> i32;
+        /// Wave 38B: Quantize local BF16 activations + pack router indices/weights into compact NVFP4+route rows (`2928` B/tok).
+        pub fn ds_moe_pack_bf16_to_nvfp4_routes(
+            a_bf16: *const u16,
+            moe_indices: *const i32,
+            moe_weights: *const f32,
+            packed_dst: *mut u8,
+            m: i32,
+            hidden_dim: i32,
+            topk: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Unpack gathered NVFP4+route rows into internal `(a_fp4, a_sf)` + `moe_indices`/`moe_weights`.
+        pub fn ds_moe_unpack_nvfp4_routes(
+            packed_src: *const u8,
+            moe_indices_dst: *mut i32,
+            moe_weights_dst: *mut f32,
+            m: i32,
+            hidden_dim: i32,
+            topk: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Explicit `nvf4_mode` + `prequant_nvfp4` pre-quantized SM120 routed MoE W13+SwiGLU.
+        pub fn ds_moe_prefill_mxfp4_w13_prequant_mode(
+            experts: *const DsMxfp4ExpertPtrs,
+            moe_indices: *const i32,
+            moe_weights: *const f32,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            nvf4_mode: i32,
+            prequant_nvfp4: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Returns exact `signals_per_tile` used by `ds_moe_prefill_mxfp4_w2_tiled_signal_prequant_mode`.
+        pub fn ds_moe_w2_tiled_signals_per_tile_mode(
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            n_slices: i32,
+            nvf4_mode: i32,
+        ) -> i32;
+        /// Wave 38B: Explicit `nvf4_mode` tile-signaled SM120 routed MoE W2 (overlapped with Q8 Ring RS).
+        pub fn ds_moe_prefill_mxfp4_w2_tiled_signal_prequant_mode(
+            experts: *const DsMxfp4ExpertPtrs,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            w2_ctrl: *mut u32,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            n_slices: i32,
+            nvf4_mode: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Explicit `nvf4_mode` general-M prefill MoE forward (prefill-only W4A4-MX without touching decode).
+        pub fn ds_moe_prefill_mxfp4_forward_mode(
+            a_bf16: *const u16,
+            experts: *const DsMxfp4ExpertPtrs,
+            hbm_mask: *const u64,
+            moe_indices: *const i32,
+            moe_weights: *const f32,
+            a_f16_ws: *mut u16,
+            w13_bf16_ws: *mut u16,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            group_ws: *mut i32,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            nvf4_mode: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Quantize local BF16 activations + pack router indices/weights into compact MXFP8+route rows for Ring AG.
         pub fn ds_moe_pack_bf16_to_mxfp8_routes(
             a_bf16: *const u16,

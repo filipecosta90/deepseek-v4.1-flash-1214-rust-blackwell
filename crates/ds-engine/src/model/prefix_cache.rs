@@ -1062,33 +1062,7 @@ impl Gb300ModelRunner {
                     }
                 }
             }
-            for (&pos_i, &slot_i) in per_rank_pos[0].iter().zip(per_rank_slots[0].iter()) {
-                let pos = usize::try_from(pos_i).expect("checked non-negative");
-                let slot = usize::try_from(slot_i).expect("checked non-negative");
-                for src in 0..self.scratch.paged_kv.len() {
-                    let ratio = if src < 3 { 2 } else { 1 };
-                    if !(pos + 1).is_multiple_of(ratio) {
-                        continue;
-                    }
-                    let comp_slot = pos / ratio;
-                    if comp_slot >= self.scratch.compress_max_lens[src] {
-                        continue;
-                    }
-                    let lp = comp_slot >> KV_PAGE_SHIFT;
-                    let copy_entries = if (comp_slot & KV_PAGE_MASK) == 0 {
-                        0
-                    } else {
-                        KV_PAGE_SIZE
-                    };
-                    while !self.scratch.paged_kv[src].ensure_writable_page(slot, lp, copy_entries, &self.stream) {
-                        if !self.evict_one_prefix_snapshot() {
-                            anyhow::bail!(
-                                "paged KV pool exhausted for src={src} slot={slot} logical_page={lp}"
-                            );
-                        }
-                    }
-                }
-            }
+            self.ensure_local_kv_pages_writable_batch(&per_rank_pos[0], &per_rank_slots[0])?;
             if let Some(ref pool) = self.ep_pool {
                 for r in 1..ep_n {
                     if dispatched[r] {
@@ -1098,7 +1072,29 @@ impl Gb300ModelRunner {
             }
             return Ok(());
         }
-        for (&pos_i, &slot_i) in pos_ids.iter().zip(seq_slots.iter()) {
+        self.ensure_local_kv_pages_writable_batch(pos_ids, seq_slots)?;
+        if let Some(ref mut pool) = self.ep_pool {
+            let pos_vec = pos_ids.to_vec();
+            let slot_vec = seq_slots.to_vec();
+            pool.run_sync(|_| super::ep_mesh::EpCommand::KvEnsureWritableBatch {
+                pos_ids: pos_vec.clone(),
+                seq_slots: slot_vec.clone(),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Ensures writable KV pages on THIS rank's local slot indices (`local_slots`) without
+    /// remapping through `dp_slot_owner` or dispatching to `ep_pool`.
+    pub(super) fn ensure_local_kv_pages_writable_batch(
+        &mut self,
+        pos_ids: &[i32],
+        local_slots: &[i32],
+    ) -> Result<()> {
+        if self.scratch.paged_kv.is_empty() {
+            return Ok(());
+        }
+        for (&pos_i, &slot_i) in pos_ids.iter().zip(local_slots.iter()) {
             if pos_i < 0 || slot_i < 0 {
                 continue;
             }
@@ -1127,14 +1123,6 @@ impl Gb300ModelRunner {
                     }
                 }
             }
-        }
-        if let Some(ref mut pool) = self.ep_pool {
-            let pos_vec = pos_ids.to_vec();
-            let slot_vec = seq_slots.to_vec();
-            pool.run_sync(|_| super::ep_mesh::EpCommand::KvEnsureWritableBatch {
-                pos_ids: pos_vec.clone(),
-                seq_slots: slot_vec.clone(),
-            })?;
         }
         Ok(())
     }
@@ -1237,6 +1225,7 @@ impl Gb300ModelRunner {
     #[inline]
     pub fn release_idle_slot_kv_if_held(&mut self, seq_slot: usize) {
         if self.dp_attn_enabled && self.ep_rank == 0 {
+            self.release_narrow_mirror_for_slot(seq_slot);
             let (owner, _) = self.dp_slot_owner(seq_slot);
             if owner > 0 {
                 self.reset_slot_prefix_blocks(seq_slot);
@@ -1287,6 +1276,7 @@ impl Gb300ModelRunner {
     /// Propagates worker-rank dispatch errors in `DP=N` mode.
     pub fn set_slot_dec_min_win_pos(&mut self, seq_slot: usize, pos: usize) -> Result<()> {
         if self.dp_attn_enabled && self.ep_rank == 0 {
+            self.release_narrow_mirror_for_slot(seq_slot);
             let (owner, local_slot) = self.dp_slot_owner(seq_slot);
             if owner > 0 {
                 if let Some(ref mut pool) = self.ep_pool {
@@ -1350,6 +1340,7 @@ impl Gb300ModelRunner {
     #[inline]
     pub fn reset_slot_prefix_blocks(&mut self, seq_slot: usize) {
         if self.dp_attn_enabled && self.ep_rank == 0 {
+            self.release_narrow_mirror_for_slot(seq_slot);
             let (owner, local_slot) = self.dp_slot_owner(seq_slot);
             if owner > 0 {
                 if let Some(ref mut pool) = self.ep_pool {
@@ -1868,6 +1859,15 @@ impl Gb300ModelRunner {
         if self.ep_rank != 0 {
             return self.restore_prefix_snapshots_local_batch(items);
         }
+        let mut to_release = Vec::new();
+        for &(seq_slot, _, _) in items {
+            if let Some(ms) = self.narrow_mirrors.release(seq_slot) {
+                to_release.push(ms);
+            }
+        }
+        if !to_release.is_empty() {
+            self.release_narrow_mirrors_all_ranks(&to_release);
+        }
         // Flush any Rank-0 pending prefix save once so `hot_l2` is immediately visible to all ranks.
         if !self.is_probe_mode {
             let _ = self.flush_pending_prefix_save()?;
@@ -2066,6 +2066,7 @@ impl Gb300ModelRunner {
             return Ok(None);
         }
         if self.dp_attn_enabled && self.ep_rank == 0 {
+            self.release_narrow_mirror_for_slot(seq_slot);
             // Flush any Rank-0 pending prefix save first so `hot_l2` is immediately visible to workers!
             if !self.is_probe_mode {
                 let _ = self.flush_pending_prefix_save()?;
@@ -3268,6 +3269,7 @@ impl Gb300ModelRunner {
         jump: super::cacheslide::CacheSlidePendingJump,
     ) -> Result<()> {
         if self.dp_attn_enabled && self.ep_rank == 0 {
+            self.release_narrow_mirror_for_slot(seq_slot);
             let (owner, local_slot) = self.dp_slot_owner(seq_slot);
             if owner > 0 {
                 if let Some(ref mut pool) = self.ep_pool {

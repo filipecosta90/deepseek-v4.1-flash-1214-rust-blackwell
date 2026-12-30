@@ -108,6 +108,18 @@ int ds_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes, ds_stream_t str
         cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream)));
 }
 
+int ds_cuda_memcpy_peer(
+    void* dst,
+    int dst_dev,
+    const void* src,
+    int src_dev,
+    size_t bytes,
+    ds_stream_t stream) {
+    if (bytes == 0) return 0;
+    return static_cast<int>(cudaMemcpyPeerAsync(
+        dst, dst_dev, src, src_dev, bytes, static_cast<cudaStream_t>(stream)));
+}
+
 int ds_cuda_memcpy_default(void* dst, const void* src, size_t bytes, ds_stream_t stream) {
     return static_cast<int>(
         cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, static_cast<cudaStream_t>(stream)));
@@ -2774,6 +2786,101 @@ __global__ void kv_norm_rope_scatter_strided_mxfp8_kernel(
     ds_pdl_trigger();
 }
 
+// Wave 38: CP4 linear SWA KV writer — bit-exact to `kv_norm_rope_scatter_strided_mxfp8_kernel`,
+// writing compact contiguous 528-byte rows `dst_linear[tok * 528]` for P2P AllGather.
+__global__ void kv_norm_rope_linear_mxfp8_kernel(
+    const uint16_t* __restrict__ kv_src,
+    int src_stride,
+    const uint16_t* __restrict__ kv_norm_w,
+    const float* __restrict__ rope_cos_sin,
+    const int32_t* __restrict__ pos_ids,
+    uint8_t* __restrict__ dst_linear,
+    int head_dim,
+    int rope_dim,
+    float eps) {
+    int tok = blockIdx.x;
+    int tid = threadIdx.x;
+    int dim2 = head_dim >> 1;
+    const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(
+        kv_src + static_cast<size_t>(tok) * src_stride);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(kv_norm_w);
+    ds_pdl_wait();
+
+    float2 x = (tid < dim2) ? __bfloat1622float2(s2[tid]) : make_float2(0.0f, 0.0f);
+    float sq = x.x * x.x + x.y * x.y;
+
+    __shared__ float s_warp[8];
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    sq = warp_reduce_sum(sq);
+    if (lane == 0) s_warp[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? s_warp[lane] : 0.0f;
+        tot = warp_reduce_sum(tot);
+        if (lane == 0) s_warp[0] = rsqrtf(tot / static_cast<float>(head_dim) + eps);
+    }
+    __syncthreads();
+
+    if (tid < dim2) {
+        float inv_rms = s_warp[0];
+        float2 wf = __bfloat1622float2(w2[tid]);
+        __nv_bfloat162 normed = __floats2bfloat162_rn(x.x * inv_rms * wf.x, x.y * inv_rms * wf.y);
+        int pos = pos_ids[tok];
+        int rope_start_pair = (head_dim - rope_dim) >> 1;
+        if (tid >= rope_start_pair) {
+            int pair = tid - rope_start_pair;
+            const float* cs = rope_cos_sin + static_cast<size_t>(pos) * rope_dim;
+            float c = cs[pair * 2];
+            float s = cs[pair * 2 + 1];
+            float2 nf = __bfloat1622float2(normed);
+            normed = __floats2bfloat162_rn(nf.x * c - nf.y * s, nf.x * s + nf.y * c);
+        }
+        float2 vf = __bfloat1622float2(normed);
+        float amax = fmaxf(fabsf(vf.x), fabsf(vf.y));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 8));
+        uint8_t sf = ds_f32_to_ue8m0_ceil(amax * (1.0f / 448.0f));
+        float inv_sf = ds_ue8m0_inv_f32(sf);
+        uint8_t q0 = ds_f32_to_fp8_e4m3(vf.x * inv_sf);
+        uint8_t q1 = ds_f32_to_fp8_e4m3(vf.y * inv_sf);
+        uint16_t q2 = static_cast<uint16_t>(q0) | (static_cast<uint16_t>(q1) << 8);
+        size_t row_bytes = static_cast<size_t>(head_dim + (head_dim >> 5));
+        uint8_t* dst = dst_linear + static_cast<size_t>(tok) * row_bytes;
+        reinterpret_cast<uint16_t*>(dst)[tid] = q2;
+        if ((tid & 15) == 0) {
+            dst[head_dim + (tid >> 4)] = sf;
+        }
+    }
+    ds_pdl_trigger();
+}
+
+// Wave 38: CP4 vectorized linear-to-ring scatter (528 B/tok = 33 x uint4, 1 warp/token, 8 warps/CTA).
+__global__ void __launch_bounds__(256, 6) prefill_win_kv_scatter_linear_to_ring_kernel(
+    const uint8_t* __restrict__ src_linear,
+    uint8_t* __restrict__ dst_ring,
+    int start_pos,
+    int skip,
+    int count,
+    int ring_cap) {
+    int i = (static_cast<int>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (i >= count) return;
+    int lane = threadIdx.x & 31;
+    int tok = skip + i;
+    int pos = start_pos + tok;
+    int dst_slot = pos % ring_cap;
+    constexpr int VEC16 = DS_WIN_KV_BYTES >> 4; // 33 x 16 B = 528 B
+    const uint4* s4 = reinterpret_cast<const uint4*>(
+        src_linear + static_cast<size_t>(tok) * DS_WIN_KV_BYTES);
+    uint4* d4 = reinterpret_cast<uint4*>(
+        dst_ring + static_cast<size_t>(dst_slot) * DS_WIN_KV_BYTES);
+    for (int j = lane; j < VEC16; j += 32) {
+        d4[j] = __ldg(s4 + j);
+    }
+}
+
 __global__ void kv_norm_rope_scatter_multi_layer_mxfp8_kernel(
     const uint16_t* __restrict__ src_kv,
     const uint16_t* __restrict__ kv_norm_w_all,
@@ -2946,6 +3053,71 @@ __global__ void compressor_pool_norm_bf16_kernel(
         float2 wf = __bfloat1622float2(w2[tid]);
         reinterpret_cast<__nv_bfloat162*>(out_latent_bf16 + static_cast<size_t>(tok) * head_dim)[tid] =
             __floats2bfloat162_rn(kv_val.x * inv_rms * wf.x, kv_val.y * inv_rms * wf.y);
+    }
+}
+
+// Wave 38: CP4 odd-end ratio==2 dangling-even compressor state pack/scatter (4096 B = 512 F32 kv + 512 F32 sc).
+__global__ void comp_state_pack_dangling_pair_kernel(
+    const float* __restrict__ comp_kv_state,
+    const float* __restrict__ comp_sc_state,
+    uint8_t* __restrict__ dst_4k,
+    int slot,
+    int pair_ring,
+    int head_dim) {
+    size_t state_off =
+        (static_cast<size_t>(slot) * COMP_STATE_RING + (pair_ring & (COMP_STATE_RING - 1)))
+        * head_dim;
+    const float* src_kv = comp_kv_state + state_off;
+    const float* src_sc = comp_sc_state + state_off;
+    float* dst_kv = reinterpret_cast<float*>(dst_4k);
+    float* dst_sc = dst_kv + head_dim;
+    if ((head_dim & 3) == 0) {
+        int dim4 = head_dim >> 2;
+        const float4* sk4 = reinterpret_cast<const float4*>(src_kv);
+        const float4* ss4 = reinterpret_cast<const float4*>(src_sc);
+        float4* dk4 = reinterpret_cast<float4*>(dst_kv);
+        float4* ds4 = reinterpret_cast<float4*>(dst_sc);
+        for (int i = threadIdx.x; i < dim4; i += blockDim.x) {
+            dk4[i] = sk4[i];
+            ds4[i] = ss4[i];
+        }
+    } else {
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+            dst_kv[i] = src_kv[i];
+            dst_sc[i] = src_sc[i];
+        }
+    }
+}
+
+__global__ void comp_state_scatter_dangling_pair_kernel(
+    const uint8_t* __restrict__ src_4k,
+    float* __restrict__ comp_kv_state,
+    float* __restrict__ comp_sc_state,
+    int slot,
+    int pair_ring,
+    int head_dim) {
+    size_t state_off =
+        (static_cast<size_t>(slot) * COMP_STATE_RING + (pair_ring & (COMP_STATE_RING - 1)))
+        * head_dim;
+    const float* src_kv = reinterpret_cast<const float*>(src_4k);
+    const float* src_sc = src_kv + head_dim;
+    float* dst_kv = comp_kv_state + state_off;
+    float* dst_sc = comp_sc_state + state_off;
+    if ((head_dim & 3) == 0) {
+        int dim4 = head_dim >> 2;
+        const float4* sk4 = reinterpret_cast<const float4*>(src_kv);
+        const float4* ss4 = reinterpret_cast<const float4*>(src_sc);
+        float4* dk4 = reinterpret_cast<float4*>(dst_kv);
+        float4* ds4 = reinterpret_cast<float4*>(dst_sc);
+        for (int i = threadIdx.x; i < dim4; i += blockDim.x) {
+            dk4[i] = sk4[i];
+            ds4[i] = ss4[i];
+        }
+    } else {
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+            dst_kv[i] = src_kv[i];
+            dst_sc[i] = src_sc[i];
+        }
     }
 }
 
@@ -3152,6 +3324,143 @@ __global__ void indexer_append_k_and_rope_latent_fp4_kernel(
         if ((tid & 7) == 0) {
             cdst[256 + (tid >> 3)] = sf;
         }
+    }
+}
+
+// Wave 38: CP4 compact 16B-aligned packed FP4 KV row (288 B compress_kv + 68 B index_k + 12 B zero pad = 368 B).
+static constexpr int DS_PACKED_FP4_KV_BYTES = 368;
+
+__global__ void indexer_append_k_and_rope_latent_fp4_pack_linear_kernel(
+    const float* __restrict__ idx_k_raw_f32,
+    const uint16_t* __restrict__ idx_k_norm_w,
+    const uint16_t* __restrict__ comp_latent,
+    const float* __restrict__ rope_cos_sin,
+    const int32_t* __restrict__ pos_ids,
+    uint8_t* __restrict__ dst_packed,
+    int base_comp_slot,
+    int ratio,
+    int head_dim,
+    int index_head_dim,
+    int rope_dim,
+    float eps) {
+    int tok = blockIdx.x;
+    int tid = threadIdx.x; // 0..255
+    int pos = pos_ids[tok];
+    if (((pos + 1) % ratio) != 0) return;
+
+    int comp_slot = pos / ratio;
+    int out_idx = comp_slot - base_comp_slot;
+    if (out_idx < 0) return;
+    int group_pos = pos + 1 - ratio;
+    const float* cs = rope_cos_sin + static_cast<size_t>(group_pos) * rope_dim;
+    uint8_t* row = dst_packed + static_cast<size_t>(out_idx) * DS_PACKED_FP4_KV_BYTES;
+
+    // 1. Index K: 128 dims = 64 pairs (threads 0..63, warps 0..1) -> MXFP4 per-32 (68 B at row[288..356))
+    int kdim2 = index_head_dim >> 1; // 64
+    __shared__ float s_kw[2];
+    float2 kv = (tid < kdim2)
+        ? reinterpret_cast<const float2*>(idx_k_raw_f32 + static_cast<size_t>(tok) * index_head_dim)[tid]
+        : make_float2(0.0f, 0.0f);
+    if (tid < 64) {
+        __nv_bfloat162 kb = __floats2bfloat162_rn(kv.x, kv.y);
+        kv = __bfloat1622float2(kb);
+        float ksq = kv.x * kv.x + kv.y * kv.y;
+        ksq = warp_reduce_sum(ksq);
+        if ((tid & 31) == 0) s_kw[tid >> 5] = ksq;
+    }
+    __syncthreads();
+    if (tid < kdim2) {
+        float inv_rms = rsqrtf((s_kw[0] + s_kw[1]) / static_cast<float>(index_head_dim) + eps);
+        const __nv_bfloat162* kw2 = reinterpret_cast<const __nv_bfloat162*>(idx_k_norm_w);
+        float2 wf = __bfloat1622float2(kw2[tid]);
+        __nv_bfloat162 kn = __floats2bfloat162_rn(kv.x * inv_rms * wf.x, kv.y * inv_rms * wf.y);
+        int k_rope_start = (index_head_dim - rope_dim) >> 1; // 32
+        if (tid >= k_rope_start) {
+            int pair = tid - k_rope_start;
+            float c = cs[pair * 2], s = cs[pair * 2 + 1];
+            float2 nf = __bfloat1622float2(kn);
+            kn = __floats2bfloat162_rn(nf.x * c - nf.y * s, nf.x * s + nf.y * c);
+        }
+        float2 kf = __bfloat1622float2(kn);
+        float amax = fmaxf(fabsf(kf.x), fabsf(kf.y));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 8));
+        uint8_t sf = ds_f32_to_ue8m0_ceil(amax * (1.0f / 6.0f));
+        float inv_sf = ds_ue8m0_inv_f32(sf);
+        uint8_t* kdst = row + DS_COMP_KV_BYTES;
+        kdst[tid] = ds_f32x2_to_fp4x2(kf.x * inv_sf, kf.y * inv_sf);
+        if ((tid & 15) == 0) {
+            kdst[64 + (tid >> 4)] = sf;
+        }
+    }
+
+    // 2. Compressed KV latent: 512 dims = 256 pairs (threads 0..255) -> FP4 per-16 e4m3 (288 B at row[0..288))
+    int hdim2 = head_dim >> 1;
+    if (tid < hdim2) {
+        __nv_bfloat162 lv = reinterpret_cast<const __nv_bfloat162*>(
+            comp_latent + static_cast<size_t>(tok) * head_dim)[tid];
+        int l_rope_start = (head_dim - rope_dim) >> 1; // 224
+        if (tid >= l_rope_start) {
+            int pair = tid - l_rope_start;
+            float c = cs[pair * 2], s = cs[pair * 2 + 1];
+            float2 lf = __bfloat1622float2(lv);
+            lv = __floats2bfloat162_rn(lf.x * c - lf.y * s, lf.x * s + lf.y * c);
+        }
+        float2 lf = __bfloat1622float2(lv);
+        float amax = fmaxf(fabsf(lf.x), fabsf(lf.y));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+        float sf_raw = fminf(fmaxf(amax * (1.0f / 6.0f), 1.0f / 512.0f), 448.0f);
+        uint8_t sf = ds_f32_to_fp8_e4m3(sf_raw);
+        float inv_sf = 1.0f / ds_fp8_e4m3_to_f32(sf);
+        uint8_t* cdst = row;
+        cdst[tid] = ds_f32x2_to_fp4x2(lf.x * inv_sf, lf.y * inv_sf);
+        if ((tid & 7) == 0) {
+            cdst[256 + (tid >> 3)] = sf;
+        }
+    }
+
+    // 3. Zero-pad trailing 12 bytes [356..368) for 16-byte row alignment.
+    if (tid < 3) {
+        reinterpret_cast<uint32_t*>(row + DS_COMP_KV_BYTES + DS_INDEX_K_BYTES)[tid] = 0u;
+    }
+}
+
+// Wave 38: CP4 scatter of packed 368-byte FP4 KV rows into paged compress_kv_pool (288 B) + index_k_pool (68 B).
+// 1 warp per compressed slot (8 warps = 256 threads/CTA).
+__global__ void __launch_bounds__(256, 6) paged_kv_scatter_packed_fp4_kernel(
+    const uint8_t* __restrict__ src_packed,
+    uint8_t* __restrict__ index_k_pool,
+    uint8_t* __restrict__ compress_kv_pool,
+    const int32_t* __restrict__ page_table,
+    int max_pages,
+    int slot,
+    int base_comp_slot,
+    int n_comp) {
+    int i = (static_cast<int>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (i >= n_comp) return;
+    int lane = threadIdx.x & 31;
+    int comp_slot = base_comp_slot + i;
+    int phys_page = __ldg(
+        page_table + static_cast<size_t>(slot) * max_pages + (comp_slot >> DS_KV_PAGE_SHIFT));
+    if (phys_page < 0) return;
+    size_t phys_idx =
+        (static_cast<size_t>(phys_page) << DS_KV_PAGE_SHIFT) + (comp_slot & DS_KV_PAGE_MASK);
+
+    const uint8_t* src_row = src_packed + static_cast<size_t>(i) * DS_PACKED_FP4_KV_BYTES;
+    if (compress_kv_pool != nullptr && lane < 18) {
+        uint8_t* dst_c = compress_kv_pool + phys_idx * DS_COMP_KV_BYTES;
+        reinterpret_cast<uint4*>(dst_c)[lane] =
+            __ldg(reinterpret_cast<const uint4*>(src_row) + lane);
+    }
+    if (index_k_pool != nullptr && lane < 17) {
+        const uint8_t* src_k = src_row + DS_COMP_KV_BYTES;
+        uint8_t* dst_k = index_k_pool + phys_idx * DS_INDEX_K_BYTES;
+        reinterpret_cast<uint32_t*>(dst_k)[lane] =
+            __ldg(reinterpret_cast<const uint32_t*>(src_k) + lane);
     }
 }
 
@@ -8265,6 +8574,41 @@ int ds_kv_norm_rope_scatter_strided_mxfp8(
         window_size, head_dim, rope_dim, eps));
 }
 
+int ds_kv_norm_rope_linear_mxfp8(
+    const uint16_t* kv_src,
+    int src_stride,
+    const uint16_t* kv_norm_w,
+    const float* rope_cos_sin,
+    const int32_t* pos_ids,
+    uint8_t* dst_linear,
+    int n_tokens,
+    int head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream) {
+    if (n_tokens <= 0) return 0;
+    return static_cast<int>(ds_launch_pdl(
+        kv_norm_rope_linear_mxfp8_kernel, n_tokens, 256, 0, static_cast<cudaStream_t>(stream),
+        kv_src, src_stride, kv_norm_w, rope_cos_sin, pos_ids, dst_linear,
+        head_dim, rope_dim, eps));
+}
+
+int ds_prefill_win_kv_scatter_linear_to_ring(
+    const uint8_t* src_linear,
+    uint8_t* dst_ring,
+    int start_pos,
+    int n_tokens,
+    int ring_cap,
+    ds_stream_t stream) {
+    if (n_tokens <= 0 || ring_cap <= 0) return 0;
+    int skip = (n_tokens > ring_cap) ? (n_tokens - ring_cap) : 0;
+    int count = n_tokens - skip;
+    int grid_x = (count + 7) >> 3; // 8 warps/CTA, 1 warp/token
+    prefill_win_kv_scatter_linear_to_ring_kernel<<<grid_x, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        src_linear, dst_ring, start_pos, skip, count, ring_cap);
+    return static_cast<int>(cudaGetLastError());
+}
+
 int ds_kv_norm_rope_scatter_multi_layer_mxfp8(
     const uint16_t* src_kv,
     const uint16_t* kv_norm_w_all,
@@ -8493,6 +8837,76 @@ int ds_indexer_append_k_and_rope_latent_fp4_paged(
         idx_k_raw_f32, idx_k_norm_w, comp_latent, cos_sin, pos_ids, seq_slots,
         index_k_pool, compress_kv_pool, page_table, max_pages, max_comp_len, compress_ratio,
         head_dim, index_head_dim, rope_dim, eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_indexer_append_k_and_rope_latent_fp4_pack_linear(
+    const float* idx_k_raw_f32,
+    const uint16_t* idx_k_norm_w,
+    const uint16_t* comp_latent,
+    const float* rope_cos_sin,
+    const int32_t* pos_ids,
+    uint8_t* dst_packed,
+    int base_comp_slot,
+    int n_tokens,
+    int ratio,
+    int head_dim,
+    int index_head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream) {
+    if (n_tokens <= 0 || ratio <= 0) return 0;
+    indexer_append_k_and_rope_latent_fp4_pack_linear_kernel<<<
+        n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        idx_k_raw_f32, idx_k_norm_w, comp_latent, rope_cos_sin, pos_ids, dst_packed,
+        base_comp_slot, ratio, head_dim, index_head_dim, rope_dim, eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_paged_kv_scatter_packed_fp4(
+    const uint8_t* src_packed,
+    uint8_t* index_k_pool,
+    uint8_t* compress_kv_pool,
+    const int32_t* page_table,
+    int max_pages,
+    int slot,
+    int base_comp_slot,
+    int n_comp,
+    ds_stream_t stream) {
+    if (n_comp <= 0 || page_table == nullptr) return 0;
+    if (compress_kv_pool == nullptr && index_k_pool == nullptr) return 0;
+    int grid_x = (n_comp + 7) >> 3; // 8 warps/CTA, 1 warp/compressed-slot
+    paged_kv_scatter_packed_fp4_kernel<<<grid_x, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        src_packed, index_k_pool, compress_kv_pool, page_table, max_pages,
+        slot, base_comp_slot, n_comp);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_comp_state_pack_dangling_pair(
+    const float* comp_kv_state,
+    const float* comp_sc_state,
+    uint8_t* dst_4k,
+    int slot,
+    int pair_ring,
+    int head_dim,
+    ds_stream_t stream) {
+    if (head_dim <= 0) return 0;
+    comp_state_pack_dangling_pair_kernel<<<1, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        comp_kv_state, comp_sc_state, dst_4k, slot, pair_ring, head_dim);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_comp_state_scatter_dangling_pair(
+    const uint8_t* src_4k,
+    float* comp_kv_state,
+    float* comp_sc_state,
+    int slot,
+    int pair_ring,
+    int head_dim,
+    ds_stream_t stream) {
+    if (head_dim <= 0) return 0;
+    comp_state_scatter_dangling_pair_kernel<<<1, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        src_4k, comp_kv_state, comp_sc_state, slot, pair_ring, head_dim);
     return static_cast<int>(cudaGetLastError());
 }
 

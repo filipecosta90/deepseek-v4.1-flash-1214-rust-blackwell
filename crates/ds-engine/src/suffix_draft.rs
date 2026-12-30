@@ -33,6 +33,27 @@ pub const SAM_MAX_STATES: usize = 65_536;
 /// Maximum stochastic `SA-16` proposal length (`16` continuation tokens).
 pub const SA16_STOCH_MAX_K: usize = 16;
 
+/// Sentinel token inserted between ingested segments in [`FleetCorpusSa`] so matches
+/// and continuations never bridge across distinct completed requests.
+pub const FLEET_CORPUS_SEPARATOR: u32 = u32::MAX;
+
+/// Default maximum sliding-window token capacity of [`FleetCorpusSa`] (`131,072` tokens).
+pub const DEFAULT_FLEET_CORPUS_MAX_TOKENS: usize = 131_072;
+
+/// Local match length below which [`SuffixDrafter::propose_for_temperature_with_corpus`]
+/// probes the subordinate [`FleetCorpusSa`] fallback.
+pub const FLEET_FALLBACK_MATCH_LEN: usize = 5;
+
+/// Minimum exact suffix match length required for a [`FleetCorpusSa`] fallback proposal.
+pub const FLEET_MIN_MATCH_LEN: usize = 4;
+
+/// Minimum number of valid (non-sentinel) tokens required before ingesting a completed
+/// generation into [`FleetCorpusSa`].
+pub const FLEET_MIN_INGEST_TOKENS: usize = 16;
+
+/// Maximum number of trailing tokens ingested from a single completed generation.
+pub const FLEET_MAX_SINGLE_INGEST_TOKENS: usize = 2_048;
+
 /// Sentinel for absent state / edge indices in [`Sa16Automaton`].
 const SAM_NONE: u32 = u32::MAX;
 
@@ -46,6 +67,22 @@ pub fn sa16_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("SAGE_SA16").ok().is_none_or(|v| {
+            let trimmed = v.trim();
+            !(trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("no"))
+        })
+    })
+}
+
+/// Returns `true` when tenant-scoped cross-request [`FleetCorpusSa`] fallback drafting is
+/// enabled. Controlled by `SAGE_FLEET_CORPUS` (default: ON unless `"0"` / `"false"`).
+#[must_use]
+pub fn fleet_corpus_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_FLEET_CORPUS").ok().is_none_or(|v| {
             let trimmed = v.trim();
             !(trimmed == "0"
                 || trimmed.eq_ignore_ascii_case("false")
@@ -89,9 +126,10 @@ struct SamEdge {
 
 /// Bounded Online Causal Suffix Automaton (`SA-16`).
 ///
-/// Maintains exact longest-suffix matching over a rolling `<= 32,768`-token window with
-/// `<= 65,536` states (`0` bytes GPU VRAM, `O(1)` amortized `push`, strictly causal — only
-/// observes prompt + committed tokens up to step `t` and never peeks future tokens).
+/// Maintains exact longest-suffix matching over a rolling `<= window_cap`-token window (default
+/// `32,768`) with `<= max_states` states (default `65,536`, `0` bytes GPU VRAM, `O(1)` amortized
+/// `push`, strictly causal — only observes prompt + committed tokens up to step `t` and never
+/// peeks future tokens).
 #[derive(Debug, Clone)]
 pub struct Sa16Automaton {
     window: Vec<u32>,
@@ -101,6 +139,9 @@ pub struct Sa16Automaton {
     overflow_edges: HashMap<(u32, u32), u32>,
     last: u32,
     pending_link_update: Option<(u32, u32)>,
+    window_cap: usize,
+    max_states: usize,
+    compactions: usize,
 }
 
 impl Default for Sa16Automaton {
@@ -110,9 +151,19 @@ impl Default for Sa16Automaton {
 }
 
 impl Sa16Automaton {
-    /// Create an empty online causal suffix automaton (root state only).
+    /// Create an empty online causal suffix automaton with the default `32,768`-token window
+    /// and `65,536`-state cap (root state only).
     #[must_use]
     pub fn new() -> Self {
+        Self::with_window_cap(SAM_WINDOW_CAP)
+    }
+
+    /// Create an empty online causal suffix automaton parameterized to `cap` window tokens
+    /// and `max_states = (cap * 2).max(128)` states.
+    #[must_use]
+    pub fn with_window_cap(cap: usize) -> Self {
+        let window_cap = cap.max(1);
+        let max_states = window_cap.saturating_mul(2).max(128);
         let mut states = Vec::with_capacity(64);
         states.push(SamState {
             len: 0,
@@ -129,6 +180,9 @@ impl Sa16Automaton {
             overflow_edges: HashMap::new(),
             last: 0,
             pending_link_update: None,
+            window_cap,
+            max_states,
+            compactions: 0,
         }
     }
 
@@ -150,18 +204,39 @@ impl Sa16Automaton {
         self.pending_link_update = None;
     }
 
-    /// Current number of automaton states (strictly `<= SAM_MAX_STATES = 65,536`).
+    /// Current number of automaton states (strictly `<= self.max_states()`).
     #[inline]
     #[must_use]
     pub fn state_count(&self) -> usize {
         self.states.len()
     }
 
-    /// Current number of tokens in the causal sliding window (`<= SAM_WINDOW_CAP = 32,768`).
+    /// Current number of tokens in the causal sliding window (`<= self.window_cap()`).
     #[inline]
     #[must_use]
     pub fn window_len(&self) -> usize {
         self.window.len()
+    }
+
+    /// Configured sliding-window token capacity.
+    #[inline]
+    #[must_use]
+    pub const fn window_cap(&self) -> usize {
+        self.window_cap
+    }
+
+    /// Configured maximum number of automaton states (`(window_cap * 2).max(128)`).
+    #[inline]
+    #[must_use]
+    pub const fn max_states(&self) -> usize {
+        self.max_states
+    }
+
+    /// Number of synchronous `rollover_half_window()` compactions executed by this automaton.
+    #[inline]
+    #[must_use]
+    pub const fn compaction_count(&self) -> usize {
+        self.compactions
     }
 
     /// Approximate CPU heap footprint in bytes (`0` bytes GPU VRAM).
@@ -273,10 +348,12 @@ impl Sa16Automaton {
         }
     }
 
-    /// Keep the trailing half of the sliding window and rebuild cleanly so `window.len() <= 32,768`
-    /// and `states.len() <= 65,536` hold forever with `O(1)` amortized cost.
+    /// Keep the trailing half of the sliding window and rebuild cleanly so
+    /// `window.len() <= self.window_cap` and `states.len() <= self.max_states` hold forever
+    /// with `O(1)` amortized cost.
     fn rollover_half_window(&mut self) {
-        let keep = (SAM_WINDOW_CAP / 2).min(self.window.len());
+        self.compactions = self.compactions.saturating_add(1);
+        let keep = (self.window_cap / 2).min(self.window.len());
         let start = self.window.len().saturating_sub(keep);
         let tail: Vec<u32> = self.window[start..].to_vec();
         self.reset();
@@ -285,20 +362,10 @@ impl Sa16Automaton {
         }
     }
 
-    /// Push one observed token in `O(1)` amortized time, preserving strict causality and bounded state count.
     #[inline]
-    pub fn push(&mut self, tok: u32) {
-        if self.window.len() >= SAM_WINDOW_CAP || self.states.len() + 2 > SAM_MAX_STATES {
-            self.rollover_half_window();
-        }
-        self.push_unchecked(tok);
-    }
-
-    fn push_unchecked(&mut self, tok: u32) {
-        // Apply deferred recency update from step `t - 1` before indexing step `t`, ensuring
-        // every state `u != self.last` strictly satisfies `u.last_pos < t`.
+    fn flush_pending_link_update(&mut self, max_hops: usize) {
         if let Some((mut u, prev_pos)) = self.pending_link_update.take() {
-            for _ in 0..4 {
+            for _ in 0..max_hops {
                 if u == 0 || u == SAM_NONE {
                     break;
                 }
@@ -307,6 +374,21 @@ impl Sa16Automaton {
                 u = self.states[ui].link;
             }
         }
+    }
+
+    /// Push one observed token in `O(1)` amortized time, preserving strict causality and bounded state count.
+    #[inline]
+    pub fn push(&mut self, tok: u32) {
+        if self.window.len() >= self.window_cap || self.states.len() + 2 > self.max_states {
+            self.rollover_half_window();
+        }
+        self.push_unchecked(tok);
+    }
+
+    fn push_unchecked(&mut self, tok: u32) {
+        // Apply deferred recency update from step `t - 1` before indexing step `t`, ensuring
+        // every state `u != self.last` strictly satisfies `u.last_pos < t`.
+        self.flush_pending_link_update(4);
 
         let pos = u32::try_from(self.window.len()).unwrap_or(0);
         self.window.push(tok);
@@ -349,6 +431,90 @@ impl Sa16Automaton {
         for &tok in tokens {
             self.push(tok);
         }
+    }
+
+    /// Push a corpus segment slice and flush pending suffix-link `last_pos` updates up to
+    /// 8 suffix-link hops so immediate [`Self::query_suffix`] probes observe the newest
+    /// segment occurrences without waiting for future tokens.
+    pub fn push_corpus_slice(&mut self, tokens: &[u32]) {
+        for &tok in tokens {
+            self.flush_pending_link_update(8);
+            self.push(tok);
+        }
+        self.flush_pending_link_update(8);
+    }
+
+    /// Walk from root state `0` over the trailing `<= 32` tokens of `needle` (following suffix
+    /// links on miss) and extract up to `k_cap` continuation tokens from `window[end_pos + 1..]`,
+    /// stopping strictly before [`FLEET_CORPUS_SEPARATOR`] so the sentinel never leaks and
+    /// matches never bridge across ingested segments.
+    #[must_use]
+    pub fn query_suffix(
+        &self,
+        needle: &[u32],
+        k_cap: usize,
+        min_match_len: usize,
+    ) -> Option<CopyDraftMatch> {
+        let cap = k_cap.min(MAX_COPY_DRAFT_K);
+        if cap == 0 || needle.is_empty() || self.window.is_empty() {
+            return None;
+        }
+        let start = needle.len().saturating_sub(32);
+        let tail = &needle[start..];
+
+        let mut state: u32 = 0;
+        let mut match_len: usize = 0;
+        for &tok in tail {
+            if tok == FLEET_CORPUS_SEPARATOR {
+                state = 0;
+                match_len = 0;
+                continue;
+            }
+            while state != 0 && self.get_edge(state, tok).is_none() {
+                state = self.states[id_usize(state)].link;
+                if state == SAM_NONE {
+                    state = 0;
+                    match_len = 0;
+                    break;
+                }
+                match_len = id_usize(self.states[id_usize(state)].len);
+            }
+            if let Some(next) = self.get_edge(state, tok) {
+                state = next;
+                match_len = match_len.saturating_add(1);
+            } else {
+                state = 0;
+                match_len = 0;
+            }
+        }
+
+        if state == 0 || match_len < min_match_len {
+            return None;
+        }
+        let end_pos = id_usize(self.states[id_usize(state)].last_pos);
+        let cont_start = end_pos.saturating_add(1);
+        if cont_start >= self.window.len() || cont_start < match_len {
+            return None;
+        }
+
+        let mut draft = [0u32; MAX_COPY_DRAFT_K];
+        let mut len = 0usize;
+        for &tok in self.window[cont_start..].iter().take(cap) {
+            if tok == FLEET_CORPUS_SEPARATOR {
+                break;
+            }
+            draft[len] = tok;
+            len += 1;
+        }
+        if len == 0 {
+            return None;
+        }
+        Some(CopyDraftMatch {
+            draft,
+            len,
+            from_prediction: false,
+            ngram_len: match_len,
+        })
     }
 
     /// Exact `(match_len, end_pos)` of the longest suffix of `window` that occurred earlier
@@ -396,6 +562,182 @@ impl Sa16Automaton {
             from_prediction: false,
             ngram_len: match_len,
         })
+    }
+}
+
+/// Double-buffered, zero-stall cross-request Suffix Automaton corpus (`0` bytes GPU VRAM).
+///
+/// Inspired by Ember's `FleetCorpusSa`, this corpus indexes completed unconstrained generations
+/// inside a tenant scope (`cache_salt`) using two [`Sa16Automaton`] instances (`active` and
+/// `shadow`):
+/// - Once `active` reaches half capacity (`max_window_tokens / 2`), newly ingested segments are
+///   mirrored into `shadow` alongside `active`.
+/// - When `active` would overflow `max_window_tokens`, an `O(1)` `std::mem::swap(&mut active, &mut shadow)`
+///   plus `shadow.reset()` rolls the window forward with zero synchronous compaction stalls.
+/// - Segments are strictly separated by [`FLEET_CORPUS_SEPARATOR`] (`u32::MAX`) so matches and
+///   continuations never bleed across distinct completed requests.
+#[derive(Debug, Clone)]
+pub struct FleetCorpusSa {
+    active: Sa16Automaton,
+    shadow: Sa16Automaton,
+    max_window_tokens: usize,
+    segments_ingested: u64,
+    rollovers: u64,
+}
+
+impl Default for FleetCorpusSa {
+    fn default() -> Self {
+        Self::new(DEFAULT_FLEET_CORPUS_MAX_TOKENS)
+    }
+}
+
+impl FleetCorpusSa {
+    /// Create an empty double-buffered corpus with maximum sliding window `max_window_tokens`
+    /// (clamped to `>= 64` so single-segment cap `max_window / 4 >= FLEET_MIN_INGEST_TOKENS`).
+    #[must_use]
+    pub fn new(max_window_tokens: usize) -> Self {
+        let cap = max_window_tokens.max(FLEET_MIN_INGEST_TOKENS.saturating_mul(4));
+        Self {
+            active: Sa16Automaton::with_window_cap(cap),
+            shadow: Sa16Automaton::with_window_cap(cap),
+            max_window_tokens: cap,
+            segments_ingested: 0,
+            rollovers: 0,
+        }
+    }
+
+    /// Current number of tokens in the `active` corpus automaton (`<= max_window_tokens`).
+    #[inline]
+    #[must_use]
+    pub fn window_len(&self) -> usize {
+        self.active.window_len()
+    }
+
+    /// Current number of tokens mirrored in the `shadow` corpus automaton.
+    #[inline]
+    #[must_use]
+    pub fn shadow_window_len(&self) -> usize {
+        self.shadow.window_len()
+    }
+
+    /// Configured maximum token capacity of the `active` corpus window.
+    #[inline]
+    #[must_use]
+    pub const fn max_window_tokens(&self) -> usize {
+        self.max_window_tokens
+    }
+
+    /// Total number of segments ingested into this corpus.
+    #[inline]
+    #[must_use]
+    pub const fn segments_ingested(&self) -> u64 {
+        self.segments_ingested
+    }
+
+    /// Total number of `O(1)` double-buffered swaps performed.
+    #[inline]
+    #[must_use]
+    pub const fn rollovers(&self) -> u64 {
+        self.rollovers
+    }
+
+    /// Total number of synchronous SAM half-window compactions across both buffers (always `0`
+    /// under normal double-buffered operation).
+    #[inline]
+    #[must_use]
+    pub const fn compaction_count(&self) -> usize {
+        self.active.compaction_count() + self.shadow.compaction_count()
+    }
+
+    /// Approximate CPU heap footprint across both buffers in bytes (`0` bytes GPU VRAM).
+    #[inline]
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        self.active.heap_bytes().saturating_add(self.shadow.heap_bytes())
+    }
+
+    /// Ingest a completed generation segment into the corpus.
+    ///
+    /// - Skips segments with fewer than [`FLEET_MIN_INGEST_TOKENS`] (`16`) valid tokens.
+    /// - Sanitizes out any [`FLEET_CORPUS_SEPARATOR`] (`u32::MAX`) tokens and clamps to the
+    ///   trailing `min(max_window_tokens / 4, FLEET_MAX_SINGLE_INGEST_TOKENS)` valid tokens.
+    /// - Inserts [`FLEET_CORPUS_SEPARATOR`] strictly between consecutive segments.
+    /// - Swaps `active` and `shadow` in `O(1)` when `active` would exceed `max_window_tokens`,
+    ///   and mirrors segments into `shadow` once `active.window_len() >= max_window_tokens / 2`.
+    pub fn ingest_segment(&mut self, tokens: &[u32]) -> bool {
+        let max_single = (self.max_window_tokens / 4).min(FLEET_MAX_SINGLE_INGEST_TOKENS);
+        if max_single < FLEET_MIN_INGEST_TOKENS || tokens.len() < FLEET_MIN_INGEST_TOKENS {
+            return false;
+        }
+        let mut cleaned = Vec::with_capacity(tokens.len().min(max_single));
+        for &tok in tokens.iter().rev() {
+            if tok != FLEET_CORPUS_SEPARATOR {
+                cleaned.push(tok);
+                if cleaned.len() >= max_single {
+                    break;
+                }
+            }
+        }
+        if cleaned.len() < FLEET_MIN_INGEST_TOKENS {
+            return false;
+        }
+        cleaned.reverse();
+
+        let need_sep = usize::from(self.active.window_len() > 0);
+        let needed = cleaned.len().saturating_add(need_sep);
+        if self.active.window_len().saturating_add(needed) > self.max_window_tokens {
+            std::mem::swap(&mut self.active, &mut self.shadow);
+            self.shadow.reset();
+            self.rollovers = self.rollovers.saturating_add(1);
+            let post_sep = usize::from(self.active.window_len() > 0);
+            if self
+                .active
+                .window_len()
+                .saturating_add(cleaned.len().saturating_add(post_sep))
+                > self.max_window_tokens
+            {
+                self.active.reset();
+            }
+        }
+
+        if self.active.window_len() > 0 {
+            self.active.push_corpus_slice(&[FLEET_CORPUS_SEPARATOR]);
+        }
+        self.active.push_corpus_slice(&cleaned);
+
+        if self.active.window_len() >= self.max_window_tokens / 2 {
+            let shadow_sep = usize::from(self.shadow.window_len() > 0);
+            let shadow_needed = cleaned.len().saturating_add(shadow_sep);
+            if self.shadow.window_len().saturating_add(shadow_needed) <= self.max_window_tokens {
+                if self.shadow.window_len() > 0 {
+                    self.shadow.push_corpus_slice(&[FLEET_CORPUS_SEPARATOR]);
+                }
+                self.shadow.push_corpus_slice(&cleaned);
+            }
+        }
+
+        self.segments_ingested = self.segments_ingested.saturating_add(1);
+        true
+    }
+
+    /// Query the `active` corpus for a temperature-gated suffix continuation match.
+    ///
+    /// Requires exact match length `>= FLEET_MIN_MATCH_LEN.max(sa16_min_match_len(temperature))`,
+    /// capping stochastic continuation proposals at [`SA16_STOCH_MAX_K`].
+    #[must_use]
+    pub fn query_fallback(
+        &self,
+        needle: &[u32],
+        k_cap: usize,
+        temperature: f32,
+    ) -> Option<CopyDraftMatch> {
+        let min_match_len = FLEET_MIN_MATCH_LEN.max(sa16_min_match_len(temperature));
+        let cap = if temperature > 1e-4 {
+            k_cap.min(SA16_STOCH_MAX_K)
+        } else {
+            k_cap
+        };
+        self.active.query_suffix(needle, cap, min_match_len)
     }
 }
 
@@ -866,6 +1208,46 @@ impl SuffixDrafter {
         drafter
     }
 
+    /// Construct a compact tail-only drafter bounded to `window_cap` SAM tokens (for `C=16..256`
+    /// streams), indexing only the trailing `window_cap.clamp(64, SUFFIX_RING_CAP)` tokens of
+    /// `prompt`.
+    #[must_use]
+    pub fn from_prompt_tail(prompt: &[u32], window_cap: usize) -> Self {
+        let cap = window_cap.clamp(64, SUFFIX_RING_CAP);
+        let mut drafter = Self {
+            ring: vec![0u32; SUFFIX_RING_CAP].into_boxed_slice(),
+            hash4: vec![[0u32; 2]; HASH4_BUCKETS].into_boxed_slice(),
+            hash3: vec![[0u32; 2]; HASH3_BUCKETS].into_boxed_slice(),
+            total_pushed: 0,
+            prediction: None,
+            sam: Sa16Automaton::with_window_cap(cap),
+        };
+        let start = prompt.len().saturating_sub(cap);
+        drafter.push_slice(&prompt[start..]);
+        drafter
+    }
+
+    /// Extract up to `max_len` trailing tokens from the rolling token ring in chronological order.
+    #[must_use]
+    pub fn tail_tokens(&self, max_len: usize) -> Vec<u32> {
+        let live = usize::try_from(self.total_pushed)
+            .unwrap_or(SUFFIX_RING_CAP)
+            .min(SUFFIX_RING_CAP);
+        let take = max_len.min(live);
+        if take == 0 {
+            return Vec::new();
+        }
+        let start = self
+            .total_pushed
+            .saturating_sub(u64::try_from(take).unwrap_or(0));
+        let base = usize::try_from(start).unwrap_or(0);
+        let mut out = Vec::with_capacity(take);
+        for j in 0..take {
+            out.push(self.ring[base.wrapping_add(j) & RING_MASK]);
+        }
+        out
+    }
+
     /// Construct a drafter seeded from `prompt_tokens` and optionally attach a `PredictionIndex`.
     ///
     /// `prediction_tokens` is attached *after* seeding the prompt ring so the prediction cursor
@@ -1202,6 +1584,57 @@ impl SuffixDrafter {
     #[must_use]
     pub fn propose_for_temperature(&self, max_k: usize, temperature: f32) -> Option<CopyDraftMatch> {
         self.propose_for_temperature_gated(max_k, temperature, sa16_enabled())
+    }
+
+    /// Propose temperature-aware continuation tokens with subordinate [`FleetCorpusSa`] fallback:
+    ///
+    /// - Always probes this sequence's local `PredictionIndex` / `SA-16` / ring drafter first.
+    /// - Only probes `corpus` when the local match is `None` or has
+    ///   `match_len < FLEET_FALLBACK_MATCH_LEN.max(sa16_min_match_len(temperature))`.
+    /// - Only accepts the `corpus` match if its exact `match_len` is strictly longer than the
+    ///   local match length.
+    #[must_use]
+    pub fn propose_for_temperature_with_corpus(
+        &self,
+        k_cap: usize,
+        temperature: f32,
+        corpus: Option<&FleetCorpusSa>,
+    ) -> Option<CopyDraftMatch> {
+        self.propose_for_temperature_with_corpus_gated(k_cap, temperature, sa16_enabled(), corpus)
+    }
+
+    /// Deterministic test entry point for [`Self::propose_for_temperature_with_corpus`] with
+    /// explicit `sa16_on` toggle (avoids mutating process environment variables).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "mirrors propose_for_temperature_gated for deterministic env-free testing"
+    )]
+    #[must_use]
+    pub fn propose_for_temperature_with_corpus_gated(
+        &self,
+        k_cap: usize,
+        temperature: f32,
+        sa16_on: bool,
+        corpus: Option<&FleetCorpusSa>,
+    ) -> Option<CopyDraftMatch> {
+        let local = self.propose_for_temperature_gated(k_cap, temperature, sa16_on);
+        let Some(fleet) = corpus else {
+            return local;
+        };
+        if temperature > 1e-4 && !sa16_on {
+            return None;
+        }
+        let fallback_threshold = FLEET_FALLBACK_MATCH_LEN.max(sa16_min_match_len(temperature));
+        let local_len = local.map_or(0, |m| m.ngram_len);
+        if local_len < fallback_threshold {
+            let needle = self.tail_tokens(32);
+            if let Some(fleet_match) = fleet.query_fallback(&needle, k_cap, temperature)
+                && fleet_match.ngram_len > local_len
+            {
+                return Some(fleet_match);
+            }
+        }
+        local
     }
 
     /// Internal deterministic entry point allowing tests to toggle `sa16_on` without mutating env.
@@ -1844,5 +2277,253 @@ mod tests {
             .expect("T=1.0 must fire on 10-token SAM match (>= 8)");
         assert_eq!(m10_t10.len, 16, "T=1.0 adaptive k must cap at 16");
         assert_eq!(&m10_t10.draft[..16], &cont[..16]);
+    }
+
+    #[test]
+    fn fleet_corpus_separator_never_bleeds_or_bridges_segments() {
+        let mut corpus = FleetCorpusSa::new(256);
+
+        // Segment A contains embedded u32::MAX sentinels that must be sanitized away.
+        let mut seg_a: Vec<u32> = (100u32..116).collect();
+        seg_a.insert(5, FLEET_CORPUS_SEPARATOR);
+        seg_a.push(FLEET_CORPUS_SEPARATOR);
+        assert!(
+            corpus.ingest_segment(&seg_a),
+            "segment with 16 valid tokens after sanitizing sentinels must ingest"
+        );
+
+        // Short segment (< 16 valid tokens after stripping sentinels) must be skipped.
+        let mut too_short: Vec<u32> = (200u32..215).collect();
+        too_short.push(FLEET_CORPUS_SEPARATOR);
+        too_short.push(FLEET_CORPUS_SEPARATOR);
+        assert!(
+            !corpus.ingest_segment(&too_short),
+            "segment with only 15 valid tokens must be rejected"
+        );
+
+        // Segment B starts immediately after Segment A with a separator between them.
+        let seg_b: Vec<u32> = (500u32..520).collect();
+        assert!(corpus.ingest_segment(&seg_b), "segment B must ingest");
+
+        // 1. Continuation near end of Segment A must stop strictly before FLEET_CORPUS_SEPARATOR
+        //    and NEVER bleed tokens from Segment B!
+        let m_near_end = corpus
+            .query_fallback(&[108, 109, 110, 111], 16, 0.0)
+            .expect("expected match inside segment A");
+        assert_eq!(m_near_end.ngram_len, 4, "expected 4-token match");
+        assert_eq!(
+            &m_near_end.draft[..m_near_end.len],
+            &[112, 113, 114, 115],
+            "continuation must stop before separator and never bleed into segment B"
+        );
+        assert!(
+            !m_near_end.draft[..m_near_end.len].contains(&FLEET_CORPUS_SEPARATOR),
+            "separator sentinel must never leak into draft tokens"
+        );
+
+        // 2. Matching the exact trailing 4 tokens of Segment A has 0 valid continuation tokens
+        //    (next token is FLEET_CORPUS_SEPARATOR), so it must return None.
+        assert!(
+            corpus.query_fallback(&[112, 113, 114, 115], 16, 0.0).is_none(),
+            "suffix ending right before separator must return None"
+        );
+
+        // 3. A needle spanning Segment A's tail + Segment B's head (with or without separator)
+        //    must NOT bridge across segments.
+        assert!(
+            corpus
+                .query_fallback(&[114, 115, 500, 501], 8, 0.0)
+                .is_none(),
+            "needle spanning segment boundary must not match across separator"
+        );
+        assert!(
+            corpus
+                .query_fallback(&[114, 115, FLEET_CORPUS_SEPARATOR, 500, 501], 8, 0.0)
+                .is_none(),
+            "needle containing explicit separator must reset match and not bridge"
+        );
+    }
+
+    #[test]
+    fn fleet_corpus_double_buffered_rollover_has_zero_compactions() {
+        // Capacity 256 -> max single segment = 64 tokens; push 12 distinct 48-token segments
+        // (576+ tokens total, > 2x capacity) to exercise multiple O(1) active/shadow swaps.
+        let mut corpus = FleetCorpusSa::new(256);
+        for seg_idx in 0..12u32 {
+            let base = 10_000 + seg_idx * 100;
+            let seg: Vec<u32> = (base..base + 48).collect();
+            assert!(
+                corpus.ingest_segment(&seg),
+                "segment {seg_idx} must ingest cleanly"
+            );
+            assert!(
+                corpus.window_len() <= corpus.max_window_tokens(),
+                "active window ({}) must stay <= max_window_tokens ({})",
+                corpus.window_len(),
+                corpus.max_window_tokens()
+            );
+            assert_eq!(
+                corpus.compaction_count(),
+                0,
+                "double-buffered rollover must perform 0 synchronous SAM compactions"
+            );
+        }
+
+        assert!(
+            corpus.rollovers() >= 2,
+            "expected >= 2 O(1) active/shadow rollovers, got {}",
+            corpus.rollovers()
+        );
+        assert_eq!(corpus.segments_ingested(), 12, "all 12 segments counted");
+
+        // Oldest segment (0) was evicted cleanly.
+        assert!(
+            corpus
+                .query_fallback(&[10_000, 10_001, 10_002, 10_003], 8, 0.0)
+                .is_none(),
+            "evicted oldest segment must no longer match after rollover"
+        );
+
+        // Most recent segments (10 and 11) remain immediately queryable with zero compaction.
+        let latest_base = 10_000 + 11 * 100;
+        let m_latest = corpus
+            .query_fallback(
+                &[latest_base, latest_base + 1, latest_base + 2, latest_base + 3],
+                8,
+                0.0,
+            )
+            .expect("latest ingested segment must match immediately");
+        assert_eq!(m_latest.ngram_len, 4, "exact 4-token match on latest segment");
+        assert_eq!(
+            &m_latest.draft[..4],
+            &[
+                latest_base + 4,
+                latest_base + 5,
+                latest_base + 6,
+                latest_base + 7
+            ],
+            "latest segment continuation must match exactly"
+        );
+
+        // Verify parameterized 128k automaton never triggers 32k compaction.
+        let sam128k = Sa16Automaton::with_window_cap(DEFAULT_FLEET_CORPUS_MAX_TOKENS);
+        assert_eq!(sam128k.window_cap(), 131_072, "128k window cap preserved");
+        assert_eq!(sam128k.max_states(), 262_144, "2x state cap preserved");
+    }
+
+    #[test]
+    fn fleet_corpus_subordinate_fallback_and_temperature_gating() {
+        let mut corpus = FleetCorpusSa::new(1_024);
+        // Fleet corpus knows a 10-token phrase `[10..20]` followed by `[900..916]`.
+        let mut fleet_seg: Vec<u32> = (10u32..20).collect();
+        fleet_seg.extend(900u32..916);
+        assert!(corpus.ingest_segment(&fleet_seg), "fleet segment must ingest");
+
+        // Case 1: Local match is None -> subordinate fallback accepts fleet match.
+        let mut sd_none = SuffixDrafter::new();
+        sd_none.push_slice(&[500, 501, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+        let m_fb = sd_none
+            .propose_for_temperature_with_corpus_gated(8, 0.0, true, Some(&corpus))
+            .expect("local miss must fall back to fleet corpus");
+        assert_eq!(m_fb.ngram_len, 10, "expected 10-token fleet match");
+        assert_eq!(
+            &m_fb.draft[..4],
+            &[900, 901, 902, 903],
+            "continuation must come from fleet corpus"
+        );
+
+        // Case 2: Local match has len = 4 (< FLEET_FALLBACK_MATCH_LEN = 5), fleet has len = 10 (> 4)
+        //         -> subordinate fallback upgrades to strictly longer fleet match!
+        let mut sd_short_local = SuffixDrafter::new();
+        sd_short_local.push_slice(&[16, 17, 18, 19, 700, 701, 702, 703]);
+        sd_short_local.push_slice(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+        let m_upgraded = sd_short_local
+            .propose_for_temperature_with_corpus_gated(8, 0.0, true, Some(&corpus))
+            .expect("fleet with strictly longer match must upgrade 4-token local match");
+        assert_eq!(m_upgraded.ngram_len, 10, "upgraded match length must be 10");
+        assert_eq!(
+            &m_upgraded.draft[..4],
+            &[900, 901, 902, 903],
+            "upgraded continuation must come from fleet corpus"
+        );
+
+        // Case 3: Local match has len = 4, fleet also has len = 4 (NOT strictly longer)
+        //         -> local match MUST win!
+        let mut sd_tie = SuffixDrafter::new();
+        sd_tie.push_slice(&[16, 17, 18, 19, 710, 711, 712, 713]);
+        sd_tie.push_slice(&[999, 16, 17, 18, 19]);
+        let m_tie = sd_tie
+            .propose_for_temperature_with_corpus_gated(8, 0.0, true, Some(&corpus))
+            .expect("tie must retain local match");
+        assert_eq!(m_tie.ngram_len, 4, "tie keeps 4-token local match");
+        assert_eq!(
+            &m_tie.draft[..4],
+            &[710, 711, 712, 713],
+            "fleet match must NOT replace local match of equal length"
+        );
+
+        // Case 4: Local match has len = 5 (>= FLEET_FALLBACK_MATCH_LEN = 5)
+        //         -> local match MUST win without probing fleet even though fleet has len = 10!
+        let mut sd_strong_local = SuffixDrafter::new();
+        sd_strong_local.push_slice(&[15, 16, 17, 18, 19, 720, 721, 722, 723]);
+        sd_strong_local.push_slice(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+        let m_local = sd_strong_local
+            .propose_for_temperature_with_corpus_gated(8, 0.0, true, Some(&corpus))
+            .expect("strong local match (>=5) must win");
+        assert_eq!(m_local.ngram_len, 5, "local match of length 5 must be retained");
+        assert_eq!(
+            &m_local.draft[..4],
+            &[720, 721, 722, 723],
+            "fleet must not override local match >= FLEET_FALLBACK_MATCH_LEN"
+        );
+
+        // Case 5: Temperature gating on fleet fallback (`T=0.0` >= 4, `T=0.6` >= 6, `T=1.0` >= 8).
+        let mut sd_t5 = SuffixDrafter::new();
+        sd_t5.push_slice(&[888, 15, 16, 17, 18, 19]); // 5-token match in fleet
+        assert!(
+            sd_t5
+                .propose_for_temperature_with_corpus_gated(8, 0.0, true, Some(&corpus))
+                .is_some(),
+            "T=0.0 allows 5-token fleet match (>= 4)"
+        );
+        assert!(
+            sd_t5
+                .propose_for_temperature_with_corpus_gated(8, 0.6, true, Some(&corpus))
+                .is_none(),
+            "T=0.6 blocks 5-token fleet match (requires >= 6)"
+        );
+
+        let mut sd_t7 = SuffixDrafter::new();
+        sd_t7.push_slice(&[888, 13, 14, 15, 16, 17, 18, 19]); // 7-token match in fleet
+        let m_t06 = sd_t7
+            .propose_for_temperature_with_corpus_gated(8, 0.6, true, Some(&corpus))
+            .expect("T=0.6 allows 7-token fleet match (>= 6)");
+        assert_eq!(m_t06.ngram_len, 7, "7-token fleet match at T=0.6");
+        assert!(
+            sd_t7
+                .propose_for_temperature_with_corpus_gated(8, 1.0, true, Some(&corpus))
+                .is_none(),
+            "T=1.0 blocks 7-token fleet match (requires >= 8)"
+        );
+        assert!(
+            sd_t7
+                .propose_for_temperature_with_corpus_gated(8, 0.6, false, Some(&corpus))
+                .is_none(),
+            "sa16_on=false must block stochastic fleet fallback"
+        );
+
+        // Case 6: Compact tail-only drafter (`from_prompt_tail`) + `tail_tokens`.
+        let long_prompt: Vec<u32> = (0..10_000u32).collect();
+        let tail_sd = SuffixDrafter::from_prompt_tail(&long_prompt, 4_096);
+        assert_eq!(
+            tail_sd.total_pushed(),
+            4_096,
+            "from_prompt_tail must index only trailing window_cap tokens"
+        );
+        assert_eq!(
+            tail_sd.tail_tokens(4),
+            vec![9_996, 9_997, 9_998, 9_999],
+            "tail_tokens must return exact trailing tokens in chronological order"
+        );
     }
 }

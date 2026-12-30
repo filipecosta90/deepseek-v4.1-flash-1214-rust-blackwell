@@ -2692,7 +2692,7 @@ int ds_cublaslt_mxfp8_gemm_bf16_kslice(
             c_bf16, 0, static_cast<size_t>(m) * n * sizeof(uint16_t), st));
     }
 #ifndef DS_ENABLE_TCGEN05
-    if (m <= 16 && (n & 7) == 0 && (k_full & 127) == 0 && (k_start & 127) == 0 && (k_len & 127) == 0) {
+    if (m <= 256 && (n & 7) == 0 && (k_full & 127) == 0 && (k_start & 127) == 0 && (k_len & 127) == 0) {
         lt_ctx().ensure_init();
         int k_blks_a = k_len >> 5;
         int pad_k_a = ((k_blks_a + 3) / 4) * 4;
@@ -2704,6 +2704,13 @@ int ds_cublaslt_mxfp8_gemm_bf16_kslice(
             act_quant_mxfp8_swizzled_kernel, qgrid, blks_per_cta * 4, 0, st,
             a_bf16, lt_ctx().act_fp8, lt_ctx().act_sf, m, k_len, pad_k_a);
         if (qerr != cudaSuccess) return static_cast<int>(qerr);
+        if (m > 16 && (n & 31) == 0) {
+            dim3 grid(n >> 5, (m + 15) >> 4);
+            return static_cast<int>(ds_launch_pdl(
+                sm120_mxfp8_smallm_swizzled_sk_kernel<4, 1, 4>, grid, 128, 0, st,
+                lt_ctx().act_fp8, lt_ctx().act_sf, b_fp8, b_scale_swizzled, c_bf16,
+                m, n, k_len, pad_k_a, k_full, k_start, pad_k_b, n));
+        }
         dim3 grid(n >> 3, (m + 15) >> 4);
         return static_cast<int>(ds_launch_pdl(
             sm120_mxfp8_smallm_swizzled_sk_kernel<1, 4, 4>, grid, 128, 0, st,

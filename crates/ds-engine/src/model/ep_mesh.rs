@@ -36,6 +36,41 @@ pub(crate) struct SharedEngramPtrs {
     pub expected: usize,
 }
 
+/// Wave 38A: Static per-rank GDDR7 KV base pointers & CUDA device ordinal exchanged once at boot
+/// for direct PCIe 5.0 P2P KV mirror copies (`ds_cuda_memcpy_peer`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RankKvPeerPtrs {
+    pub dev_id: i32,
+    pub win_kv_ptr: usize,
+    pub comp_kv_state_ptrs: [usize; 3],
+    pub comp_sc_state_ptrs: [usize; 3],
+    pub paged_comp_ptrs: [usize; 4],
+    pub paged_idx_ptrs: [usize; 4],
+    pub paged_max_pages: [usize; 4],
+}
+
+/// Wave 38A: Owner-exported live page-table and decoder SWA boundary metadata for one slot
+/// being consolidated into Mirrored-KV Narrow `TP=2/4` decode.
+#[derive(Debug, Clone)]
+pub(crate) struct NarrowOwnerSlotMeta {
+    pub owner_local_slot: usize,
+    pub dec_min_win_pos: usize,
+    pub phys_pages: [Vec<u32>; 4],
+}
+
+/// Wave 38A: One sequence slot to synchronize from `owner_rank` onto every non-owner rank's
+/// dedicated `mirror_slot` via parallel `ds_cuda_memcpy_peer`.
+#[derive(Debug, Clone)]
+pub(crate) struct NarrowMirrorSyncItem {
+    pub global_slot: usize,
+    pub owner_rank: usize,
+    pub owner_local_slot: usize,
+    pub mirror_slot: usize,
+    pub cur_pos: usize,
+    pub dec_min_win_pos: usize,
+    pub owner_phys_pages: [Vec<u32>; 4],
+}
+
 /// Parameters for mirroring a prefix snapshot restore from Rank 0's portable pinned `prefix_bounce_u8`
 /// (and optional `WindowBlock` slices) onto worker GPUs `1..N-1` in parallel.
 #[derive(Debug, Clone)]
@@ -268,6 +303,20 @@ pub(crate) enum EpCommand {
     DpSetSlotDecMinWinPos {
         seq_slot: usize,
         pos: usize,
+    },
+    /// Wave 38A: Syncs owner stream and exports live `phys_pages` + `dec_min_win_pos` for P2P mirror consolidation.
+    NarrowExportOwnerMeta {
+        slots: Vec<(usize, usize)>,
+        reply: Arc<Mutex<Vec<NarrowOwnerSlotMeta>>>,
+    },
+    /// Wave 38A: Copies `window_kv`, `comp_{kv,sc}_state`, and mapped `paged_kv[0..4]` pages from
+    /// `owner_rank` into each non-owner rank's `mirror_slot` via `ds_cuda_memcpy_peer`.
+    NarrowSyncMirrors {
+        items: Vec<NarrowMirrorSyncItem>,
+    },
+    /// Wave 38A: Pure-CPU `0.00 ms` release of non-owner mirror slots (`paged_kv[0..4].release_slot`).
+    NarrowReleaseMirrors {
+        mirror_slots: Vec<usize>,
     },
     /// Synchronize any pending async DSpark seed / prefill streams on worker.
     FlushAsync,
@@ -792,6 +841,16 @@ impl Gb300ModelRunner {
             } => self.capture_prefill_window_block(seq_slot, end_pos, capture_mtp),
             EpCommand::DpSetSlotDecMinWinPos { seq_slot, pos } => {
                 self.set_local_slot_dec_min_win_pos(seq_slot, pos);
+                Ok(())
+            }
+            EpCommand::NarrowExportOwnerMeta { slots, reply } => {
+                let metas = self.export_narrow_owner_slot_meta(&slots)?;
+                *reply.lock() = metas;
+                Ok(())
+            }
+            EpCommand::NarrowSyncMirrors { items } => self.exec_narrow_sync_mirrors(&items),
+            EpCommand::NarrowReleaseMirrors { mirror_slots } => {
+                self.exec_narrow_release_mirrors(&mirror_slots);
                 Ok(())
             }
             EpCommand::FlushAsync => {

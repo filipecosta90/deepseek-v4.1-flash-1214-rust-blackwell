@@ -463,10 +463,34 @@ impl Gb300ModelRunner {
             Ok(())
         };
 
-        // Wave 36A: `TP=2 / TP=4` Head-Parallel & Token-Split-Indexer Cold Prefill (`C = 1..3`)!
-        // Splits all 64 attention heads, 8 Lightning Indexer layers, shared expert, and routed MoE
-        // in lockstep across all `ep_size` GPUs instead of idling peers in `dp_prefill_large_moe_helper`.
+        // Wave 36A + 38A/38B: `CP4 / TP=N` Cold Prefill with Wave 38A dedicated Narrow Mirror slot
+        // retention (`0.00 ms` Cold Prefill -> Narrow TP=2/4 Decode handoff!).
         if use_tp_prefill {
+            let narrow_mirror_slot = if self.narrow_max_slots > 0
+                && super::narrow_tp_env_enabled()
+                && !self.in_warmup
+                && !self.is_probe_mode
+            {
+                if start_pos == 0 {
+                    self.release_narrow_mirror_for_slot(global_slot_u);
+                    if let Some(ms) = self.narrow_mirrors.alloc(global_slot_u) {
+                        Some(ms)
+                    } else {
+                        let to_rel = self.narrow_mirrors.evict_idle_for(&[global_slot_u], 1);
+                        self.release_narrow_mirrors_all_ranks(&to_rel);
+                        self.narrow_mirrors.alloc(global_slot_u)
+                    }
+                } else {
+                    self.narrow_mirrors
+                        .get(global_slot_u)
+                        .filter(|e| e.synced_pos == start_pos)
+                        .map(|e| self.narrow_mirror_base + e.mirror_idx)
+                }
+            } else {
+                None
+            };
+            super::tp_prefill::set_active_tp_prefill_mirror_slot(narrow_mirror_slot);
+
             let ready_addr = ptr_usize(engram_ready.as_ptr());
             let imgs_vec: Vec<crate::vision::EncodedImage> =
                 encoded_images.map_or_else(Vec::new, |s| s.to_vec());
@@ -550,12 +574,36 @@ impl Gb300ModelRunner {
                 )?;
                 Ok(())
             });
-            if let Some(ref pool) = self.ep_pool {
-                pool.wait_all()?;
+            let wait_res = if let Some(ref pool) = self.ep_pool {
+                pool.wait_all()
+            } else {
+                Ok(())
+            };
+            super::tp_prefill::set_active_tp_prefill_mirror_slot(None);
+            if wait_res.is_err() || tp_res.is_err() {
+                if narrow_mirror_slot.is_some() {
+                    self.release_narrow_mirror_for_slot(global_slot_u);
+                }
+                wait_res?;
+                tp_res?;
             }
-            tp_res?;
             if let Some(err) = engram_err.lock().take() {
+                if narrow_mirror_slot.is_some() {
+                    self.release_narrow_mirror_for_slot(global_slot_u);
+                }
                 return Err(err);
+            }
+            if narrow_mirror_slot.is_some() {
+                let eff_dec_min_win_pos = if !encoder_only_chunk
+                    && dec_min_win_pos > 0
+                    && start_pos + k >= dec_min_win_pos + ds41::SLIDING_WINDOW
+                {
+                    0
+                } else {
+                    dec_min_win_pos
+                };
+                self.narrow_mirrors
+                    .set_synced(global_slot_u, start_pos + k, eff_dec_min_win_pos);
             }
             let mask_rows = self.logit_mask_rows;
             self.logit_mask_rows = 0;
@@ -1890,10 +1938,12 @@ impl Gb300ModelRunner {
                 // Arbitrary-N EP=N fast path: compute local routed experts into `partials` (`[l_k, 5120]` F32)
                 // with ZERO `ev_routes_ready.sync()` stall when all local experts are GDDR7-resident,
                 // then 1-shot direct PCIe 5.0 P2P AllReduce + shared-expert add into `prefill.sub_out`!
+                // SAFETY: host-side cached env lookup returning `SAGE_PREFILL_NVFP4_ACT` mode in `0..=2`.
+                let prefill_nvf4 = unsafe { ffi::ds_moe_prefill_nvfp4_act_mode() };
                 check_cuda(
                     // SAFETY: `partials` has size `max_m * 6 * 5120 >= l_k * 5120` F32.
                     unsafe {
-                        ffi::ds_moe_prefill_mxfp4_forward(
+                        ffi::ds_moe_prefill_mxfp4_forward_mode(
                             prefill.h_norm.as_ptr(),
                             layer.expert_ptr_table.as_ptr(),
                             layer.expert_hbm_mask.as_ptr(),
@@ -1910,6 +1960,7 @@ impl Gb300ModelRunner {
                             d,
                             count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                             ds41::SWIGLU_LIMIT,
+                            prefill_nvf4,
                             s,
                         )
                     },
@@ -3519,9 +3570,11 @@ impl Gb300ModelRunner {
 
             let partials = prefill.q_or_shared.as_ptr().cast_mut();
             let topk = count_i32(ds41::NUM_EXPERTS_PER_TOK);
+            // SAFETY: host-side cached env lookup returning `SAGE_PREFILL_NVFP4_ACT` mode in `0..=2`.
+            let prefill_nvf4 = unsafe { ffi::ds_moe_prefill_nvfp4_act_mode() };
             check_cuda(
                 unsafe {
-                    ffi::ds_moe_prefill_mxfp4_forward(
+                    ffi::ds_moe_prefill_mxfp4_forward_mode(
                         prefill.h_norm.as_ptr(),
                         layer.expert_ptr_table.as_ptr(),
                         layer.expert_hbm_mask.as_ptr(),
@@ -3538,6 +3591,7 @@ impl Gb300ModelRunner {
                         d,
                         count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                         ds41::SWIGLU_LIMIT,
+                        prefill_nvf4,
                         s,
                     )
                 },
@@ -6358,14 +6412,35 @@ impl Gb300ModelRunner {
         } else {
             crate::dspark_control::DsparkAvailability::Unavailable
         };
-        let pld_hints: Vec<Option<crate::dspark_control::PldMatchHint>> = if all_greedy {
-            items
-                .iter()
-                .map(|it| it.pld_match.map(crate::suffix_draft::SuffixMatch::hint))
-                .collect()
-        } else {
-            vec![None; nb]
-        };
+        // Wave 38B: Mixed-batch `SA-16` / `FleetCorpusSa` support for BOTH greedy AND stochastic
+        // streams across `C=1..256` (zero-bias Leviathan/Chen point-mass verification via
+        // `dp_forward_real_step_sharded_prob_verify`'s `by_k_pm` partition).
+        let allow_stoch_sa16 = crate::suffix_draft::sa16_enabled()
+            && self.dp_attn_enabled
+            && self.ep_size > 1
+            && self.head_weight.is_some()
+            && self.dspark.as_ref().is_some_and(|d| d.dp_prob_max_streams >= 1);
+        let valid_pld_matches: Vec<Option<crate::suffix_draft::SuffixMatch>> = items
+            .iter()
+            .enumerate()
+            .map(|(s_idx, it)| {
+                let m = it.pld_match?;
+                if m.len == 0 || max_extra[s_idx] == 0 {
+                    return None;
+                }
+                if it.temperature > 1e-4
+                    && (!allow_stoch_sa16
+                        || m.ngram_len < crate::suffix_draft::sa16_min_match_len(it.temperature))
+                {
+                    return None;
+                }
+                Some(m)
+            })
+            .collect();
+        let pld_hints: Vec<Option<crate::dspark_control::PldMatchHint>> = valid_pld_matches
+            .iter()
+            .map(|opt| opt.map(crate::suffix_draft::SuffixMatch::hint))
+            .collect();
         let batch_choice = self.dspark_controller.choose_batch_strategy(
             batch_mode,
             dspark_avail,
@@ -6375,18 +6450,46 @@ impl Gb300ModelRunner {
         );
 
         let mut dp_chosen_k: Option<usize> = None;
+        let mut stream_is_pm = vec![false; nb];
         let (all_drafts, raw_confs, mut verify_lens, draft_us, used_pld) = match batch_choice {
             crate::dspark_control::BatchDraftChoice::Pld { verify_lens } => {
                 self.last_decode_drafter = super::LastDecodeDrafter::CpuPld;
                 let drafts: Vec<[u32; MAX_K]> = items
                     .iter()
-                    .map(|it| it.pld_match.map_or([0u32; MAX_K], |m| m.draft))
+                    .enumerate()
+                    .map(|(s_idx, it)| {
+                        if verify_lens[s_idx] > 1 {
+                            stream_is_pm[s_idx] = true;
+                        }
+                        it.pld_match.map_or([0u32; MAX_K], |m| m.draft)
+                    })
                     .collect();
                 (drafts, vec![[0.0f32; MAX_K]; nb], verify_lens, 0u64, true)
             }
             crate::dspark_control::BatchDraftChoice::Plain => {
-                // Plain greedy/AR verify (`vlen = 1` per stream, `draft_us = 0`).
-                (vec![[0u32; MAX_K]; nb], vec![[0.0f32; MAX_K]; nb], vec![1usize; nb], 0u64, false)
+                // Plain greedy/AR verify (`vlen = 1` per stream, `draft_us = 0`), except on
+                // stochastic/mixed batches where `choose_batch_strategy` did not evaluate
+                // `pld_hints`: allow matching `SA-16` streams to draft at `draft_us = 0`.
+                let mut drafts = vec![[0u32; MAX_K]; nb];
+                let mut vl = vec![1usize; nb];
+                let mut any_sa = false;
+                if !all_greedy && allow_stoch_sa16 {
+                    for s_idx in 0..nb {
+                        if let Some(m) = valid_pld_matches[s_idx] {
+                            let sa_k = m.len.min(max_extra[s_idx]).min(MAX_K);
+                            if sa_k > 0 {
+                                drafts[s_idx][..sa_k].copy_from_slice(&m.draft[..sa_k]);
+                                vl[s_idx] = 1 + sa_k;
+                                stream_is_pm[s_idx] = true;
+                                any_sa = true;
+                            }
+                        }
+                    }
+                    if any_sa {
+                        self.last_decode_drafter = super::LastDecodeDrafter::CpuPld;
+                    }
+                }
+                (drafts, vec![[0.0f32; MAX_K]; nb], vl, 0u64, any_sa)
             }
             crate::dspark_control::BatchDraftChoice::Dspark => {
                 // Wave 36C: Under DP-Attention, select adaptive K in `{0, 1, 2, 3, 5, 7}` BEFORE
@@ -6413,28 +6516,61 @@ impl Gb300ModelRunner {
                 };
 
                 if dp_k_opt == Some(0) {
-                    (
-                        vec![[0u32; MAX_K]; nb],
-                        vec![[0.0f32; MAX_K]; nb],
-                        vec![1usize; nb],
-                        0u64,
-                        false,
-                    )
+                    // Wave 38B: When adaptive DSpark is off (`dp_k == 0`), streams with a valid
+                    // `SA-16` / `FleetCorpusSa` match still draft `sa_k = m.len.min(MAX_K)` at
+                    // `draft_us = 0` with `point_mass_draft: true`, while non-matching streams run
+                    // `k_steps = 0` (`vlen = 1`) in the SAME sharded verify pass!
+                    let mut drafts = vec![[0u32; MAX_K]; nb];
+                    let mut vl = vec![1usize; nb];
+                    let mut any_sa = false;
+                    for s_idx in 0..nb {
+                        if let Some(m) = valid_pld_matches[s_idx] {
+                            let sa_k = m.len.min(max_extra[s_idx]).min(MAX_K);
+                            if sa_k > 0 {
+                                drafts[s_idx][..sa_k].copy_from_slice(&m.draft[..sa_k]);
+                                vl[s_idx] = 1 + sa_k;
+                                stream_is_pm[s_idx] = true;
+                                any_sa = true;
+                            }
+                        }
+                    }
+                    if any_sa {
+                        self.last_decode_drafter = super::LastDecodeDrafter::CpuPld;
+                    }
+                    (drafts, vec![[0.0f32; MAX_K]; nb], vl, 0u64, any_sa)
                 } else {
                     flight.set_subop(FlightSubop::DsparkDraft);
                     let draft_k = dp_k_opt.unwrap_or(ds41::DSPARK_BLOCK_SIZE);
                     let t0 = Instant::now();
-                    let (d, rc) = self.dspark_draft_batch_k(items, &max_extra, draft_k)?;
+                    let (mut d, rc) = self.dspark_draft_batch_k(items, &max_extra, draft_k)?;
                     let cal_confs: Vec<[f32; MAX_K]> = rc
                         .iter()
                         .map(|&c| self.dspark_controller.calibrate_confidences(c))
                         .collect();
                     let d_us = total_u64(t0.elapsed().as_micros());
-                    let vl = if let Some(chosen_k) = dp_k_opt {
+                    let mut vl: Vec<usize> = if let Some(chosen_k) = dp_k_opt {
                         max_extra.iter().map(|&me| 1 + me.min(chosen_k)).collect()
                     } else {
                         schedule_dspark_varlen_by_confidence(total_budget, &cal_confs, &max_extra)
                     };
+                    // Wave 38B: When `dp_k > 0`, per-stream `SA-16` matches with `m.len >= dp_k`
+                    // (and meeting `sa16_min_match_len` for stochastic) override ONLY their own
+                    // slot with `point_mass_draft: true` while non-matching streams continue
+                    // verifying DSpark `k = dp_k` untouched!
+                    if let Some(chosen_k) = dp_k_opt {
+                        for s_idx in 0..nb {
+                            if let Some(m) = valid_pld_matches[s_idx]
+                                && m.len >= chosen_k
+                            {
+                                let sa_k = m.len.min(max_extra[s_idx]).min(MAX_K);
+                                if sa_k >= vl[s_idx].saturating_sub(1) && sa_k > 0 {
+                                    d[s_idx][..sa_k].copy_from_slice(&m.draft[..sa_k]);
+                                    vl[s_idx] = 1 + sa_k;
+                                    stream_is_pm[s_idx] = true;
+                                }
+                            }
+                        }
+                    }
                     (d, rc, vl, d_us, false)
                 }
             }
@@ -6520,28 +6656,40 @@ impl Gb300ModelRunner {
             .iter()
             .enumerate()
             .any(|(s_idx, it)| it.temperature > 1e-4 && verify_lens[s_idx] > 1);
-        // Wave 36B: Zero-gather sharded reject-verify now supports BOTH `top_p == 1.0` AND `top_p < 1.0`!
+        let any_dspark_verify =
+            (0..nb).any(|s_idx| verify_lens[s_idx] > 1 && !stream_is_pm[s_idx]);
+        // Wave 36B + 38B: Zero-gather sharded reject-verify supports `top_p <= 1.0`, mixed
+        // `by_k_dspark` + `by_k_pm` (`point_mass_draft: true`), and pure `SA-16` (`dp_k == 0`)!
         let use_dp_sharded_prob_verify = any_stochastic_reject
             && self.dp_attn_enabled
             && self.ep_size > 1
+            && self.head_weight.is_some()
             && self.dspark.as_ref().is_some_and(|d| {
-                d.dp_prob_last_valid
-                    && d.dp_prob_max_streams >= nb
-                    && d.dp_prob_last_draft_slots.len() == nb
-                    && d.dp_prob_last_q_probs.len() == nb
+                if any_dspark_verify {
+                    d.dp_prob_last_valid
+                        && d.dp_prob_max_streams >= nb
+                        && d.dp_prob_last_draft_slots.len() == nb
+                        && d.dp_prob_last_q_probs.len() == nb
+                } else {
+                    d.dp_prob_max_streams >= 1
+                }
             });
 
         let (sharded_verify_out, target_preds) = if use_dp_sharded_prob_verify {
             let (draft_slots, draft_q_probs, draft_q_meta, draft_block_size, draft_has_top_p) = {
                 let dsp = self.dspark.as_mut().context("dspark not loaded")?;
                 dsp.dp_prob_last_valid = false;
-                (
-                    std::mem::take(&mut dsp.dp_prob_last_draft_slots),
-                    std::mem::take(&mut dsp.dp_prob_last_q_probs),
-                    std::mem::take(&mut dsp.dp_prob_last_q_meta),
-                    dsp.dp_prob_last_block,
-                    dsp.dp_prob_last_has_top_p,
-                )
+                if any_dspark_verify {
+                    (
+                        std::mem::take(&mut dsp.dp_prob_last_draft_slots),
+                        std::mem::take(&mut dsp.dp_prob_last_q_probs),
+                        std::mem::take(&mut dsp.dp_prob_last_q_meta),
+                        dsp.dp_prob_last_block,
+                        dsp.dp_prob_last_has_top_p,
+                    )
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new(), 0usize, false)
+                }
             };
             let verify_has_top_p = draft_has_top_p || has_top_p;
             let mut verify_streams = Vec::with_capacity(nb);
@@ -6556,18 +6704,30 @@ impl Gb300ModelRunner {
                 } else {
                     (0.0, 1.0, 0)
                 };
+                let is_pm = stream_is_pm[s_idx] && k_s > 0;
+                let (dslot, dq_probs, dq_meta) = if is_pm {
+                    (usize::MAX, [1.0f32; MAX_K], [[0.0f32; 3]; MAX_K])
+                } else if k_s == 0 {
+                    (usize::MAX, [0.0f32; MAX_K], [[0.0f32; 3]; MAX_K])
+                } else {
+                    (
+                        draft_slots[s_idx],
+                        draft_q_probs[s_idx],
+                        draft_q_meta
+                            .get(s_idx)
+                            .copied()
+                            .unwrap_or([[0.0f32; 3]; MAX_K]),
+                    )
+                };
                 verify_streams.push(super::dp_attn::DpProbVerifyStream {
                     stream_idx: s_idx,
                     row_off: row_offsets[s_idx],
                     k_steps: k_s,
-                    draft_slot: draft_slots[s_idx],
-                    point_mass_draft: false,
+                    draft_slot: dslot,
+                    point_mass_draft: is_pm,
                     draft_ids: all_drafts[s_idx],
-                    draft_q_probs: draft_q_probs[s_idx],
-                    draft_q_meta: draft_q_meta
-                        .get(s_idx)
-                        .copied()
-                        .unwrap_or([[0.0f32; 3]; MAX_K]),
+                    draft_q_probs: dq_probs,
+                    draft_q_meta: dq_meta,
                     temperature: temp,
                     top_p: tp,
                     rng_seed: seed,
@@ -6647,8 +6807,9 @@ impl Gb300ModelRunner {
             (None, preds)
         };
 
+        let any_pm_stream = stream_is_pm.iter().any(|&v| v);
         let mut results = Vec::with_capacity(nb);
-        let mut pld_outcomes: Vec<(usize, usize, usize)> = if used_pld {
+        let mut pld_outcomes: Vec<(usize, usize, usize)> = if used_pld || any_pm_stream {
             Vec::with_capacity(nb)
         } else {
             Vec::new()
@@ -6716,7 +6877,7 @@ impl Gb300ModelRunner {
                 n_accepted = greedy_acc;
             }
             if k_s >= 1 {
-                if used_pld {
+                if used_pld || stream_is_pm[s_idx] {
                     let ng = it.pld_match.map_or(3, |m| m.ngram_len);
                     pld_outcomes.push((ng, k_s, n_accepted));
                 } else if dp_chosen_k.is_some() {
@@ -6774,10 +6935,11 @@ impl Gb300ModelRunner {
                 );
             }
         }
-        if used_pld {
+        if used_pld || !pld_outcomes.is_empty() {
             self.dspark_controller
                 .observe_pld_batch_step(nb, &pld_outcomes, verify_us);
-        } else if draft_us > 0 {
+        }
+        if !used_pld && draft_us > 0 {
             self.dspark_controller
                 .observe_dspark_batch_cost(nb, draft_us.saturating_add(verify_us));
         }

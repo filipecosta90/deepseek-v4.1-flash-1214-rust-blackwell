@@ -21,7 +21,22 @@
 //! - Sliced Shared Expert (slicing `shared_w13`/`shared_w2` on-the-fly when `dp_shared_full`)
 //!   + `EP=N` Routed MoE + single `ds_p2p_allreduce_add_f32_to_bf16` -> `ds_hc_post_bf16`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Coordinator-published dedicated Wave 38A mirror slot (`narrow_mirror_base + mirror_idx`)
+/// for the single active lockstep `DpTpPrefillLarge` call (`usize::MAX` = legacy `tp_slot`).
+static ACTIVE_TP_PREFILL_MIRROR_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[inline]
+pub(crate) fn set_active_tp_prefill_mirror_slot(slot: Option<usize>) {
+    ACTIVE_TP_PREFILL_MIRROR_SLOT.store(slot.unwrap_or(usize::MAX), Ordering::Release);
+}
+
+#[inline]
+fn active_tp_prefill_mirror_slot() -> Option<usize> {
+    let raw = ACTIVE_TP_PREFILL_MIRROR_SLOT.load(Ordering::Acquire);
+    (raw != usize::MAX).then_some(raw)
+}
 
 use anyhow::{Context, Result, bail, ensure};
 use ds_config::ds41;
@@ -44,6 +59,106 @@ pub(crate) fn tp_prefill_env_enabled() -> bool {
         std::env::var("SAGE_C1_TP_PREFILL")
             .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
     })
+}
+
+/// Returns `true` unless `SAGE_C1_CP_PREFILL` is explicitly disabled (`"0"` or `"false"`).
+#[inline]
+pub(crate) fn cp_prefill_env_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_C1_CP_PREFILL")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// One outer sequence-parallel strip `[strip_start .. strip_start + strip_k)` for Wave 38B `CP2`/`CP4`.
+#[derive(Debug, Clone, Copy)]
+struct CpStrip {
+    strip_start: usize,
+    strip_k: usize,
+    bounds: [usize; 5],
+    rank_counts: [i32; 16],
+    my_off: usize,
+    my_k: usize,
+    my_compact_off: usize,
+    last_r: usize,
+}
+
+/// Partitions `[0 .. k)` into ring-safe outer strips (`<= 4096.min(PREFILL_WIN_RING - 256)`) with
+/// contiguous 16-aligned global boundaries (`start_pos + bounds[r]` always even so `compress_ratio == 2`
+/// pairs are never split across ranks, and every rank's `my_k <= strip_m`).
+fn build_cp_strips(
+    start_pos: usize,
+    k: usize,
+    ep_n: usize,
+    rank: usize,
+    strip_m: usize,
+) -> (Vec<CpStrip>, usize, usize) {
+    let ring_safe = PREFILL_WIN_RING.saturating_sub(256);
+    let max_per_rank = strip_m & !15;
+    let cp_strip_m = (4096usize
+        .min(ring_safe)
+        .min(ep_n.saturating_mul(max_per_rank))
+        & !15)
+        .max(512usize.min(ep_n.saturating_mul(strip_m)));
+    let mut strips = Vec::new();
+    let mut per_rank_tot = [0usize; 4];
+    let mut compact_cur = 0usize;
+    let mut strip_start = 0usize;
+    while strip_start < k {
+        let strip_k = (k - strip_start).min(cp_strip_m);
+        let strip_end = strip_start + strip_k;
+        let mut bounds = [strip_end; 5];
+        bounds[0] = strip_start;
+        for r in 1..ep_n {
+            let rem_ranks = ep_n - r;
+            let g_target = (start_pos + strip_start + (strip_k * r) / ep_n + 8) & !15;
+            let g_lo = (start_pos + bounds[r - 1])
+                .max((start_pos + strip_end).saturating_sub(rem_ranks * strip_m));
+            let g_hi = (start_pos + strip_end).min(start_pos + bounds[r - 1] + strip_m);
+            let g_lo_16 = (g_lo + 15) & !15;
+            let g_hi_16 = g_hi & !15;
+            let g_b = if g_lo_16 <= g_hi_16 {
+                g_target.clamp(g_lo_16, g_hi_16)
+            } else {
+                let g_lo_2 = (g_lo + 1) & !1;
+                let g_hi_2 = g_hi & !1;
+                if g_lo_2 <= g_hi_2 {
+                    (g_target & !1).clamp(g_lo_2, g_hi_2)
+                } else {
+                    g_target.clamp(g_lo, g_hi)
+                }
+            };
+            bounds[r] = g_b - start_pos;
+        }
+        bounds[ep_n] = strip_end;
+        let mut rank_counts = [0i32; 16];
+        let mut last_r = 0usize;
+        for r in 0..ep_n {
+            let c = bounds[r + 1] - bounds[r];
+            rank_counts[r] = count_i32(c);
+            per_rank_tot[r] += c;
+            if c > 0 {
+                last_r = r;
+            }
+        }
+        let my_off = bounds[rank] - strip_start;
+        let my_k = bounds[rank + 1] - bounds[rank];
+        strips.push(CpStrip {
+            strip_start,
+            strip_k,
+            bounds,
+            rank_counts,
+            my_off,
+            my_k,
+            my_compact_off: compact_cur,
+            last_r,
+        });
+        compact_cur += my_k;
+        strip_start = strip_end;
+    }
+    let max_rank_k = per_rank_tot[..ep_n].iter().copied().max().unwrap_or(0);
+    (strips, compact_cur, max_rank_k)
 }
 
 /// Carves 256-byte-aligned `(w_dst, s_sw_dst)` staging slices from the dead tail of `prefill.q`,
@@ -98,7 +213,12 @@ impl Gb300ModelRunner {
             && self.scratch.max_batch > 1
             && !self.layers.is_empty()
             && tp_prefill_env_enabled()
-            && (start_pos == 0 || self.tp_replica_state == Some((global_slot, start_pos)))
+            && (start_pos == 0
+                || self.tp_replica_state == Some((global_slot, start_pos))
+                || self
+                    .narrow_mirrors
+                    .get(global_slot)
+                    .is_some_and(|e| e.synced_pos == start_pos))
     }
 
     /// Releases the non-owner TP prefill KV replica in `tp_slot = scratch.max_batch - 1` across
@@ -175,15 +295,24 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
-    /// Pre-warms every TP-sliced cuBLASLt `(M, N, K)` GEMM heuristic used inside
-    /// [`Self::forward_tp_prefill_large_body`] for all distinct strip sizes derived from
-    /// `(k, dec_k)` on this rank, then synchronizes all `ep_size` threads on `ep_barrier` so no
-    /// rank can ever trigger `cuLibraryLoadData()` while a sibling GPU is spinning in P2P Ring.
+    /// Pre-warms every TP-sliced and CP4 full-width cuBLASLt `(M, N, K)` GEMM heuristic used inside
+    /// [`Self::forward_tp_prefill_large_body`] on this rank, then synchronizes all `ep_size` threads
+    /// on `ep_barrier` so no rank can ever trigger `cuLibraryLoadData()` while a sibling GPU is
+    /// spinning in P2P Ring.
     ///
     /// # Errors
     ///
     /// Propagates any stream sync error after completing the cross-rank `ep_barrier`.
-    pub(crate) fn warm_tp_prefill_cublaslt_and_sync(&mut self, k: usize, dec_k: usize) -> Result<()> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "pre-warms both TP-sliced and CP4 full-width cuBLASLt heuristics before ep_barrier"
+    )]
+    pub(crate) fn warm_tp_prefill_cublaslt_and_sync(
+        &mut self,
+        tp_k: usize,
+        tp_dec_k: usize,
+        cp_my_ks: &[usize],
+    ) -> Result<()> {
         if self.ep_size <= 1 || self.layers.is_empty() {
             return Ok(());
         }
@@ -193,7 +322,7 @@ impl Gb300ModelRunner {
         let strip_cap = ps.strip_m;
         let mut shapes = [0usize; 4];
         let mut n_shapes = 0usize;
-        for raw in [k, dec_k] {
+        for raw in [tp_k, tp_dec_k] {
             if raw == 0 {
                 continue;
             }
@@ -319,8 +448,33 @@ impl Gb300ModelRunner {
                 };
             }
 
-            // 3. Sliced shared expert (extracting on-the-fly when dp_shared_full)
-            if self.dp_shared_full {
+            // 3. Sliced shared expert (boot-time `shared_w{13,2}_tp` when available, else on-the-fly extract).
+            if let (Some(w13_tp), Some(w2_tp)) =
+                (l0.shared_w13_tp.as_ref(), l0.shared_w2_tp.as_ref())
+            {
+                let _ = unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                        w13_tp.weight.as_ptr(),
+                        w13_tp.scale_swizzled.as_ptr(),
+                        ps.ffn_gate.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(w13_tp.n),
+                        count_i32(w13_tp.k),
+                        s,
+                    )
+                };
+                let _ = unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                        w2_tp.weight.as_ptr(),
+                        w2_tp.scale_swizzled.as_ptr(),
+                        ps.sub_out.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(w2_tp.n),
+                        count_i32(w2_tp.k),
+                        s,
+                    )
+                };
+            } else if self.dp_shared_full {
                 let inter_full = l0.shared_w2.k;
                 let inter_len = inter_full / ep_n;
                 let inter_start = rank * inter_len;
@@ -516,6 +670,170 @@ impl Gb300ModelRunner {
             self.warmed_tp_prefill_m.insert(wm);
         }
 
+        // Wave 38B: Pre-warm full-width CP4 cuBLASLt shapes for every distinct local `my_k` BEFORE `ep_barrier`!
+        for &wm in cp_my_ks {
+            if wm == 0 || wm > strip_cap || self.warmed_cp_prefill_m.contains(&wm) {
+                continue;
+            }
+            any_warmed = true;
+            let sm = count_i32(wm);
+            let l0 = &self.layers[0];
+            let _ = unsafe {
+                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                    l0.wq_a_kv.weight.as_ptr(),
+                    l0.wq_a_kv.scale_swizzled.as_ptr(),
+                    ps.qr.as_ptr().cast_mut(),
+                    sm,
+                    count_i32(l0.wq_a_kv.n),
+                    count_i32(l0.wq_a_kv.k),
+                    s,
+                )
+            };
+            let _ = unsafe {
+                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                    ps.qr.as_ptr(),
+                    qr_kv_stride,
+                    l0.q_norm.as_ptr(),
+                    l0.wq_b.weight.as_ptr(),
+                    l0.wq_b.scale_swizzled.as_ptr(),
+                    ps.q_bf16_ptr(),
+                    sm,
+                    count_i32(l0.wq_b.n),
+                    count_i32(ds41::Q_LORA_RANK),
+                    ds41::RMS_NORM_EPS,
+                    s,
+                )
+            };
+            let _ = unsafe {
+                ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+                    l0.wo_a.weight.as_ptr(),
+                    l0.wo_a.scale_swizzled.as_ptr(),
+                    ps.o_lora.as_ptr().cast_mut(),
+                    sm,
+                    count_i32(ds41::O_GROUPS),
+                    count_i32(ds41::O_LORA_RANK),
+                    count_i32(group_in_dim),
+                    s,
+                )
+            };
+            let _ = unsafe {
+                ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                    ps.o_lora.as_ptr(),
+                    l0.wo_b.weight.as_ptr(),
+                    l0.wo_b.scale_swizzled.as_ptr(),
+                    ps.sub_out.as_ptr().cast_mut(),
+                    sm,
+                    count_i32(l0.wo_b.n),
+                    count_i32(l0.wo_b.k),
+                    s,
+                )
+            };
+            let _ = unsafe {
+                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                    l0.shared_w13.weight.as_ptr(),
+                    l0.shared_w13.scale_swizzled.as_ptr(),
+                    ps.ffn_gate.as_ptr().cast_mut(),
+                    sm,
+                    count_i32(l0.shared_w13.n),
+                    count_i32(l0.shared_w13.k),
+                    s,
+                )
+            };
+            let _ = unsafe {
+                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                    l0.shared_w2.weight.as_ptr(),
+                    l0.shared_w2.scale_swizzled.as_ptr(),
+                    ps.sub_out.as_ptr().cast_mut(),
+                    sm,
+                    count_i32(l0.shared_w2.n),
+                    count_i32(l0.shared_w2.k),
+                    s,
+                )
+            };
+            let _ = unsafe {
+                ffi::ds_cublaslt_bf16_gemm_f32(
+                    ps.h_norm.as_ptr(),
+                    l0.gate_weight.as_ptr(),
+                    ps.gate_logits.as_ptr().cast_mut(),
+                    sm,
+                    count_i32(ds41::N_ROUTED_EXPERTS),
+                    d,
+                    s,
+                )
+            };
+            if let Some(eng) = self.layers.iter().find_map(|l| l.engram.as_ref()) {
+                let _ = unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                        ps.h_hc.as_ptr(),
+                        eng.wkv.weight.as_ptr(),
+                        eng.wkv.scale_swizzled.as_ptr(),
+                        ps.engram_kv_proj.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(eng.wkv.n),
+                        count_i32(eng.wkv.k),
+                        s,
+                    )
+                };
+            }
+            if let Some((comp, idx)) = self
+                .layers
+                .iter()
+                .find_map(|l| l.compressor.as_ref().zip(l.indexer.as_ref()))
+            {
+                let _ = unsafe {
+                    ffi::ds_cublaslt_bf16_gemm_f32(
+                        ps.h_norm.as_ptr(),
+                        comp.wkv.as_ptr(),
+                        ps.comp_kv_f32.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(ds41::HEAD_DIM),
+                        d,
+                        s,
+                    )
+                };
+                if let Some(ref wk) = idx.wk {
+                    let _ = unsafe {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            ps.comp_latent.as_ptr(),
+                            wk.as_ptr(),
+                            ps.idx_k_raw_f32.as_ptr().cast_mut(),
+                            sm,
+                            count_i32(ds41::INDEX_HEAD_DIM),
+                            count_i32(ds41::HEAD_DIM),
+                            s,
+                        )
+                    };
+                }
+                let _ = unsafe {
+                    ffi::ds_cublaslt_bf16_gemm_f32(
+                        ps.h_norm.as_ptr(),
+                        idx.weights_proj.as_ptr(),
+                        ps.idx_w_f32.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(ds41::INDEX_N_HEADS),
+                        d,
+                        s,
+                    )
+                };
+                let _ = unsafe {
+                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                        ps.qr.as_ptr(),
+                        qr_kv_stride,
+                        l0.q_norm.as_ptr(),
+                        idx.wq_b.weight.as_ptr(),
+                        idx.wq_b.scale_swizzled.as_ptr(),
+                        ps.idx_q_bf16.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(idx.wq_b.n),
+                        count_i32(idx.wq_b.k),
+                        ds41::RMS_NORM_EPS,
+                        s,
+                    )
+                };
+            }
+            self.warmed_cp_prefill_m.insert(wm);
+        }
+
         let sync_res = if any_warmed {
             self.stream.sync()
         } else {
@@ -583,8 +901,21 @@ impl Gb300ModelRunner {
         let ep_n = self.ep_size;
         let rank = self.ep_rank;
         let is_owner = rank == owner_rank;
+        // Wave 38A/38B: When Rank 0 allocated a dedicated Narrow mirror slot
+        // (`narrow_mirror_base + mirror_idx`, strictly distinct from `dummy_slot = max_batch - 1`),
+        // write non-owner KV directly into that mirror slot and retain it across `is_final` for
+        // `0.00 ms` Cold Prefill -> Narrow TP=2/4 Decode handoff!
+        let narrow_mirror_slot = active_tp_prefill_mirror_slot().filter(|&ms| {
+            self.narrow_max_slots > 0
+                && ms >= self.narrow_mirror_base
+                && ms < self.narrow_mirror_base + self.narrow_max_slots
+        });
+        let retain_narrow_mirror =
+            narrow_mirror_slot.is_some() && super::narrow_tp_env_enabled();
         let kv_slot = if is_owner {
             dp_local_slot
+        } else if let Some(ms) = narrow_mirror_slot {
+            ms
         } else {
             self.scratch.max_batch - 1
         };
@@ -600,11 +931,13 @@ impl Gb300ModelRunner {
             pre_err = Err(e);
         }
         if !is_owner && pre_err.is_ok() {
-            if let Err(e) = self.ensure_local_tp_kv_pages_writable_range(kv_slot, start_pos, start_pos + k) {
+            if let Err(e) =
+                self.ensure_local_tp_kv_pages_writable_range(kv_slot, start_pos, start_pos + k)
+            {
                 pre_err = Err(e);
             }
         }
-        if pre_err.is_ok() {
+        if pre_err.is_ok() && !retain_narrow_mirror {
             self.tp_replica_state = Some((global_slot, start_pos + k));
         }
 
@@ -627,15 +960,32 @@ impl Gb300ModelRunner {
             n_layers,
         );
         let encoder_only_chunk = yoco.active_layers <= ENC_SWA_LAYERS && n_layers > ENC_SWA_LAYERS;
-        let need_dspark_seed = is_owner
-            && self.dspark.is_some()
+        let any_rank_needs_dspark_seed = self.dspark.is_some()
             && !encoder_only_chunk
             && (self.in_warmup
                 || is_final
                 || prefill_chunk_needs_dspark_seed(start_pos, k, prompt_len, shared_target));
+        let need_dspark_seed = is_owner && any_rank_needs_dspark_seed;
         let dspark_cap = if yoco.dec_k > 0 { yoco.dec_k } else { k };
         let dspark_tail_m = dspark_cap.min(PREFILL_DSPARK_TAIL_M.min(strip_m));
         let dspark_tail_off = k - dspark_tail_m;
+
+        // Wave 38B: True `CP2`/`CP4` sequence-parallel cold prefill plan (identical decision on all ranks!).
+        let (cp_strips, cp_total_my_k, cp_max_rank_k) = if cp_prefill_env_enabled()
+            && self.dp_shared_full
+            && (ep_n == 2 || ep_n == 4)
+            && k >= 512
+            && self.ep_size == ep_n
+        {
+            build_cp_strips(start_pos, k, ep_n, rank, strip_m)
+        } else {
+            (Vec::new(), 0, 0)
+        };
+        let use_cp_prefill = !cp_strips.is_empty()
+            && (yoco.active_layers <= ENC_SWA_LAYERS
+                || (yoco.dec_off == 0 && yoco.dec_k >= 512)
+                || yoco.dec_off >= cp_max_rank_k);
+        let cp_decoder = use_cp_prefill && yoco.dec_off == 0 && yoco.dec_k >= 512;
 
         // Owner-only incremental 128-token WindowBlock capture plan (layers 0..=20 + MTP tail).
         let (block_ids, block_mtp_slots, wb_bank_idx) = if is_owner
@@ -737,8 +1087,26 @@ impl Gb300ModelRunner {
         };
         std::sync::atomic::fence(Ordering::Release);
 
-        // Pre-warm every TP GEMM shape & synchronize all ranks on `ep_barrier` BEFORE checking `pre_err`.
-        let warm_res = self.warm_tp_prefill_cublaslt_and_sync(k, yoco.dec_k);
+        // Pre-warm every TP + CP4 GEMM shape & synchronize all ranks on `ep_barrier` BEFORE checking `pre_err`.
+        let mut cp_warm_ks = Vec::new();
+        if use_cp_prefill {
+            for st in &cp_strips {
+                if st.my_k > 0 && !cp_warm_ks.contains(&st.my_k) {
+                    cp_warm_ks.push(st.my_k);
+                }
+            }
+        }
+        let (warm_tp_k, warm_tp_dec_k) = if use_cp_prefill {
+            if cp_decoder || yoco.active_layers <= ENC_SWA_LAYERS {
+                (0, 0)
+            } else {
+                (0, yoco.dec_k)
+            }
+        } else {
+            (k, yoco.dec_k)
+        };
+        let warm_res =
+            self.warm_tp_prefill_cublaslt_and_sync(warm_tp_k, warm_tp_dec_k, &cp_warm_ks);
         pre_err?;
         warm_res?;
 
@@ -811,11 +1179,1411 @@ impl Gb300ModelRunner {
         let wo_b_k_start = my_g_start * ds41::O_LORA_RANK;
         let wo_b_k_len = my_g_count * ds41::O_LORA_RANK;
 
-        // Owner always commits trailing 256-tok window_kv (for decode/next chunk); non-owner only
-        // needs window_kv committed when `!is_final` (so multi-chunk cold prefill has exact SWA KV).
-        let need_win_commit = is_owner || !is_final;
+        // Owner always commits trailing 256-tok window_kv (for decode/next chunk); non-owner also
+        // commits when `!is_final` (multi-chunk prefill) OR when retaining a Wave 38A narrow replica!
+        let need_win_commit = is_owner || !is_final || retain_narrow_mirror;
+        // SAFETY: host-side cached env lookup returning `SAGE_PREFILL_NVFP4_ACT` mode in `0..=2`.
+        let prefill_nvf4 = unsafe { ffi::ds_moe_prefill_nvfp4_act_mode() };
+        let swap = self.swap_stream.raw();
+        let h_hc_bytes = prefill.h_hc.len() * std::mem::size_of::<u16>();
 
-        for lid in 0..yoco.active_layers {
+        // =========================================================================
+        // Wave 38B: True `CP2`/`CP4` Sequence-Parallel Cold Prefill (`k >= 512`)
+        // =========================================================================
+        let mut tp_layer_start = 0usize;
+        if use_cp_prefill {
+            let cp_layer_end = if cp_decoder {
+                yoco.active_layers
+            } else {
+                yoco.active_layers.min(ENC_SWA_LAYERS)
+            };
+            let live_h_a_bytes = cp_total_my_k * hc_u * d_u * std::mem::size_of::<u16>();
+            let mut cp_aux_kv_pending = false;
+
+            for lid in 0..cp_layer_end {
+                let layer = &self.layers[lid];
+                let is_last = lid + 1 == n_layers;
+                let is_dec = lid >= ENC_SWA_LAYERS;
+                let l_min_win_pos = if is_dec {
+                    dec_min_win_pos
+                } else {
+                    enc_min_win_pos
+                };
+                let rope_ptr = if layer.compress_ratio == 0 {
+                    self.rope_cos_sin_sw.as_ptr()
+                } else {
+                    self.rope_cos_sin.as_ptr()
+                };
+
+                // DSpark tail extraction on L37..=L39 when CP4 stays through the decoder!
+                if cp_decoder && any_rank_needs_dspark_seed && (37..=39).contains(&lid) {
+                    debug_assert!(layer.indexer.is_none(), "L37..L39 must not read cand_blocks");
+                    for st in &cp_strips {
+                        let ov_s = st.strip_start.max(dspark_tail_off);
+                        let ov_e = (st.strip_start + st.strip_k).min(k);
+                        if ov_s >= ov_e {
+                            continue;
+                        }
+                        let my_s = st.bounds[rank].max(ov_s);
+                        let my_e = st.bounds[rank + 1].min(ov_e);
+                        let my_cnt = my_e.saturating_sub(my_s);
+                        if my_cnt > 0 {
+                            let src_compact = st.my_compact_off + (my_s - st.bounds[rank]);
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_extract_hc_mean_bf16(
+                                        h_a.add(src_compact * hc_u * d_u),
+                                        prefill
+                                            .dspark_main_hidden_ptr()
+                                            .add((my_s - dspark_tail_off) * 3 * d_u),
+                                        count_i32(lid - 37),
+                                        3,
+                                        count_i32(my_cnt),
+                                        d,
+                                        hc,
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_dspark_extract_hc_mean",
+                            )?;
+                        }
+                        if lid == 39 {
+                            let mut dsp_rc = [0i32; 16];
+                            for r in 0..ep_n {
+                                let rs = st.bounds[r].max(ov_s);
+                                let re = st.bounds[r + 1].min(ov_e);
+                                dsp_rc[r] = count_i32(re.saturating_sub(rs));
+                            }
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_p2p_allgather_var_bytes(
+                                        count_i32(rank),
+                                        std::ptr::null(),
+                                        prefill
+                                            .dspark_main_hidden_ptr()
+                                            .add((ov_s - dspark_tail_off) * 3 * d_u)
+                                            .cast(),
+                                        dsp_rc.as_ptr(),
+                                        count_i32(3 * d_u * std::mem::size_of::<u16>()),
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_dspark_tail_allgather",
+                            )?;
+                        }
+                    }
+                }
+
+                // Wait any prior layer's `aux_stream` WindowBlock D2H / `win_kv_commit` before writing `prefill_win_kv`.
+                if cp_aux_kv_pending {
+                    self.ev_join_kv.wait_on(&self.stream)?;
+                    cp_aux_kv_pending = false;
+                }
+
+                // Stage prior valid sliding window from `window_kv[lid][kv_slot]` into rolling `prefill_win_kv`.
+                let win_slot_off = (lid * max_b + kv_slot) * win_ring_bytes;
+                let win_slot_ptr =
+                    unsafe { self.scratch.window_kv.as_ptr().cast_mut().add(win_slot_off) };
+                let copy_prev = start_pos
+                    .saturating_sub(l_min_win_pos)
+                    .min(ds41::SLIDING_WINDOW);
+                if copy_prev > 0 {
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_prefill_window_kv_prepare_mxfp8(
+                                win_slot_ptr,
+                                prefill.prefill_win_kv.as_ptr().cast_mut(),
+                                count_i32(start_pos),
+                                count_i32(copy_prev),
+                                count_i32(WINDOW_RING_CAP),
+                                count_i32(PREFILL_WIN_RING),
+                                s,
+                            )
+                        },
+                        "cp_prefill_win_kv_prepare",
+                    )?;
+                }
+
+                let is_dead_l20 = encoder_only_chunk && lid == ENC_SWA_LAYERS - 1;
+                let is_dead_l39 = is_last && !is_final && layer.compressor.is_none();
+
+                // Active KV source pointers for Sparse MLA (bound to `kv_slot` on every rank).
+                let (comp_ptr, comp_pt_ptr, comp_max_pages, max_comp, topk_attn) =
+                    if let Some(src) = layer.kv_src_idx {
+                        let clen = self.scratch.compress_max_lens[src];
+                        let pkv = &self.scratch.paged_kv[src];
+                        (
+                            pkv.compress_kv_pool.as_ptr(),
+                            pkv.slot_page_table_ptr(kv_slot),
+                            pkv.max_pages_i32(),
+                            count_i32(clen),
+                            count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
+                        )
+                    } else {
+                        (
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            0,
+                            0,
+                            count_i32(ds41::SLIDING_WINDOW),
+                        )
+                    };
+
+                let n_strips = cp_strips.len();
+                for (st_idx, st) in cp_strips.iter().enumerate() {
+                    if cp_aux_kv_pending {
+                        self.ev_join_kv.wait_on(&self.stream)?;
+                        cp_aux_kv_pending = false;
+                    }
+                    let my_k = st.my_k;
+                    let sm = count_i32(my_k);
+                    let strip_k = st.strip_k;
+                    let g_strip_start = start_pos + st.strip_start;
+                    let g_strip_end = g_strip_start + strip_k;
+                    let is_last_strip = st_idx + 1 == n_strips;
+
+                    let h_a_s = unsafe { h_a.add(st.my_compact_off * hc_u * d_u) };
+                    let h_b_strip = unsafe { h_b.add(st.my_compact_off * hc_u * d_u) };
+                    let pm_a_s = unsafe { pm_a.add(st.my_compact_off * hc_u) };
+                    let pm_b_strip = unsafe { pm_b.add(st.my_compact_off * hc_u) };
+                    let post_s = prefill.post_mix.as_ptr().cast_mut();
+                    let comb_s = prefill.comb_mix.as_ptr().cast_mut();
+                    let h_norm_local = prefill.h_norm.as_ptr().cast_mut();
+                    let sub_out_local = prefill.sub_out.as_ptr().cast_mut();
+                    let pos_s = unsafe { in_bank.d_pos_ids.as_ptr().add(st.bounds[rank]) };
+                    let slot_s = unsafe { in_bank.d_seq_slots.as_ptr().add(st.bounds[rank]) };
+                    let topk_s = unsafe {
+                        prefill
+                            .d_active_topk_idxs
+                            .as_ptr()
+                            .cast_mut()
+                            .add(st.my_compact_off * topk_row)
+                    };
+                    let cand_s = unsafe {
+                        prefill
+                            .cand_blocks
+                            .as_ptr()
+                            .cast_mut()
+                            .add(st.my_compact_off * ds41::CANDIDATE_TOPK_BLOCKS)
+                    };
+
+                    // 1. L0: local embed + vision inject for `[bounds[rank] .. bounds[rank+1])`.
+                    if lid == 0 && my_k > 0 {
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_cuda_memcpy_d2d(
+                                    pm_a_s.cast(),
+                                    prefill.d_init_pre.as_ptr().cast(),
+                                    my_k * hc_u * 4,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_init_pre_mix",
+                        )?;
+                        if let Some(ref embed) = self.embed_weight {
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_embed_expand_hc_bf16(
+                                        in_bank.d_token_ids.as_ptr().add(st.bounds[rank]),
+                                        embed.as_ptr(),
+                                        h_a_s,
+                                        sm,
+                                        d,
+                                        hc,
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_embed_expand_hc",
+                            )?;
+                        }
+                        if !encoded_images.is_empty()
+                            && let Some(ref vis) = self.vision
+                        {
+                            unsafe {
+                                vis.inject_into_chunk(
+                                    encoded_images,
+                                    start_pos + st.bounds[rank],
+                                    my_k,
+                                    h_a_s,
+                                    &self.stream,
+                                )?;
+                            }
+                        }
+                    }
+
+                    // 2. L1, L14 Engram: read ONLY this rank's `my_k` rows (`4x` less PCIe & compute!).
+                    if let Some(ref eng) = layer.engram {
+                        wait_engram(eng.layer_hash_idx);
+                        if my_k > 0 {
+                            let eng_base = addr_ptr::<u16>(engram_ptrs[eng.layer_hash_idx]);
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                        eng_base.add(st.bounds[rank] * eng_row),
+                                        eng.wkv.weight.as_ptr(),
+                                        eng.wkv.scale_swizzled.as_ptr(),
+                                        prefill.engram_kv_proj.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(eng.wkv.n),
+                                        count_i32(eng.wkv.k),
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_engram_wkv",
+                            )?;
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_engram_gate_bf16(
+                                        h_a_s,
+                                        prefill.engram_kv_proj.as_ptr(),
+                                        eng.q_weight.as_ptr(),
+                                        eng.k_weight.as_ptr(),
+                                        sm,
+                                        d,
+                                        hc,
+                                        ds41::RMS_NORM_EPS,
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_engram_gate",
+                            )?;
+                        }
+                    }
+
+                    // 4. KV Projection & Tiny Linear-to-Ring All-Gather (`528 B/tok`, ~0.54 MB/rank).
+                    //    Stage inside separate `DeviceBuf` `prefill.sub_out` (100% dead until Step 6 `wo_b`
+                    //    and strictly disjoint from `_transient_arena`!).
+                    let kv_stage = prefill.sub_out.as_ptr().cast_mut().cast::<u8>();
+                    if my_k > 0 {
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
+                                    h_a_s,
+                                    pm_a_s,
+                                    layer.attn_norm.as_ptr(),
+                                    h_norm_local,
+                                    sm,
+                                    d,
+                                    hc,
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_hc_pre_attn_norm",
+                        )?;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                                    layer.wq_a_kv.weight.as_ptr(),
+                                    layer.wq_a_kv.scale_swizzled.as_ptr(),
+                                    prefill.qr.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(layer.wq_a_kv.n),
+                                    count_i32(layer.wq_a_kv.k),
+                                    s,
+                                )
+                            },
+                            "cp_prefill_wq_a_kv",
+                        )?;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_kv_norm_rope_linear_mxfp8(
+                                    prefill.qr.as_ptr().add(ds41::Q_LORA_RANK),
+                                    qr_kv_stride,
+                                    layer.kv_norm.as_ptr(),
+                                    rope_ptr,
+                                    pos_s,
+                                    kv_stage.add(st.my_off * WIN_KV_BYTES),
+                                    sm,
+                                    count_i32(ds41::HEAD_DIM),
+                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_kv_norm_rope_linear",
+                        )?;
+                    }
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_p2p_allgather_var_bytes(
+                                count_i32(rank),
+                                std::ptr::null(),
+                                kv_stage,
+                                st.rank_counts.as_ptr(),
+                                count_i32(WIN_KV_BYTES),
+                                s,
+                            )
+                        },
+                        "cp_prefill_kv_allgather",
+                    )?;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_prefill_win_kv_scatter_linear_to_ring(
+                                kv_stage,
+                                prefill.prefill_win_kv.as_ptr().cast_mut(),
+                                count_i32(g_strip_start),
+                                count_i32(strip_k),
+                                count_i32(PREFILL_WIN_RING),
+                                s,
+                            )
+                        },
+                        "cp_prefill_win_kv_scatter_linear_to_ring",
+                    )?;
+
+                    // 5. Compressor (`L2, L8, L14, L20`) & Packed `368 B` Paged-KV All-Gather.
+                    if let (Some(idx), Some(comp)) =
+                        (layer.indexer.as_ref(), layer.compressor.as_ref())
+                    {
+                        if my_k > 0 {
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_cublaslt_bf16_gemm_f32(
+                                        h_norm_local,
+                                        comp.wkv.as_ptr(),
+                                        prefill.comp_kv_f32.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(ds41::HEAD_DIM),
+                                        d,
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_comp_wkv",
+                            )?;
+                            let (sc_ptr, kv_st_ptr, sc_st_ptr) = if let Some(ref wg) = comp.wgate {
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_cublaslt_bf16_gemm_f32(
+                                            h_norm_local,
+                                            wg.as_ptr(),
+                                            prefill.comp_sc_f32.as_ptr().cast_mut(),
+                                            sm,
+                                            count_i32(ds41::HEAD_DIM),
+                                            d,
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_comp_wgate",
+                                )?;
+                                (
+                                    prefill.comp_sc_f32.as_ptr(),
+                                    self.scratch.comp_kv_state[comp.kv_src_idx]
+                                        .as_ptr()
+                                        .cast_mut(),
+                                    self.scratch.comp_sc_state[comp.kv_src_idx]
+                                        .as_ptr()
+                                        .cast_mut(),
+                                )
+                            } else {
+                                (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut())
+                            };
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_compressor_pool_norm_bf16(
+                                        prefill.comp_kv_f32.as_ptr(),
+                                        sc_ptr,
+                                        comp.norm.as_ptr(),
+                                        kv_st_ptr,
+                                        sc_st_ptr,
+                                        pos_s,
+                                        slot_s,
+                                        prefill.comp_latent.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(ds41::HEAD_DIM),
+                                        count_i32(comp.ratio),
+                                        ds41::RMS_NORM_EPS,
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_comp_pool_norm",
+                            )?;
+                        }
+
+                        // Dangling-even odd-end sync when `ratio == 2` and `g_strip_end` is odd!
+                        if comp.ratio == 2 && (g_strip_end & 1) == 1 && comp.wgate.is_some() {
+                            let pair_ring = count_i32(((g_strip_end - 1) >> 1) & 31);
+                            let dangle_buf = prefill.sub_out.as_ptr().cast_mut().cast::<u8>();
+                            let kv_st_ptr = self.scratch.comp_kv_state[comp.kv_src_idx]
+                                .as_ptr()
+                                .cast_mut();
+                            let sc_st_ptr = self.scratch.comp_sc_state[comp.kv_src_idx]
+                                .as_ptr()
+                                .cast_mut();
+                            if rank == st.last_r {
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_comp_state_pack_dangling_pair(
+                                            kv_st_ptr,
+                                            sc_st_ptr,
+                                            dangle_buf,
+                                            kv_slot_i32,
+                                            pair_ring,
+                                            count_i32(ds41::HEAD_DIM),
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_comp_pack_dangling",
+                                )?;
+                            }
+                            let mut dangle_rc = [0i32; 16];
+                            dangle_rc[st.last_r] = 1;
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_p2p_allgather_var_bytes(
+                                        count_i32(rank),
+                                        std::ptr::null(),
+                                        dangle_buf,
+                                        dangle_rc.as_ptr(),
+                                        4096,
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_comp_allgather_dangling",
+                            )?;
+                            if rank != st.last_r {
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_comp_state_scatter_dangling_pair(
+                                            dangle_buf,
+                                            kv_st_ptr,
+                                            sc_st_ptr,
+                                            kv_slot_i32,
+                                            pair_ring,
+                                            count_i32(ds41::HEAD_DIM),
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_comp_scatter_dangling",
+                                )?;
+                            }
+                        }
+
+                        let base_comp_slot = g_strip_start / comp.ratio;
+                        let mut rank_comp_counts = [0i32; 16];
+                        let mut total_comp = 0usize;
+                        for r in 0..ep_n {
+                            let g0 = start_pos + st.bounds[r];
+                            let g1 = start_pos + st.bounds[r + 1];
+                            let c = (g1 / comp.ratio) - (g0 / comp.ratio);
+                            rank_comp_counts[r] = count_i32(c);
+                            total_comp += c;
+                        }
+                        if total_comp > 0 {
+                            let comp_stage = prefill.sub_out.as_ptr().cast_mut().cast::<u8>();
+                            if my_k > 0 {
+                                let wk = idx.wk.as_ref().expect("kv source indexer owns wk");
+                                let kn =
+                                    idx.k_norm.as_ref().expect("kv source indexer owns k_norm");
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_cublaslt_bf16_gemm_f32(
+                                            prefill.comp_latent.as_ptr(),
+                                            wk.as_ptr(),
+                                            prefill.idx_k_raw_f32.as_ptr().cast_mut(),
+                                            sm,
+                                            count_i32(ds41::INDEX_HEAD_DIM),
+                                            count_i32(ds41::HEAD_DIM),
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_indexer_wk",
+                                )?;
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_indexer_append_k_and_rope_latent_fp4_pack_linear(
+                                            prefill.idx_k_raw_f32.as_ptr(),
+                                            kn.as_ptr(),
+                                            prefill.comp_latent.as_ptr(),
+                                            rope_ptr,
+                                            pos_s,
+                                            comp_stage,
+                                            count_i32(base_comp_slot),
+                                            sm,
+                                            count_i32(comp.ratio),
+                                            count_i32(ds41::HEAD_DIM),
+                                            count_i32(ds41::INDEX_HEAD_DIM),
+                                            count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                            ds41::RMS_NORM_EPS,
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_indexer_pack_linear",
+                                )?;
+                            }
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_p2p_allgather_var_bytes(
+                                        count_i32(rank),
+                                        std::ptr::null(),
+                                        comp_stage,
+                                        rank_comp_counts.as_ptr(),
+                                        368,
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_paged_kv_allgather",
+                            )?;
+                            check_cuda(
+                                unsafe {
+                                    let pkv = &self.scratch.paged_kv[comp.kv_src_idx];
+                                    ffi::ds_paged_kv_scatter_packed_fp4(
+                                        comp_stage,
+                                        pkv.index_k_pool.as_ptr().cast_mut(),
+                                        pkv.compress_kv_pool.as_ptr().cast_mut(),
+                                        pkv.page_table.as_ptr(),
+                                        pkv.max_pages_i32(),
+                                        kv_slot_i32,
+                                        count_i32(base_comp_slot),
+                                        count_i32(total_comp),
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_paged_kv_scatter",
+                            )?;
+                        }
+                    }
+
+                    // Overlap owner WindowBlock D2H (`lid < enc_layers`) + trailing `win_kv_commit` on `aux_stream`.
+                    let do_win_commit_now = is_last_strip && need_win_commit;
+                    let mut launched_aux_kv = false;
+                    if !win_bounce_win_ptr.is_null() && lid < enc_layers {
+                        for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
+                            let b_end = (b_idx + 1) * PREFIX_WIN_BLOCK;
+                            if b_end > g_strip_start && b_end <= g_strip_end {
+                                if !launched_aux_kv {
+                                    self.ev_fork_attn.record(&self.stream)?;
+                                    self.ev_fork_attn.wait_on(&self.aux_stream)?;
+                                    launched_aux_kv = true;
+                                }
+                                let ring_blk_off = ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING)
+                                    * WIN_KV_BYTES;
+                                let dst_off = bounce_slot * win_blk_bytes + lid * blk_bytes;
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_cuda_memcpy_d2h(
+                                            win_bounce_win_ptr.add(dst_off).cast(),
+                                            prefill
+                                                .prefill_win_kv
+                                                .as_ptr()
+                                                .add(ring_blk_off)
+                                                .cast(),
+                                            blk_bytes,
+                                            aux,
+                                        )
+                                    },
+                                    "cp_prefill_blk_save_win_kv",
+                                )?;
+                            }
+                        }
+                    }
+                    if do_win_commit_now {
+                        if !launched_aux_kv {
+                            self.ev_fork_attn.record(&self.stream)?;
+                            self.ev_fork_attn.wait_on(&self.aux_stream)?;
+                            launched_aux_kv = true;
+                        }
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_prefill_window_kv_commit_mxfp8(
+                                    prefill.prefill_win_kv.as_ptr(),
+                                    win_slot_ptr,
+                                    count_i32(start_pos),
+                                    m,
+                                    count_i32(PREFILL_WIN_RING),
+                                    count_i32(WINDOW_RING_CAP),
+                                    aux,
+                                )
+                            },
+                            "cp_prefill_win_kv_commit_aux",
+                        )?;
+                    }
+                    if launched_aux_kv {
+                        self.ev_join_kv.record(&self.aux_stream)?;
+                        cp_aux_kv_pending = true;
+                    }
+
+                    // Dead-L20 / Dead-L39 Skip: after KV AG + paged scatter + D2H/commit, skip attn & MoE!
+                    if is_dead_l20 || is_dead_l39 {
+                        continue;
+                    }
+
+                    // 6. 100% Local Full 64-Head Attention (ZERO weight copy, ZERO wo_b AR, ZERO TopK AG!).
+                    if my_k > 0 {
+                        if let Some(ref idx) = layer.indexer {
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_cublaslt_bf16_gemm_f32(
+                                        h_norm_local,
+                                        idx.weights_proj.as_ptr(),
+                                        prefill.idx_w_f32.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(ds41::INDEX_N_HEADS),
+                                        d,
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_indexer_weights_proj",
+                            )?;
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                        prefill.qr.as_ptr(),
+                                        qr_kv_stride,
+                                        layer.q_norm.as_ptr(),
+                                        idx.wq_b.weight.as_ptr(),
+                                        idx.wq_b.scale_swizzled.as_ptr(),
+                                        prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(idx.wq_b.n),
+                                        count_i32(idx.wq_b.k),
+                                        ds41::RMS_NORM_EPS,
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_indexer_wq_b",
+                            )?;
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_rope_bf16(
+                                        prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                        rope_ptr,
+                                        pos_s,
+                                        sm,
+                                        count_i32(ds41::INDEX_N_HEADS),
+                                        count_i32(ds41::INDEX_HEAD_DIM),
+                                        count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                        0,
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_indexer_rope_q",
+                            )?;
+                            let cand_mode = match lid {
+                                ds41::CANDIDATE_SOURCE_LAYER_ID => 1,
+                                layer_id if layer_id > ds41::CANDIDATE_SOURCE_LAYER_ID => 2,
+                                _ => 0,
+                            };
+                            let max_cand_blocks = self
+                                .scratch
+                                .max_seq_len
+                                .div_ceil(ds41::CANDIDATE_BLOCK_SIZE);
+                            let max_pos_in_slice =
+                                start_pos + st.bounds[rank + 1].saturating_sub(1);
+                            let (score_stride, cand_block_stride, idx_batch) =
+                                prefill_indexer_compact_plan(
+                                    max_pos_in_slice,
+                                    my_k,
+                                    idx.ratio,
+                                    self.scratch.compress_max_lens[idx.kv_src_idx],
+                                    cand_mode,
+                                    prefill.idx_score_scratch.len(),
+                                    prefill.cand_block_scores.len(),
+                                );
+                            let mut off = 0usize;
+                            while off < my_k {
+                                let sub = (my_k - off).min(idx_batch);
+                                check_cuda(
+                                    unsafe {
+                                        let pkv = &self.scratch.paged_kv[idx.kv_src_idx];
+                                        ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
+                                            prefill.idx_q_bf16.as_ptr().add(off * idx_q_row),
+                                            prefill
+                                                .idx_w_f32
+                                                .as_ptr()
+                                                .add(off * ds41::INDEX_N_HEADS),
+                                            pkv.index_k_pool.as_ptr(),
+                                            pkv.page_table.as_ptr(),
+                                            pkv.max_pages_i32(),
+                                            pos_s.add(off),
+                                            slot_s.add(off),
+                                            prefill.idx_score_scratch.as_ptr().cast_mut(),
+                                            prefill.cand_block_scores.as_ptr().cast_mut(),
+                                            cand_s.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
+                                            topk_s.add(off * topk_row),
+                                            count_i32(sub),
+                                            count_i32(ds41::SLIDING_WINDOW),
+                                            count_i32(PREFILL_WIN_RING),
+                                            count_i32(ds41::INDEX_TOPK),
+                                            count_i32(idx.ratio),
+                                            count_i32(
+                                                self.scratch.compress_max_lens[idx.kv_src_idx],
+                                            ),
+                                            count_i32(score_stride),
+                                            count_i32(max_cand_blocks),
+                                            count_i32(cand_block_stride),
+                                            count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                                            count_i32(ds41::CANDIDATE_BLOCK_SIZE),
+                                            cand_mode,
+                                            count_i32(ds41::INDEX_N_HEADS),
+                                            count_i32(ds41::INDEX_HEAD_DIM),
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_indexer_score_topk",
+                                )?;
+                                off += sub;
+                            }
+                        } else if layer.compress_ratio == 0 {
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_build_window_topk_idxs_ring(
+                                        pos_s,
+                                        topk_s,
+                                        sm,
+                                        count_i32(ds41::SLIDING_WINDOW),
+                                        count_i32(PREFILL_WIN_RING),
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_build_window_topk_idxs",
+                            )?;
+                        }
+
+                        // Full 64-head `wq_b` -> bounded MLA -> full 8-group `wo_a` -> full `wo_b`.
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                    prefill.qr.as_ptr(),
+                                    qr_kv_stride,
+                                    layer.q_norm.as_ptr(),
+                                    layer.wq_b.weight.as_ptr(),
+                                    layer.wq_b.scale_swizzled.as_ptr(),
+                                    prefill.q_bf16_ptr(),
+                                    sm,
+                                    count_i32(layer.wq_b.n),
+                                    count_i32(ds41::Q_LORA_RANK),
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_wq_b_full",
+                        )?;
+                        if l_min_win_pos > 0 {
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_mask_window_topk_before_pos(
+                                        pos_s,
+                                        topk_s,
+                                        sm,
+                                        count_i32(topk_row),
+                                        count_i32(ds41::SLIDING_WINDOW),
+                                        count_i32(l_min_win_pos),
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_mask_window_topk_bounded",
+                            )?;
+                        }
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8_paged(
+                                    prefill.q_bf16_ptr(),
+                                    prefill.prefill_win_kv.as_ptr(),
+                                    comp_ptr,
+                                    comp_pt_ptr,
+                                    comp_max_pages,
+                                    prefill.d_zero_slots.as_ptr(),
+                                    layer.attn_sink.as_ptr(),
+                                    topk_s,
+                                    rope_ptr,
+                                    pos_s,
+                                    sm,
+                                    count_i32(ds41::NUM_ATTENTION_HEADS),
+                                    count_i32(ds41::HEAD_DIM),
+                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                    count_i32(ds41::O_GROUPS),
+                                    count_i32(PREFILL_WIN_RING),
+                                    max_comp,
+                                    topk_attn,
+                                    size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                                    count_i32(l_min_win_pos),
+                                    s,
+                                )
+                            },
+                            "cp_prefill_sparse_mla_attn_full",
+                        )?;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+                                    layer.wo_a.weight.as_ptr(),
+                                    layer.wo_a.scale_swizzled.as_ptr(),
+                                    prefill.o_lora.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(ds41::O_GROUPS),
+                                    count_i32(ds41::O_LORA_RANK),
+                                    count_i32(group_in_dim),
+                                    s,
+                                )
+                            },
+                            "cp_prefill_grouped_wo_a_full",
+                        )?;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                    prefill.o_lora.as_ptr(),
+                                    layer.wo_b.weight.as_ptr(),
+                                    layer.wo_b.scale_swizzled.as_ptr(),
+                                    sub_out_local,
+                                    sm,
+                                    count_i32(layer.wo_b.n),
+                                    count_i32(layer.wo_b.k),
+                                    s,
+                                )
+                            },
+                            "cp_prefill_wo_b_full",
+                        )?;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_hc_mixes_sinkhorn_bf16(
+                                    h_a_s,
+                                    layer.hc_attn_fn.as_ptr(),
+                                    layer.hc_attn_scale.as_ptr(),
+                                    layer.hc_attn_base.as_ptr(),
+                                    pm_b_strip,
+                                    post_s,
+                                    comb_s,
+                                    sm,
+                                    d,
+                                    hc,
+                                    count_i32(ds41::HC_SINKHORN_ITERS),
+                                    ds41::RMS_NORM_EPS,
+                                    ds41::HC_EPS,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_hc_attn_mixes",
+                        )?;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                                    sub_out_local,
+                                    std::ptr::null_mut(),
+                                    h_a_s,
+                                    post_s,
+                                    comb_s,
+                                    h_b_strip,
+                                    pm_b_strip,
+                                    layer.ffn_norm.as_ptr(),
+                                    h_norm_local,
+                                    sm,
+                                    0,
+                                    0,
+                                    4,
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_hc_post_attn_pre_ffn_norm",
+                        )?;
+                    }
+
+                    // 7. EP4 Routed MoE (`W4A4-MX` + `NVFP4` EP Dispatch) Overlapped with Full Local SharedExpert
+                    //    + Sequential Q8 Ring Reduce-Scatter (ZERO spin-wait TDP burn!).
+                    let (row_bytes, prequant_nvfp4) = if prefill_nvf4 == 2 {
+                        (2928usize, 1i32)
+                    } else {
+                        (5328usize, 0i32)
+                    };
+                    let moe_ag_buf = prefill.sub_out.as_ptr().cast_mut().cast::<u8>();
+                    if my_k > 0 {
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_cublaslt_bf16_gemm_f32(
+                                    h_norm_local,
+                                    layer.gate_weight.as_ptr(),
+                                    prefill.gate_logits.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(ds41::N_ROUTED_EXPERTS),
+                                    d,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_moe_gate_proj",
+                        )?;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_moe_gate_topk(
+                                    prefill.gate_logits.as_ptr(),
+                                    layer.gate_bias.as_ptr(),
+                                    prefill.moe_weights.as_ptr().cast_mut(),
+                                    prefill.moe_indices.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(ds41::N_ROUTED_EXPERTS),
+                                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                    ds41::ROUTED_SCALING_FACTOR,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_moe_gate_topk",
+                        )?;
+                        if prequant_nvfp4 != 0 {
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_moe_pack_bf16_to_nvfp4_routes(
+                                        h_norm_local,
+                                        prefill.moe_indices.as_ptr(),
+                                        prefill.moe_weights.as_ptr(),
+                                        moe_ag_buf.add(st.my_off * row_bytes),
+                                        sm,
+                                        d,
+                                        count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_moe_pack_nvfp4_routes",
+                            )?;
+                        } else {
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_moe_pack_bf16_to_mxfp8_routes(
+                                        h_norm_local,
+                                        prefill.moe_indices.as_ptr(),
+                                        prefill.moe_weights.as_ptr(),
+                                        moe_ag_buf.add(st.my_off * row_bytes),
+                                        sm,
+                                        d,
+                                        count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_moe_pack_mxfp8_routes",
+                            )?;
+                        }
+                    }
+
+                    // Fork 3-stream overlap:
+                    //   - `swap_stream`: P2P All-Gather of packed NVFP4/MXFP8 + routes (`prefill.sub_out`)
+                    //   - `aux_stream`: FULL local `SharedExpert` (`ffn_gate` -> `h_norm_local`, strictly disjoint!)
+                    self.ev_fork_ffn.record(&self.stream)?;
+                    self.ev_fork_ffn.wait_on(&self.swap_stream)?;
+                    self.ev_fork_ffn.wait_on(&self.aux_stream)?;
+
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_p2p_allgather_var_bytes(
+                                count_i32(rank),
+                                std::ptr::null(),
+                                moe_ag_buf,
+                                st.rank_counts.as_ptr(),
+                                count_i32(row_bytes),
+                                swap,
+                            )
+                        },
+                        "cp_prefill_moe_allgather_routes",
+                    )?;
+                    self.ev_fork_shared.record(&self.swap_stream)?;
+
+                    if my_k > 0 {
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                    layer.shared_w13.weight.as_ptr(),
+                                    layer.shared_w13.scale_swizzled.as_ptr(),
+                                    prefill.ffn_gate.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(layer.shared_w13.n),
+                                    count_i32(layer.shared_w13.k),
+                                    aux,
+                                )
+                            },
+                            "cp_prefill_shared_w13_aux",
+                        )?;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_swiglu_stacked_mxfp8_aux(
+                                    prefill.ffn_gate.as_ptr(),
+                                    sm,
+                                    count_i32(layer.shared_w2.k),
+                                    ds41::SWIGLU_LIMIT,
+                                    aux,
+                                )
+                            },
+                            "cp_prefill_shared_swiglu_aux",
+                        )?;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                    layer.shared_w2.weight.as_ptr(),
+                                    layer.shared_w2.scale_swizzled.as_ptr(),
+                                    h_norm_local,
+                                    sm,
+                                    count_i32(layer.shared_w2.n),
+                                    count_i32(layer.shared_w2.k),
+                                    aux,
+                                )
+                            },
+                            "cp_prefill_shared_w2_aux",
+                        )?;
+                    }
+                    self.ev_join_ffn.record(&self.aux_stream)?;
+
+                    // Unpack gathered routes on `stream` once AG completes, join `SharedExpert`
+                    // (releases `_transient_arena`'s `ffn_gate` before W13 zeros `q_or_shared`),
+                    // then overlap `memset(prefill.sub_out, 0)` on `aux_stream` behind `W13 + W2`!
+                    self.ev_fork_shared.wait_on(&self.stream)?;
+                    if prequant_nvfp4 != 0 {
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_moe_unpack_nvfp4_routes(
+                                    moe_ag_buf,
+                                    prefill.moe_indices.as_ptr().cast_mut(),
+                                    prefill.moe_weights.as_ptr().cast_mut(),
+                                    count_i32(strip_k),
+                                    d,
+                                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                    s,
+                                )
+                            },
+                            "cp_prefill_moe_unpack_nvfp4_routes",
+                        )?;
+                    } else {
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_moe_unpack_mxfp8_routes(
+                                    moe_ag_buf,
+                                    prefill.moe_indices.as_ptr().cast_mut(),
+                                    prefill.moe_weights.as_ptr().cast_mut(),
+                                    count_i32(strip_k),
+                                    d,
+                                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                    s,
+                                )
+                            },
+                            "cp_prefill_moe_unpack_mxfp8_routes",
+                        )?;
+                    }
+                    self.ev_join_ffn.wait_on(&self.stream)?;
+                    self.ev_join_attn.record(&self.stream)?;
+                    self.ev_join_attn.wait_on(&self.aux_stream)?;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_cuda_memset_async(
+                                prefill.sub_out.as_ptr().cast_mut().cast(),
+                                0,
+                                strip_k * d_u * std::mem::size_of::<u16>(),
+                                aux,
+                            )
+                        },
+                        "cp_prefill_zero_rs_work_bf16",
+                    )?;
+                    self.ev_join_ffn.record(&self.aux_stream)?;
+
+                    // Carve `moe_act_ptr` (and post-W2 `local_routed_dst`) from the unused upper tail
+                    // of `prefill.h_hc` (strictly disjoint from live `h_a[0..cp_total_my_k)`!).
+                    let moe_act_need_bytes = (strip_k
+                        * ds41::NUM_EXPERTS_PER_TOK
+                        * (ds41::MOE_INTERMEDIATE_SIZE + ds41::MOE_INTERMEDIATE_SIZE / 32))
+                        .next_multiple_of(256);
+                    let local_routed_need_bytes =
+                        (my_k * d_u * std::mem::size_of::<u16>()).next_multiple_of(256);
+                    let tail_need_bytes = moe_act_need_bytes.max(local_routed_need_bytes);
+                    ensure!(
+                        live_h_a_bytes + tail_need_bytes <= h_hc_bytes,
+                        "cp_prefill h_hc tail carve overflow: live={live_h_a_bytes} + tail={tail_need_bytes} > {h_hc_bytes}"
+                    );
+                    let moe_act_ptr = unsafe {
+                        prefill
+                            .h_hc
+                            .as_ptr()
+                            .cast_mut()
+                            .cast::<u8>()
+                            .add((h_hc_bytes - tail_need_bytes) & !255)
+                            .cast::<u16>()
+                    };
+                    let partials = prefill.q_or_shared.as_ptr().cast_mut();
+                    let topk_e = count_i32(ds41::NUM_EXPERTS_PER_TOK);
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_moe_prefill_mxfp4_w13_prequant_mode(
+                                layer.expert_ptr_table.as_ptr(),
+                                prefill.moe_indices.as_ptr(),
+                                prefill.moe_weights.as_ptr(),
+                                moe_act_ptr,
+                                partials,
+                                count_i32(strip_k),
+                                topk_e,
+                                count_i32(layer.n_routed_experts),
+                                d,
+                                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                ds41::SWIGLU_LIMIT,
+                                prefill_nvf4,
+                                prequant_nvfp4,
+                                s,
+                            )
+                        },
+                        "cp_prefill_moe_w13_prequant",
+                    )?;
+                    // Sequential single-slice W2 (`w2_ctrl = null`, `n_slices = 1`) -> zero spin-wait
+                    // TDP burn and zero `w2_ctrl` mutation, followed by Q8 Ring Reduce-Scatter!
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_moe_prefill_mxfp4_w2_tiled_signal_prequant_mode(
+                                layer.expert_ptr_table.as_ptr(),
+                                moe_act_ptr,
+                                partials,
+                                std::ptr::null_mut(),
+                                count_i32(strip_k),
+                                topk_e,
+                                count_i32(layer.n_routed_experts),
+                                d,
+                                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                1,
+                                prefill_nvf4,
+                                s,
+                            )
+                        },
+                        "cp_prefill_moe_w2_prequant",
+                    )?;
+                    self.ev_join_ffn.wait_on(&self.stream)?;
+                    // `moe_act_ptr` is now dead -> reuse as `local_routed_dst` (`my_k * 5120` BF16),
+                    // 100% disjoint from `work_bf16` (`prefill.sub_out`), `partials`, and `h_norm_local`!
+                    let local_routed_dst = moe_act_ptr;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_p2p_reducescatter_var_q8_bf16_zero_f32(
+                                count_i32(rank),
+                                prefill.sub_out.as_ptr().cast_mut(),
+                                partials,
+                                local_routed_dst,
+                                st.rank_counts.as_ptr(),
+                                d,
+                                0,
+                                s,
+                            )
+                        },
+                        "cp_prefill_moe_reducescatter_q8",
+                    )?;
+
+                    if my_k > 0 {
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_bf16_add_inplace(
+                                    local_routed_dst,
+                                    h_norm_local,
+                                    count_i32(my_k * d_u),
+                                    s,
+                                )
+                            },
+                            "cp_prefill_add_local_shared",
+                        )?;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_hc_mixes_sinkhorn_bf16(
+                                    h_b_strip,
+                                    layer.hc_ffn_fn.as_ptr(),
+                                    layer.hc_ffn_scale.as_ptr(),
+                                    layer.hc_ffn_base.as_ptr(),
+                                    pm_a_s,
+                                    post_s,
+                                    comb_s,
+                                    sm,
+                                    d,
+                                    hc,
+                                    count_i32(ds41::HC_SINKHORN_ITERS),
+                                    ds41::RMS_NORM_EPS,
+                                    ds41::HC_EPS,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_hc_ffn_mixes",
+                        )?;
+                    }
+
+                    if is_last {
+                        if is_final && is_last_strip {
+                            if rank == st.last_r {
+                                let last_local = my_k - 1;
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                                            local_routed_dst.add(last_local * d_u),
+                                            std::ptr::null_mut(),
+                                            h_b_strip.add(last_local * hc_u * d_u),
+                                            post_s.add(last_local * hc_u),
+                                            comb_s.add(last_local * hc_u * hc_u),
+                                            h_a_s.add(last_local * hc_u * d_u),
+                                            pm_a_s.add(last_local * hc_u),
+                                            self.final_norm.as_ptr(),
+                                            prefill.h_norm.as_ptr().cast_mut(),
+                                            1,
+                                            0,
+                                            0,
+                                            0,
+                                            ds41::RMS_NORM_EPS,
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_hc_post_ffn_final_norm_last",
+                                )?;
+                            }
+                            let mut bcast_rc = [0i32; 16];
+                            bcast_rc[st.last_r] = 1;
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_p2p_allgather_var_bytes(
+                                        count_i32(rank),
+                                        std::ptr::null(),
+                                        prefill.h_norm.as_ptr().cast_mut().cast(),
+                                        bcast_rc.as_ptr(),
+                                        count_i32(d_u * std::mem::size_of::<u16>()),
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_final_norm_bcast",
+                            )?;
+                        }
+                    } else if my_k > 0 {
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_hc_post_bf16(
+                                    local_routed_dst,
+                                    h_b_strip,
+                                    post_s,
+                                    comb_s,
+                                    h_a_s,
+                                    sm,
+                                    d,
+                                    hc,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_hc_post_ffn",
+                        )?;
+                    }
+                }
+
+                if is_dead_l20 || is_dead_l39 {
+                    break;
+                }
+            }
+
+            if cp_aux_kv_pending {
+                self.ev_join_kv.wait_on(&self.stream)?;
+            }
+
+            // YOCO L20 -> L21 Handoff when `0 < yoco.dec_k < 512` (standard 144-token YOCO tail):
+            // 4 tiny overlap-sliced All-Gathers into `[yoco.dec_off .. yoco.dec_off + yoco.dec_k)`,
+            // then run L21..=39 through the existing replicated TP4 decoder path!
+            if !cp_decoder && yoco.active_layers > ENC_SWA_LAYERS && yoco.dec_k > 0 {
+                let dec_s = yoco.dec_off;
+                let dec_e = yoco.dec_off + yoco.dec_k;
+                for st in &cp_strips {
+                    let ov_s = st.strip_start.max(dec_s);
+                    let ov_e = (st.strip_start + st.strip_k).min(dec_e);
+                    if ov_s >= ov_e {
+                        continue;
+                    }
+                    let mut ov_rc = [0i32; 16];
+                    let mut my_ov_cnt = 0usize;
+                    let mut my_src_compact = 0usize;
+                    for r in 0..ep_n {
+                        let rs = st.bounds[r].max(ov_s);
+                        let re = st.bounds[r + 1].min(ov_e);
+                        let oc = re.saturating_sub(rs);
+                        ov_rc[r] = count_i32(oc);
+                        if r == rank {
+                            my_ov_cnt = oc;
+                            if oc > 0 {
+                                my_src_compact = st.my_compact_off + (rs - st.bounds[rank]);
+                            }
+                        }
+                    }
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_p2p_allgather_var_bytes(
+                                count_i32(rank),
+                                if my_ov_cnt > 0 {
+                                    h_a.add(my_src_compact * hc_u * d_u).cast()
+                                } else {
+                                    std::ptr::null()
+                                },
+                                h_a.add(ov_s * hc_u * d_u).cast(),
+                                ov_rc.as_ptr(),
+                                count_i32(hc_u * d_u * std::mem::size_of::<u16>()),
+                                s,
+                            )
+                        },
+                        "cp_prefill_yoco_ag_h_a",
+                    )?;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_p2p_allgather_var_bytes(
+                                count_i32(rank),
+                                if my_ov_cnt > 0 {
+                                    pm_a.add(my_src_compact * hc_u).cast()
+                                } else {
+                                    std::ptr::null()
+                                },
+                                pm_a.add(ov_s * hc_u).cast(),
+                                ov_rc.as_ptr(),
+                                count_i32(hc_u * std::mem::size_of::<f32>()),
+                                s,
+                            )
+                        },
+                        "cp_prefill_yoco_ag_pm_a",
+                    )?;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_p2p_allgather_var_bytes(
+                                count_i32(rank),
+                                if my_ov_cnt > 0 {
+                                    prefill
+                                        .cand_blocks
+                                        .as_ptr()
+                                        .add(my_src_compact * ds41::CANDIDATE_TOPK_BLOCKS)
+                                        .cast()
+                                } else {
+                                    std::ptr::null()
+                                },
+                                prefill
+                                    .cand_blocks
+                                    .as_ptr()
+                                    .cast_mut()
+                                    .add(ov_s * ds41::CANDIDATE_TOPK_BLOCKS)
+                                    .cast(),
+                                ov_rc.as_ptr(),
+                                count_i32(
+                                    ds41::CANDIDATE_TOPK_BLOCKS * std::mem::size_of::<i32>(),
+                                ),
+                                s,
+                            )
+                        },
+                        "cp_prefill_yoco_ag_cand_blocks",
+                    )?;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_p2p_allgather_var_bytes(
+                                count_i32(rank),
+                                if my_ov_cnt > 0 {
+                                    prefill
+                                        .d_active_topk_idxs
+                                        .as_ptr()
+                                        .add(my_src_compact * topk_row)
+                                        .cast()
+                                } else {
+                                    std::ptr::null()
+                                },
+                                prefill
+                                    .d_active_topk_idxs
+                                    .as_ptr()
+                                    .cast_mut()
+                                    .add(ov_s * topk_row)
+                                    .cast(),
+                                ov_rc.as_ptr(),
+                                count_i32(topk_row * std::mem::size_of::<i32>()),
+                                s,
+                            )
+                        },
+                        "cp_prefill_yoco_ag_topk",
+                    )?;
+                }
+                tp_layer_start = ENC_SWA_LAYERS;
+            } else {
+                tp_layer_start = yoco.active_layers;
+            }
+        }
+
+        for lid in tp_layer_start..yoco.active_layers {
             let layer = &self.layers[lid];
             let is_last = lid + 1 == n_layers;
             let is_dec = lid >= ENC_SWA_LAYERS;
@@ -1801,7 +3569,51 @@ impl Gb300ModelRunner {
                 )?;
 
                 // 5. Sliced Shared Expert (1/N per rank -> folded into final FFN AllReduce!).
-                if self.dp_shared_full {
+                //    Wave 38A/B: Use boot-time materialized `shared_w{13,2}_tp` directly when present!
+                if let (Some(w13_tp), Some(w2_tp)) =
+                    (layer.shared_w13_tp.as_ref(), layer.shared_w2_tp.as_ref())
+                {
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                w13_tp.weight.as_ptr(),
+                                w13_tp.scale_swizzled.as_ptr(),
+                                prefill.ffn_gate.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(w13_tp.n),
+                                count_i32(w13_tp.k),
+                                s,
+                            )
+                        },
+                        "tp_prefill_shared_w13_tp",
+                    )?;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_swiglu_stacked_mxfp8_aux(
+                                prefill.ffn_gate.as_ptr(),
+                                sm,
+                                count_i32(w2_tp.k),
+                                ds41::SWIGLU_LIMIT,
+                                s,
+                            )
+                        },
+                        "tp_prefill_shared_swiglu_tp",
+                    )?;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                w2_tp.weight.as_ptr(),
+                                w2_tp.scale_swizzled.as_ptr(),
+                                sub_out_s,
+                                sm,
+                                count_i32(w2_tp.n),
+                                count_i32(w2_tp.k),
+                                s,
+                            )
+                        },
+                        "tp_prefill_shared_w2_tp",
+                    )?;
+                } else if self.dp_shared_full {
                     let inter_full = layer.shared_w2.k;
                     let inter_len = inter_full / ep_n;
                     let inter_start = rank * inter_len;
@@ -2082,7 +3894,7 @@ impl Gb300ModelRunner {
             let topk_e = count_i32(ds41::NUM_EXPERTS_PER_TOK);
             check_cuda(
                 unsafe {
-                    ffi::ds_moe_prefill_mxfp4_forward(
+                    ffi::ds_moe_prefill_mxfp4_forward_mode(
                         prefill.h_norm.as_ptr(),
                         layer.expert_ptr_table.as_ptr(),
                         layer.expert_hbm_mask.as_ptr(),
@@ -2099,6 +3911,7 @@ impl Gb300ModelRunner {
                         d,
                         count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                         ds41::SWIGLU_LIMIT,
+                        prefill_nvf4,
                         s,
                     )
                 },
@@ -2353,10 +4166,10 @@ impl Gb300ModelRunner {
             }
         }
 
-        // Record completion events, update owner bounded-replay / WindowBlock state, and sync.
+        // Record completion events, update owner/mirror bounded-replay / WindowBlock state, and sync.
         in_bank.done_ev.record(&self.stream)?;
+        let chunk_end = start_pos + k;
         if is_owner {
-            let chunk_end = start_pos + k;
             if let Some(p) = self.slot_enc_min_win_pos.get_mut(dp_local_slot)
                 && *p > 0
                 && chunk_end >= *p + ds41::SLIDING_WINDOW
@@ -2383,6 +4196,16 @@ impl Gb300ModelRunner {
                     });
                 }
             }
+        } else if retain_narrow_mirror {
+            let eff_dec_min = if !encoder_only_chunk
+                && dec_min_win_pos > 0
+                && chunk_end >= dec_min_win_pos + ds41::SLIDING_WINDOW
+            {
+                0
+            } else {
+                dec_min_win_pos
+            };
+            self.set_local_slot_dec_min_win_pos(kv_slot, eff_dec_min);
         }
 
         self.stream.sync()?;
@@ -2393,7 +4216,12 @@ impl Gb300ModelRunner {
             if is_owner {
                 self.flush_pending_win_blocks()?;
             }
-            self.release_tp_prefill_replica()?;
+            if !retain_narrow_mirror {
+                self.release_tp_prefill_replica()?;
+            }
+        }
+        if !is_owner && retain_narrow_mirror {
+            self.publish_dp_free_kv_pages();
         }
         if rank > 0 {
             self.step_arena.reset();

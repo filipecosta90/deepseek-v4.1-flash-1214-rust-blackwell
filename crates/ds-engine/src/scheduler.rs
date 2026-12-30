@@ -52,7 +52,82 @@ use crate::model::{
     GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, cacheslide, init_rng_state,
     prefill_chunk_dspark_seeded_tail,
 };
-use crate::suffix_draft::SuffixDrafter;
+use crate::suffix_draft::{
+    DEFAULT_FLEET_CORPUS_MAX_TOKENS, FLEET_CORPUS_SEPARATOR, FLEET_MAX_SINGLE_INGEST_TOKENS,
+    FLEET_MIN_INGEST_TOKENS, FleetCorpusSa, SuffixDrafter, fleet_corpus_enabled,
+};
+
+/// Maximum number of active tenant (`cache_salt`) scopes retained in [`FleetCorpusPool`]
+/// (`<= 16` scopes -> `<= 320 MiB` host RAM, `0 B` GPU VRAM).
+const FLEET_CORPUS_MAX_TENANTS: usize = 16;
+
+/// Bounded LRU pool of tenant-scoped [`FleetCorpusSa`] corpora keyed by `req.cache_salt`.
+///
+/// Entries are kept in MRU-first order (`entries[0]` is most recently ingested); eviction
+/// drops the least recently used tenant from the back once `entries.len() == max_tenants`.
+#[derive(Debug)]
+struct FleetCorpusPool {
+    max_tenants: usize,
+    max_window_tokens: usize,
+    entries: Vec<(Option<String>, FleetCorpusSa)>,
+}
+
+impl FleetCorpusPool {
+    fn new() -> Self {
+        Self::with_limits(FLEET_CORPUS_MAX_TENANTS, DEFAULT_FLEET_CORPUS_MAX_TOKENS)
+    }
+
+    fn with_limits(max_tenants: usize, max_window_tokens: usize) -> Self {
+        let cap = max_tenants.max(1);
+        Self {
+            max_tenants: cap,
+            max_window_tokens,
+            entries: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn get(&self, cache_salt: Option<&str>) -> Option<&FleetCorpusSa> {
+        self.entries
+            .iter()
+            .find(|(salt, _)| salt.as_deref() == cache_salt)
+            .map(|(_, corpus)| corpus)
+    }
+
+    fn ingest(&mut self, cache_salt: Option<&str>, tokens: &[u32]) -> bool {
+        if tokens.len() < FLEET_MIN_INGEST_TOKENS {
+            return false;
+        }
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .position(|(salt, _)| salt.as_deref() == cache_salt)
+        {
+            self.entries[..=idx].rotate_right(1);
+            return self.entries[0].1.ingest_segment(tokens);
+        }
+        let mut corpus = FleetCorpusSa::new(self.max_window_tokens);
+        if !corpus.ingest_segment(tokens) {
+            return false;
+        }
+        while self.entries.len() >= self.max_tenants {
+            self.entries.pop();
+        }
+        self.entries
+            .insert(0, (cache_salt.map(str::to_owned), corpus));
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, cache_salt: Option<&str>) -> bool {
+        self.get(cache_salt).is_some()
+    }
+}
 
 /// Whether greedy draft verification halts on `ds41::EOS_TOKEN_ID`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -550,6 +625,39 @@ fn sync_slot_dec_min_win_pos(
     Ok(())
 }
 
+/// Maximum remaining prompt length eligible for DP packed prefill / HeteroMain stall slicing.
+///
+/// When `dp_attn_enabled && has_decode && sarathi_enabled`, admits ANY `rlen > 0` cold prompt
+/// (4K–32K+) so [`plan_sarathi_piggyback_batch`] slices it into `<= 64`-token/seq piggybacked
+/// strips instead of stalling active decode streams behind a monolithic 300 ms prefill.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "pure scheduler flag combination matching existing DP prefill eligibility helpers"
+)]
+#[inline]
+#[must_use]
+const fn dp_pack_max_rem(dp_attn_enabled: bool, has_decode: bool, sarathi_enabled: bool) -> usize {
+    if dp_attn_enabled && has_decode && sarathi_enabled {
+        usize::MAX
+    } else if dp_attn_enabled {
+        512
+    } else {
+        64
+    }
+}
+
+/// Minimum aggregate remaining prefill tokens required to activate Sarathi-Serve decode
+/// piggybacking (`64` when active decode streams are present, `512` for pure-prefill bursts).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "pure scheduler flag selector matching existing DP prefill helpers"
+)]
+#[inline]
+#[must_use]
+const fn sarathi_min_pack_rem_tokens(has_decode: bool) -> usize {
+    if has_decode { 64 } else { 512 }
+}
+
 /// Eligibility predicate for DP packed prefill / parallel 4-GPU YOCO 256-tok tail packing.
 /// Wave 35A + 35C per-slot GPU `d_slot_dec_min_win_pos` masking makes `yoco_dec_min_win_pos > 0`
 /// sequences 100% lossless inside packed DP prefill batches.
@@ -737,6 +845,8 @@ fn plan_sarathi_piggyback_batch(
         if avail == 0 {
             continue;
         }
+        // CRITICAL INVARIANT: Keep 1-wave `fair_k` strictly `<= 64`
+        // (`WINDOW_RING_CAP = 192 - SLIDING_WINDOW = 128`) so SWA KV ring never wraps/corrupts.
         let fair_k = (prefill_rank_cap[owner] / prefill_per_rank[owner].max(1)).clamp(1, 64);
         let next_128 = ((c.prefill_idx / 128) + 1) * 128;
         let to_128 = next_128.saturating_sub(c.prefill_idx).max(1);
@@ -1007,8 +1117,12 @@ struct ActiveSeq {
     pending_constraint: Option<crate::structured::PendingConstraint>,
     /// Static all-ones `[LOGIT_MASK_WORDS]` mask with `suppressed_tokens` cleared (built once per request).
     suppression_mask: Option<Vec<u32>>,
-    /// Bounded 32k-token CPU suffix / prompt-lookup drafter (greedy `Gb300Full` streams only).
+    /// Bounded CPU suffix / prompt-lookup drafter (`C < 16`: 32k full; `C = 16..256`: 4k tail).
     suffix_drafter: Option<SuffixDrafter>,
+    /// Trailing emitted content tokens (`<= 2,048`, unconstrained streams only) ingested into
+    /// the tenant's [`FleetCorpusSa`] on clean completion (`stop` / `length`) and used as a
+    /// direct corpus query needle when `suffix_drafter` is `None`.
+    emitted_tail: Vec<u32>,
     /// Non-zero when DP=N 21-layer YOCO parallel cold prefill skipped decoder layers `21..39`
     /// up to this even position; flushed into `slot_dec_min_win_pos` before the 40-layer tail.
     yoco_dec_min_win_pos: usize,
@@ -1047,6 +1161,23 @@ impl ActiveSeq {
         self.constraint.is_some()
             || self.pending_constraint.is_some()
             || self.suppression_mask.is_some()
+    }
+
+    /// Record one emitted content token into `emitted_tail` (capped at `<= 2,048` tokens,
+    /// unconstrained requests without grammar/JSON schema only).
+    #[inline]
+    fn record_emitted_token(&mut self, tok: u32) {
+        if self.has_logit_constraint()
+            || self.req.structured_output.is_some()
+            || tok == FLEET_CORPUS_SEPARATOR
+        {
+            return;
+        }
+        if self.emitted_tail.len() >= FLEET_MAX_SINGLE_INGEST_TOKENS {
+            let drop_n = FLEET_MAX_SINGLE_INGEST_TOKENS / 4;
+            self.emitted_tail.drain(..drop_n);
+        }
+        self.emitted_tail.push(tok);
     }
 
     /// Computes the composed per-step logit mask (`llguidance & suppression_mask`, or
@@ -1423,6 +1554,7 @@ impl EngineHandle {
                 let mut slot_dspark_us = vec![[0u64; 3]; max_batch];
                 let mut lane_state = lane::State::new();
                 let mut deferred_sends: Vec<DeferredTokenSend> = Vec::with_capacity(max_batch);
+                let mut fleet_corpora = FleetCorpusPool::new();
                 let _keep_gc = grammar_compiler_for_thread;
                 let pad_cid = engram_hasher_for_thread
                     .as_ref()
@@ -2016,10 +2148,17 @@ impl EngineHandle {
                                     }
                                 }
 
-                                let max_pack_rem = if r.dp_attn_enabled() { 512 } else { 64 };
-                                // Wave 35A + 35B + 35C: Per-slot GPU `d_slot_dec_min_win_pos` masking
-                                // makes `yoco_dec_min_win_pos > 0` 256-tok YOCO decoder tails 100% lossless
-                                // inside packed 4-GPU DP prefill and Sarathi-Serve mixed prefill+decode!
+                                let max_pack_rem = dp_pack_max_rem(
+                                    r.dp_attn_enabled(),
+                                    has_decode,
+                                    sarathi_piggyback_enabled(),
+                                );
+                                // Wave 35A + 35B + 35C + 38C-2: Per-slot GPU `d_slot_dec_min_win_pos`
+                                // masking makes `yoco_dec_min_win_pos > 0` 256-tok YOCO decoder tails
+                                // 100% lossless inside packed 4-GPU DP prefill and Sarathi-Serve mixed
+                                // prefill+decode; under HeteroMain (`has_decode && sarathi_piggyback`),
+                                // cold 4K–32K+ prompts are admitted and stall-sliced into `<= 64`-tok
+                                // strips so active decode streams never stall!
                                 if !has_peer_shared
                                     && is_dp_pack_prefill_eligible(
                                         active[p_idx].req.prompt_tokens.len(),
@@ -2083,11 +2222,13 @@ impl EngineHandle {
                                                     .saturating_sub(active[idx].prefill_idx)
                                             })
                                             .sum();
-                                        // Activate Sarathi decode piggybacking for true heavy
-                                        // chunked prefills (`>= 512` tokens, `<= 64` prefill seqs)
-                                        // so tiny burst arrivals drain directly into cached CUDA graphs.
+                                        // Activate Sarathi decode piggybacking for chunked prefills:
+                                        // `>= 64` rem tokens when decode streams are active (HeteroMain
+                                        // stall slicer), `>= 512` otherwise so tiny pure-prefill bursts
+                                        // drain directly into cached CUDA graphs.
                                         let sarathi_on = sarathi_piggyback_enabled()
-                                            && total_pack_rem_tokens >= 512
+                                            && total_pack_rem_tokens
+                                                >= sarathi_min_pack_rem_tokens(has_decode)
                                             && pack_indices.len() <= 64;
                                         let prefill_cands: Vec<SarathiPrefillCand> = pack_indices
                                             .iter()
@@ -2363,6 +2504,7 @@ impl EngineHandle {
                                                                 &slot_dspark_us,
                                                                 &stats_tx_thread,
                                                                 &metrics_thread,
+                                                                &mut fleet_corpora,
                                                             );
                                                         }
                                                     }
@@ -2578,6 +2720,7 @@ impl EngineHandle {
                                                                 &slot_dspark_us,
                                                                 &stats_tx_thread,
                                                                 &metrics_thread,
+                                                                &mut fleet_corpora,
                                                             );
                                                         }
                                                     }
@@ -3008,6 +3151,7 @@ impl EngineHandle {
                                                 &slot_dspark_us,
                                                 &stats_tx_thread,
                                                 &metrics_thread,
+                                                &mut fleet_corpora,
                                             );
                                             // Finalize any completed async prefix snapshot D2H
                                             // off the prefill -> token-1 critical path.
@@ -3054,15 +3198,12 @@ impl EngineHandle {
                                 for &d_idx in &decode_indices {
                                     active[d_idx].resolve_constraint();
                                 }
-                                // Restrict CPU suffix PLD lookup to small batches (`<= 8`).
-                                // At higher concurrency (`9..=DSPARK_MAX_BATCH_STREAMS`), letting even
-                                // a single stray suffix hit pull the whole batch into
-                                // `BatchDraftChoice::Pld` starves batched DSpark-5 (and aliases
-                                // `MAX_TRACKED_BATCH = 8` cost medians), collapsing `C=128` /
-                                // `WARM 128x71k` to 1 tok/step.
-                                let pld_lookup_enabled = decode_indices.len() <= 8;
+                                // Wave 38C-2: Scale CPU suffix / SA-16 + subordinate FleetCorpusSa
+                                // lookup across `C = 1..=256` streams (0 B GPU VRAM).
+                                let pld_lookup_enabled = decode_indices.len() <= 256;
                                 let sa16_stoch_ok =
                                     r.has_dspark() && crate::suffix_draft::sa16_enabled();
+                                let fleet_corpus_on = fleet_corpus_enabled();
                                 let pld_by_decode_pos: Vec<Option<crate::suffix_draft::SuffixMatch>> =
                                     if pld_lookup_enabled {
                                         decode_indices
@@ -3072,15 +3213,31 @@ impl EngineHandle {
                                                 if !s.has_logit_constraint()
                                                     && (s.req.temperature <= 1e-4 || sa16_stoch_ok)
                                                 {
-                                                    s.suffix_drafter.as_ref().and_then(|sd| {
-                                                        sd.propose_for_temperature(
-                                                            5,
-                                                            s.req.temperature,
-                                                        )
-                                                        .map(
-                                                            crate::suffix_draft::CopyDraftMatch::as_suffix_match,
-                                                        )
-                                                    })
+                                                    let corpus = fleet_corpus_on
+                                                        .then(|| {
+                                                            fleet_corpora
+                                                                .get(s.req.cache_salt.as_deref())
+                                                        })
+                                                        .flatten();
+                                                    let copy_match =
+                                                        if let Some(ref sd) = s.suffix_drafter {
+                                                            sd.propose_for_temperature_with_corpus(
+                                                                5,
+                                                                s.req.temperature,
+                                                                corpus,
+                                                            )
+                                                        } else {
+                                                            corpus.and_then(|c| {
+                                                                c.query_fallback(
+                                                                    &s.emitted_tail,
+                                                                    5,
+                                                                    s.req.temperature,
+                                                                )
+                                                            })
+                                                        };
+                                                    copy_match.map(
+                                                        crate::suffix_draft::CopyDraftMatch::as_suffix_match,
+                                                    )
                                                 } else {
                                                     None
                                                 }
@@ -3282,13 +3439,19 @@ impl EngineHandle {
                                                 || (r.has_dspark()
                                                     && crate::suffix_draft::sa16_enabled()));
                                         let (copy_match, copy_cursor_locked) = if allow_copy {
+                                            let corpus = fleet_corpus_on
+                                                .then(|| {
+                                                    fleet_corpora.get(seq.req.cache_salt.as_deref())
+                                                })
+                                                .flatten();
                                             if let Some(ref mut sd) = seq.suffix_drafter {
                                                 if is_greedy && sd.has_prediction() {
                                                     let m = sd.propose_copy(max_copy_k).or_else(
                                                         || {
-                                                            sd.propose_for_temperature(
+                                                            sd.propose_for_temperature_with_corpus(
                                                                 max_copy_k,
                                                                 seq.req.temperature,
+                                                                corpus,
                                                             )
                                                         },
                                                     );
@@ -3297,15 +3460,26 @@ impl EngineHandle {
                                                         && sd.last_copy_cursor_locked();
                                                     (m, locked)
                                                 } else {
-                                                    let m = sd.propose_for_temperature(
-                                                        max_copy_k,
-                                                        seq.req.temperature,
-                                                    );
+                                                    let m = sd
+                                                        .propose_for_temperature_with_corpus(
+                                                            max_copy_k,
+                                                            seq.req.temperature,
+                                                            corpus,
+                                                        );
                                                     let locked = m
                                                         .is_some_and(|cm| cm.from_prediction)
                                                         && sd.prediction_cursor().is_some();
                                                     (m, locked)
                                                 }
+                                            } else if let Some(c) = corpus {
+                                                (
+                                                    c.query_fallback(
+                                                        &seq.emitted_tail,
+                                                        max_copy_k,
+                                                        seq.req.temperature,
+                                                    ),
+                                                    false,
+                                                )
                                             } else {
                                                 (None, false)
                                             }
@@ -3429,6 +3603,7 @@ impl EngineHandle {
                                                 &slot_dspark_us,
                                                 &stats_tx_thread,
                                                 &metrics_thread,
+                                                &mut fleet_corpora,
                                             );
                                         }
                                         Err(e) => {
@@ -3483,7 +3658,7 @@ impl EngineHandle {
                                         .iter()
                                         .all(|&idx| active[idx].req.temperature <= 1e-4);
                                     let allow_stoch_sa16 = !all_greedy
-                                        && ordered_spec.len() <= 8
+                                        && ordered_spec.len() <= 256
                                         && all_dspark_synced
                                         && crate::suffix_draft::sa16_enabled();
                                     let mut batch_items: Vec<DsparkBatchItem> = ordered_spec
@@ -3645,6 +3820,7 @@ impl EngineHandle {
                                                     &slot_dspark_us,
                                                     &stats_tx_thread,
                                                     &metrics_thread,
+                                                    &mut fleet_corpora,
                                                 );
                                             }
                                         }
@@ -3906,6 +4082,7 @@ impl EngineHandle {
                                                 if let Some(ref mut sd) = seq.suffix_drafter {
                                                     sd.push(tok);
                                                 }
+                                                seq.record_emitted_token(tok);
                                                 seq.generated += 1;
                                                 deferred_sends.push(DeferredTokenSend {
                                                     tx: seq.tx.clone(),
@@ -3939,6 +4116,7 @@ impl EngineHandle {
                                                     &slot_dspark_us,
                                                     &stats_tx_thread,
                                                     &metrics_thread,
+                                                    &mut fleet_corpora,
                                                 );
                                             }
                                         }
@@ -4654,16 +4832,27 @@ fn admit_waiting_sequences_with_affinity(
         let seq_rng = seed_sequence_rng(job.req.seed);
         let suppression_mask =
             crate::structured::build_suppression_mask(&job.req.suppressed_tokens);
+        let total_in_flight = active.len().saturating_add(ready.len());
+        let is_unconstrained = suppression_mask.is_none()
+            && job.pending_constraint.is_none()
+            && job.req.structured_output.is_none();
         let suffix_drafter = if mode == EngineMode::Gb300Full
             && (job.req.temperature <= 1e-4 || crate::suffix_draft::sa16_enabled())
             && suppression_mask.is_none()
-            && (active.len().saturating_add(ready.len()) < 16
-                || job.req.prediction_tokens.is_some())
         {
-            Some(SuffixDrafter::from_prompt_with_prediction(
-                &job.req.prompt_tokens,
-                job.req.prediction_tokens.as_deref(),
-            ))
+            if total_in_flight < 16 || job.req.prediction_tokens.is_some() {
+                Some(SuffixDrafter::from_prompt_with_prediction(
+                    &job.req.prompt_tokens,
+                    job.req.prediction_tokens.as_deref(),
+                ))
+            } else if total_in_flight < 256 && is_unconstrained {
+                Some(SuffixDrafter::from_prompt_tail(
+                    &job.req.prompt_tokens,
+                    4_096,
+                ))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -4692,6 +4881,7 @@ fn admit_waiting_sequences_with_affinity(
             pending_constraint: job.pending_constraint,
             suppression_mask,
             suffix_drafter,
+            emitted_tail: Vec::new(),
             yoco_dec_min_win_pos: 0,
             cache_slide_jump: None,
             used_cache_slide: false,
@@ -5101,6 +5291,7 @@ fn emit_gb300_tokens_and_retire(
     slot_dspark_us: &[[u64; 3]],
     stats_tx: &StatsBus,
     metrics: &EngineMetrics,
+    fleet_corpora: &mut FleetCorpusPool,
 ) {
     let now = Instant::now();
     let seq = &mut active[idx];
@@ -5137,6 +5328,7 @@ fn emit_gb300_tokens_and_retire(
             finished_reason = Some("stop");
             break;
         }
+        seq.record_emitted_token(next_tok);
         if seq
             .tx
             .send(StreamEvent::Token {
@@ -5173,6 +5365,14 @@ fn emit_gb300_tokens_and_retire(
             .send(StreamEvent::Error("KV cache pool exhausted during decode".to_string()));
     } else if let Some(reason) = finished_reason {
         let done = active.swap_remove(idx);
+        if (reason == "stop" || reason == "length")
+            && !done.has_logit_constraint()
+            && done.req.structured_output.is_none()
+            && fleet_corpus_enabled()
+            && !done.emitted_tail.is_empty()
+        {
+            fleet_corpora.ingest(done.req.cache_salt.as_deref(), &done.emitted_tail);
+        }
         let fin_now = Instant::now();
         let e2e_secs = fin_now.saturating_duration_since(done.queued_at).as_secs_f64();
         let elapsed_ms = fin_now.saturating_duration_since(done.started_at).as_secs_f64() * 1000.0;
@@ -5404,6 +5604,7 @@ mod tests {
             pending_constraint: None,
             suppression_mask: None,
             suffix_drafter: None,
+            emitted_tail: Vec::new(),
             yoco_dec_min_win_pos: 0,
             cache_slide_jump: None,
             used_cache_slide: false,
@@ -5536,6 +5737,7 @@ mod tests {
             pending_constraint: None,
             suppression_mask: None,
             suffix_drafter: None,
+            emitted_tail: Vec::new(),
             yoco_dec_min_win_pos: 0,
             cache_slide_jump: None,
             used_cache_slide: false,
@@ -5583,6 +5785,7 @@ mod tests {
             pending_constraint: None,
             suppression_mask: None,
             suffix_drafter: None,
+            emitted_tail: Vec::new(),
             yoco_dec_min_win_pos: 0,
             cache_slide_jump: None,
             used_cache_slide: false,
@@ -5847,6 +6050,7 @@ mod tests {
             pending_constraint: None,
             suppression_mask: None,
             suffix_drafter: None,
+            emitted_tail: Vec::new(),
             yoco_dec_min_win_pos: 0,
             cache_slide_jump: None,
             used_cache_slide: false,
@@ -7440,6 +7644,7 @@ mod tests {
             pending_constraint: None,
             suppression_mask: sup,
             suffix_drafter: None,
+            emitted_tail: Vec::new(),
             yoco_dec_min_win_pos: 0,
             cache_slide_jump: None,
             used_cache_slide: false,
@@ -7453,5 +7658,265 @@ mod tests {
         assert!(!is_sarathi_decode_piggyback_eligible(&sup_seq));
         let pred_seq = make_seq(16, None, Some(vec![1, 2, 3]), tx_ok);
         assert!(!is_sarathi_decode_piggyback_eligible(&pred_seq));
+    }
+
+    #[test]
+    fn fleet_corpus_pool_enforces_tenant_isolation_and_lru_eviction() {
+        let mut pool = FleetCorpusPool::with_limits(16, 1_024);
+
+        // Tenant A (`Some("tenant-a")`) ingests a unique phrase.
+        let mut seg_a: Vec<u32> = (1_000u32..1_010).collect();
+        seg_a.extend(2_000u32..2_012);
+        assert!(
+            pool.ingest(Some("tenant-a"), &seg_a),
+            "tenant-a segment must ingest"
+        );
+
+        // Default unsalted scope (`None`) ingests a distinct phrase.
+        let mut seg_none: Vec<u32> = (3_000u32..3_010).collect();
+        seg_none.extend(4_000u32..4_012);
+        assert!(
+            pool.ingest(None, &seg_none),
+            "unsalted tenant segment must ingest"
+        );
+
+        // Strict tenant isolation: tenant-a matches its own phrase, NOT unsalted or tenant-b.
+        let ca = pool
+            .get(Some("tenant-a"))
+            .expect("tenant-a corpus must exist");
+        let m_a = ca
+            .query_fallback(&[1_000, 1_001, 1_002, 1_003], 5, 0.0)
+            .expect("tenant-a must match its own corpus");
+        assert_eq!(
+            &m_a.draft[..4],
+            &[1_004, 1_005, 1_006, 1_007],
+            "tenant-a continuation must match exactly"
+        );
+        assert!(
+            ca.query_fallback(&[3_000, 3_001, 3_002, 3_003], 5, 0.0)
+                .is_none(),
+            "tenant-a must NEVER see unsalted tenant tokens"
+        );
+
+        let c_none = pool.get(None).expect("unsalted corpus must exist");
+        assert!(
+            c_none
+                .query_fallback(&[1_000, 1_001, 1_002, 1_003], 5, 0.0)
+                .is_none(),
+            "unsalted tenant must NEVER see tenant-a tokens"
+        );
+        assert!(
+            pool.get(Some("tenant-b")).is_none(),
+            "unseen tenant-b must not inherit another tenant's corpus"
+        );
+
+        // Short segment (< 16 tokens) must NOT create a tenant entry or evict anything.
+        assert!(
+            !pool.ingest(Some("short-tenant"), &[1, 2, 3, 4, 5]),
+            "short segment must be rejected before creating a pool slot"
+        );
+        assert_eq!(pool.len(), 2, "pool size unchanged on rejected ingest");
+
+        // Fill remaining 14 slots to reach cap = 16, refresh `tenant-a` to MRU, then add a 17th
+        // tenant: `None` (LRU) must be evicted while `tenant-a` (refreshed MRU) survives!
+        for i in 0..14u32 {
+            let salt = format!("tenant-extra-{i}");
+            let base = 10_000 + i * 100;
+            let seg: Vec<u32> = (base..base + 24).collect();
+            assert!(
+                pool.ingest(Some(&salt), &seg),
+                "extra tenant {i} must ingest"
+            );
+        }
+        assert_eq!(pool.len(), 16, "pool reaches exact cap of 16 tenants");
+
+        // Touch `tenant-a` via ingest so `None` becomes the LRU entry.
+        assert!(
+            pool.ingest(Some("tenant-a"), &seg_a),
+            "refreshing tenant-a must succeed"
+        );
+        let seg_new: Vec<u32> = (50_000u32..50_024).collect();
+        assert!(
+            pool.ingest(Some("tenant-17"), &seg_new),
+            "17th tenant must ingest and evict LRU"
+        );
+        assert_eq!(pool.len(), 16, "pool stays strictly capped at 16 tenants");
+        assert!(
+            !pool.contains(None),
+            "LRU unsalted tenant must be evicted at cap=16"
+        );
+        assert!(
+            pool.contains(Some("tenant-a")),
+            "MRU-refreshed tenant-a must survive eviction"
+        );
+        assert!(
+            pool.contains(Some("tenant-17")),
+            "newly ingested tenant-17 must be present"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end HeteroMain stall slicer test covers eligibility, 64-tok slicing, to_128 alignment, and DSpark sync guard"
+    )]
+    fn heteromain_stall_slicer_slices_single_rank_8k_prompt_alongside_decode() {
+        // 1. Eligibility under HeteroMain (`dp_attn && has_decode && sarathi_enabled`):
+        //    admits cold 8K / 32K prompts while still excluding CacheSlide jumps and images,
+        //    and lowers Sarathi activation threshold from 512 to 64 tokens.
+        let hetero_max_rem = dp_pack_max_rem(true, true, true);
+        assert_eq!(
+            hetero_max_rem,
+            usize::MAX,
+            "HeteroMain must admit arbitrary cold prompt lengths"
+        );
+        assert_eq!(
+            dp_pack_max_rem(true, false, true),
+            512,
+            "pure-prefill DP keeps 512-tok pack cap"
+        );
+        assert_eq!(
+            sarathi_min_pack_rem_tokens(true),
+            64,
+            "HeteroMain lowers Sarathi threshold to 64 tokens"
+        );
+        assert_eq!(
+            sarathi_min_pack_rem_tokens(false),
+            512,
+            "pure-prefill keeps 512-tok Sarathi threshold"
+        );
+        assert!(
+            is_dp_pack_prefill_eligible(8_192, 0, hetero_max_rem, false, false),
+            "cold 8K prompt must be eligible under HeteroMain"
+        );
+        assert!(
+            is_dp_pack_prefill_eligible(32_768, 0, hetero_max_rem, false, false),
+            "cold 32K prompt must be eligible under HeteroMain"
+        );
+        assert!(
+            !is_dp_pack_prefill_eligible(8_192, 0, hetero_max_rem, true, false),
+            "CacheSlide jump prompt must remain excluded"
+        );
+        assert!(
+            !is_dp_pack_prefill_eligible(8_192, 0, hetero_max_rem, false, true),
+            "multimodal image prompt must remain excluded"
+        );
+
+        // 2. Single-rank cold 8K prompt at `prefill_idx = 0` alongside 32 active DSpark-synced
+        //    decode streams across 4 DP ranks -> sliced to `take == 64` (<= 64 SWA ring invariant!)
+        //    while all 32 decode streams piggyback with DSpark sync intact!
+        let cold_8k = vec![SarathiPrefillCand {
+            active_idx: 0,
+            seq_slot: 0,
+            prefill_idx: 0,
+            prompt_len: 8_192,
+            has_logit_constraint: false,
+            prefix_group_id: 0,
+        }];
+        let active_decode: Vec<SarathiDecodeCand> = (1..=32)
+            .map(|i| SarathiDecodeCand {
+                active_idx: i,
+                seq_slot: i,
+                dspark_synced: true,
+                prefix_group_id: 10,
+            })
+            .collect();
+        let plan = plan_sarathi_piggyback_batch(
+            &cold_8k,
+            &active_decode,
+            4,
+            8_192,
+            2_040,
+            2_048,
+            true,
+            true,
+        );
+        assert_eq!(plan.prefill_chunks.len(), 1, "single cold 8K prompt sliced");
+        assert_eq!(
+            plan.prefill_chunks[0].take, 64,
+            "1-wave fair_k must stay strictly <= 64 (WINDOW_RING_CAP = 192 - 128)"
+        );
+        assert!(
+            !plan.prefill_chunks[0].finishes_prefill,
+            "8K prompt must not finish in first 64-tok slice"
+        );
+        assert_eq!(
+            plan.piggyback_decode_indices.len(),
+            32,
+            "all 32 active decode streams must piggyback cleanly"
+        );
+        assert!(
+            plan.total_tokens < 2_048 && plan.max_local_tokens <= 1_024,
+            "DSpark <2048 global / <=1024 per-rank sync guard must hold"
+        );
+
+        // 3. `to_128` WindowBlock capture alignment respected mid-block (`prefill_idx = 100` -> `take = 28`).
+        let mid_block_8k = vec![SarathiPrefillCand {
+            active_idx: 0,
+            seq_slot: 0,
+            prefill_idx: 100,
+            prompt_len: 8_192,
+            has_logit_constraint: false,
+            prefix_group_id: 0,
+        }];
+        let plan_align = plan_sarathi_piggyback_batch(
+            &mid_block_8k,
+            &active_decode,
+            4,
+            8_192,
+            2_040,
+            2_048,
+            true,
+            true,
+        );
+        assert_eq!(
+            plan_align.prefill_chunks[0].take, 28,
+            "to_128 must land exactly on 128-token WindowBlock capture boundary"
+        );
+        assert_eq!(
+            plan_align.piggyback_decode_indices.len(),
+            32,
+            "all 32 decode streams still piggyback on aligned slice"
+        );
+
+        // 4. DSpark per-rank `<= 1024` sync guard respected when one rank is heavily loaded with
+        //    decode streams alongside the 8K prefill.
+        let heavy_rank0_decode: Vec<SarathiDecodeCand> = (1..=1_000)
+            .map(|i| SarathiDecodeCand {
+                active_idx: i,
+                seq_slot: i * 4, // all map to rank 0 (same rank as cold_8k slot 0)
+                dspark_synced: true,
+                prefix_group_id: 1,
+            })
+            .collect();
+        let plan_heavy = plan_sarathi_piggyback_batch(
+            &cold_8k,
+            &heavy_rank0_decode,
+            4,
+            8_192,
+            2_040,
+            2_048,
+            true,
+            true,
+        );
+        assert_eq!(
+            plan_heavy.prefill_chunks[0].take, 64,
+            "cold 8K prompt still takes <= 64 tokens"
+        );
+        assert!(
+            plan_heavy.max_local_tokens <= 1_024,
+            "DSpark synced riders must strictly stop at <= 1024 per-rank tokens (got {})",
+            plan_heavy.max_local_tokens
+        );
+        assert!(
+            plan_heavy.total_tokens < 2_048,
+            "DSpark synced step must remain strictly < 2048 global tokens (got {})",
+            plan_heavy.total_tokens
+        );
+        assert_eq!(
+            plan_heavy.piggyback_decode_indices.len(),
+            1_024 - 64,
+            "rank 0 fills up to exact 1024 DSpark sync ceiling (64 prefill + 960 decode)"
+        );
     }
 }

@@ -21,6 +21,13 @@ int ds_cuda_host_unregister(void* ptr);
 int ds_cuda_memcpy_h2d(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes, ds_stream_t stream);
+int ds_cuda_memcpy_peer(
+    void* dst,
+    int dst_dev,
+    const void* src,
+    int src_dev,
+    size_t bytes,
+    ds_stream_t stream);
 int ds_cuda_memcpy_default(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memset_async(void* dst, int val, size_t bytes, ds_stream_t stream);
 int ds_zero_u16_strided(
@@ -428,6 +435,73 @@ int ds_indexer_append_k_and_rope_latent_fp4_paged(
     int index_head_dim,
     int rope_dim,
     float eps,
+    ds_stream_t stream);
+
+// Wave 38B: CP4 sequence-parallel compact linear KV pack/scatter & dangling-even sync.
+int ds_kv_norm_rope_linear_mxfp8(
+    const uint16_t* kv_src,
+    int src_stride,
+    const uint16_t* kv_norm_w,
+    const float* rope_cos_sin,
+    const int32_t* pos_ids,
+    uint8_t* dst_linear,
+    int n_tokens,
+    int head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
+int ds_prefill_win_kv_scatter_linear_to_ring(
+    const uint8_t* src_linear,
+    uint8_t* dst_ring,
+    int start_pos,
+    int n_tokens,
+    int ring_cap,
+    ds_stream_t stream);
+
+int ds_indexer_append_k_and_rope_latent_fp4_pack_linear(
+    const float* idx_k_raw_f32,
+    const uint16_t* idx_k_norm_w,
+    const uint16_t* comp_latent,
+    const float* rope_cos_sin,
+    const int32_t* pos_ids,
+    uint8_t* dst_packed,
+    int base_comp_slot,
+    int n_tokens,
+    int ratio,
+    int head_dim,
+    int index_head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
+int ds_paged_kv_scatter_packed_fp4(
+    const uint8_t* src_packed,
+    uint8_t* index_k_pool,
+    uint8_t* compress_kv_pool,
+    const int32_t* page_table,
+    int max_pages,
+    int slot,
+    int base_comp_slot,
+    int n_comp,
+    ds_stream_t stream);
+
+int ds_comp_state_pack_dangling_pair(
+    const float* comp_kv_state,
+    const float* comp_sc_state,
+    uint8_t* dst_4k,
+    int slot,
+    int pair_ring,
+    int head_dim,
+    ds_stream_t stream);
+
+int ds_comp_state_scatter_dangling_pair(
+    const uint8_t* src_4k,
+    float* comp_kv_state,
+    float* comp_sc_state,
+    int slot,
+    int pair_ring,
+    int head_dim,
     ds_stream_t stream);
 
 // Wave 25: RoPE-Decoupled CacheSlide in-place / copy+shift FP4 & MXFP8 kernels.
@@ -1325,6 +1399,79 @@ int ds_moe_prefill_mxfp4_forward(
 
 // Packed MXFP8 + route All-Gather helpers for DP=N high-concurrency MoE (1.92x less PCIe!).
 void ds_moe_set_ep_max_local_experts(int max_local_experts);
+int ds_moe_prefill_nvfp4_act_mode(void);
+int ds_moe_pack_bf16_to_nvfp4_routes(
+    const uint16_t* a_bf16,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint8_t* packed_dst,
+    int m,
+    int hidden_dim,
+    int topk,
+    ds_stream_t stream);
+int ds_moe_unpack_nvfp4_routes(
+    const uint8_t* packed_src,
+    int32_t* moe_indices_dst,
+    float* moe_weights_dst,
+    int m,
+    int hidden_dim,
+    int topk,
+    ds_stream_t stream);
+int ds_moe_prefill_mxfp4_w13_prequant_mode(
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    int nvf4_mode,
+    int prequant_nvfp4,
+    ds_stream_t stream);
+int ds_moe_w2_tiled_signals_per_tile_mode(
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    int n_slices,
+    int nvf4_mode);
+int ds_moe_prefill_mxfp4_w2_tiled_signal_prequant_mode(
+    const DsMxfp4ExpertPtrs* experts,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    uint32_t* w2_ctrl,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    int n_slices,
+    int nvf4_mode,
+    ds_stream_t stream);
+int ds_moe_prefill_mxfp4_forward_mode(
+    const uint16_t* a_bf16,
+    const DsMxfp4ExpertPtrs* experts,
+    const uint64_t* hbm_mask,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* a_f16_ws,
+    uint16_t* w13_bf16_ws,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int32_t* group_ws,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    int nvf4_mode,
+    ds_stream_t stream);
 int ds_moe_pack_bf16_to_mxfp8_routes(
     const uint16_t* a_bf16,
     const int32_t* moe_indices,

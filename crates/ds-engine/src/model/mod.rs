@@ -150,11 +150,195 @@ pub const PREFILL_ATTN_STRIP_M: usize = 2048;
 /// Trailing token cap for `DSpark` KV seeding on large prefill chunks (covers `WINDOW_RING_CAP`).
 const PREFILL_DSPARK_TAIL_M: usize = 512;
 
-/// Compact rolling per-layer prefill sliding-window ring capacity: `2304` is at least
-/// `SLIDING_WINDOW` (`128`) plus `PREFILL_ATTN_STRIP_M` (`2048`) = `2176`, and an exact
-/// multiple of `128` (`PREFIX_WIN_BLOCK`, 18 blocks). Inline `WindowBlock` `D2H` capture
-/// saves 128-token blocks cleanly with `prefill_win_kv` at only `1.16 MiB` (`-3.09 MiB` vs `8448`)!
-const PREFILL_WIN_RING: usize = 2304;
+/// Compact rolling per-layer prefill sliding-window ring capacity: `4352` (`34 * 128`, `+1.08 MiB/GPU`)
+/// covers `SLIDING_WINDOW` (`128`) plus `2 * PREFILL_ATTN_STRIP_M` (`4096`) for Wave 38B CP4 prefill,
+/// and stays an exact multiple of `128` (`PREFIX_WIN_BLOCK`, 34 blocks) with zero wraparound!
+const PREFILL_WIN_RING: usize = 4352;
+
+/// Wave 38A: Dedicated non-owner mirror slots per GPU for Mirrored-KV Narrow `TP=2/4` decode.
+pub(crate) const NARROW_MAX_SLOTS: usize = 32;
+
+/// Wave 38A: Gate for Mirrored-KV Narrow `TP=2/4` decode (`SAGE_NARROW_TP`, default ON).
+#[inline]
+pub(crate) fn narrow_tp_env_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_NARROW_TP")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// Wave 38A: Per-global-slot replica metadata for an active Mirrored-KV Narrow `TP=2/4` sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NarrowMirrorEntry {
+    /// Offset in `0..narrow_max_slots`; actual local slot on non-owner ranks is `mirror_base + mirror_idx`.
+    pub mirror_idx: usize,
+    /// Exclusive next token position mirrored across all ranks (`[0..synced_pos)` is bit-identical).
+    pub synced_pos: usize,
+    /// Per-slot minimum valid decoder SWA position mirrored onto non-owner ranks.
+    pub dec_min_win_pos: usize,
+}
+
+/// Wave 38A: Coordinator-owned mirror slot pool and `Wide -> Narrow` hysteresis tracker.
+#[derive(Debug)]
+pub(crate) struct NarrowMirrorPool {
+    /// Indexed by `global_slot`.
+    pub(crate) entries: Vec<Option<NarrowMirrorEntry>>,
+    /// Free offsets in `0..narrow_max_slots` (popped from back -> lowest index first).
+    pub(crate) free_list: Vec<usize>,
+    /// Base local slot index (`= real_local_cap`) for non-owner mirrors on every rank.
+    pub(crate) mirror_base: usize,
+    /// Maximum concurrently mirrored slots (`NARROW_MAX_SLOTS` when DP+EP2/4, else `0`).
+    pub(crate) max_slots: usize,
+    /// Consecutive eligible steps before `Wide -> Narrow` P2P consolidation (`H = 4`).
+    pub(crate) consolidate_streak: u8,
+}
+
+impl NarrowMirrorPool {
+    pub(crate) fn new(max_global_slots: usize, mirror_base: usize, max_slots: usize) -> Self {
+        let mut free_list = Vec::with_capacity(max_slots);
+        for i in (0..max_slots).rev() {
+            free_list.push(i);
+        }
+        Self {
+            entries: vec![None; max_global_slots],
+            free_list,
+            mirror_base,
+            max_slots,
+            consolidate_streak: 0,
+        }
+    }
+
+    /// Number of currently allocated mirror slots.
+    #[inline]
+    pub(crate) fn active_count(&self) -> usize {
+        self.max_slots.saturating_sub(self.free_list.len())
+    }
+
+    /// True if at least one global slot currently holds a non-owner mirror slot.
+    #[inline]
+    pub(crate) fn has_active(&self) -> bool {
+        self.active_count() > 0
+    }
+
+    /// Allocates (or returns existing) local mirror slot index (`mirror_base + mirror_idx`) for `global_slot`.
+    pub(crate) fn alloc(&mut self, global_slot: usize) -> Option<usize> {
+        if global_slot >= self.entries.len() {
+            return None;
+        }
+        if let Some(e) = self.entries[global_slot] {
+            return Some(self.mirror_base + e.mirror_idx);
+        }
+        let idx = self.free_list.pop()?;
+        self.entries[global_slot] = Some(NarrowMirrorEntry {
+            mirror_idx: idx,
+            synced_pos: 0,
+            dec_min_win_pos: 0,
+        });
+        Some(self.mirror_base + idx)
+    }
+
+    /// Reads the mirror entry for `global_slot`, if mirrored.
+    #[inline]
+    pub(crate) fn get(&self, global_slot: usize) -> Option<&NarrowMirrorEntry> {
+        self.entries.get(global_slot)?.as_ref()
+    }
+
+    /// Mutably accesses the mirror entry for `global_slot`, if mirrored.
+    #[inline]
+    pub(crate) fn get_mut(&mut self, global_slot: usize) -> Option<&mut NarrowMirrorEntry> {
+        self.entries.get_mut(global_slot)?.as_mut()
+    }
+
+    /// Releases `global_slot`'s mirror entry and returns its local mirror slot index (`mirror_base + mirror_idx`).
+    pub(crate) fn release(&mut self, global_slot: usize) -> Option<usize> {
+        let e = self.entries.get_mut(global_slot)?.take()?;
+        self.free_list.push(e.mirror_idx);
+        Some(self.mirror_base + e.mirror_idx)
+    }
+
+    /// Releases all active mirror entries and returns every freed local mirror slot index (`mirror_base + mirror_idx`).
+    pub(crate) fn clear_all(&mut self) -> Vec<usize> {
+        let mut released = Vec::with_capacity(self.active_count());
+        for slot in &mut self.entries {
+            if let Some(e) = slot.take() {
+                released.push(self.mirror_base + e.mirror_idx);
+            }
+        }
+        self.free_list.clear();
+        for i in (0..self.max_slots).rev() {
+            self.free_list.push(i);
+        }
+        released
+    }
+
+    /// Returns the local mirror slot index (`mirror_base + mirror_idx`) for `global_slot` on `my_rank`
+    /// when `my_rank != owner_rank`, or `None` for the owner rank / unmirrored slot.
+    #[inline]
+    pub(crate) fn mirror_slot_for(
+        &self,
+        global_slot: usize,
+        owner_rank: usize,
+        my_rank: usize,
+    ) -> Option<usize> {
+        if my_rank == owner_rank {
+            return None;
+        }
+        self.get(global_slot).map(|e| self.mirror_base + e.mirror_idx)
+    }
+
+    /// Returns the local KV slot index to use on `my_rank` for `global_slot`:
+    /// `owner_local_slot` on `owner_rank`, or the allocated mirror slot on non-owner ranks.
+    #[inline]
+    pub(crate) fn rank_local_slot(
+        &self,
+        global_slot: usize,
+        owner_rank: usize,
+        owner_local_slot: usize,
+        my_rank: usize,
+    ) -> Option<usize> {
+        if my_rank == owner_rank {
+            Some(owner_local_slot)
+        } else {
+            self.mirror_slot_for(global_slot, owner_rank, my_rank)
+        }
+    }
+
+    /// Marks `global_slot`'s mirror entry as synchronized through `synced_pos` with `dec_min_win_pos`.
+    #[inline]
+    pub(crate) fn set_synced(
+        &mut self,
+        global_slot: usize,
+        synced_pos: usize,
+        dec_min_win_pos: usize,
+    ) {
+        if let Some(e) = self.get_mut(global_slot) {
+            e.synced_pos = synced_pos;
+            e.dec_min_win_pos = dec_min_win_pos;
+        }
+    }
+
+    /// Evicts idle mirror entries NOT present in `keep_gslots` until at least `need_free` slots are available,
+    /// returning the local mirror slot indices to release on all ranks.
+    pub(crate) fn evict_idle_for(&mut self, keep_gslots: &[usize], need_free: usize) -> Vec<usize> {
+        let mut released = Vec::new();
+        if self.free_list.len() >= need_free {
+            return released;
+        }
+        for (gslot, slot) in self.entries.iter_mut().enumerate() {
+            if self.free_list.len() >= need_free {
+                break;
+            }
+            if slot.is_some() && !keep_gslots.contains(&gslot)
+                && let Some(e) = slot.take()
+            {
+                self.free_list.push(e.mirror_idx);
+                released.push(self.mirror_base + e.mirror_idx);
+            }
+        }
+        released
+    }
+}
 
 /// Number of CED encoder layers (`0..=20`, covering all 4 MLA compressed KV sources `[2, 8, 14, 20]`).
 /// Only these 21 layers are stored in per-128-token `WindowBlock` prefix snapshots (~1.42 MiB/block);
@@ -905,6 +1089,12 @@ pub struct LayerWeights {
     pub shared_w2: Fp8Weight,
     /// Stacked `[4608, 5120]` for ONE cuBLASLt `MXFP8` call!
     pub shared_w13: Fp8Weight,
+    /// Wave 38A: Boot-time TP-sliced shared expert down projection (`[5120, 2304 / ep_size]`)
+    /// materialized when `dp_shared_full && (ep_size == 2 || ep_size == 4)`.
+    pub shared_w2_tp: Option<Fp8Weight>,
+    /// Wave 38A: Boot-time TP-sliced shared expert stacked gate+up (`[2 * (2304 / ep_size), 5120]`)
+    /// materialized when `dp_shared_full && (ep_size == 2 || ep_size == 4)`.
+    pub shared_w13_tp: Option<Fp8Weight>,
     // ONE contiguous HBM slab + ONE contiguous Grace-C2C UVA slab per layer (zero cudaMalloc fragmentation!)
     /// One contiguous `HBM3e` slab holding every hot routed expert of this layer.
     pub hbm_expert_slab: Option<DeviceBuf<u8>>,
@@ -3506,6 +3696,16 @@ pub struct Gb300ModelRunner {
     pub(super) tp_replica_state: Option<(usize, usize)>,
     /// Wave 36A: Set of `strip_m` shapes already warmed in cuBLASLt for `forward_tp_prefill_large_body`.
     pub(super) warmed_tp_prefill_m: std::collections::HashSet<usize>,
+    /// Wave 38B: Set of `strip_m` shapes already warmed in cuBLASLt for CP4 prefill.
+    pub(crate) warmed_cp_prefill_m: std::collections::HashSet<usize>,
+    /// Wave 38A: Base local slot index (`= real_local_cap`) of the dedicated non-owner mirror pool.
+    pub(crate) narrow_mirror_base: usize,
+    /// Wave 38A: Number of reserved non-owner mirror slots (`NARROW_MAX_SLOTS` on DP+EP2/4, else `0`).
+    pub(crate) narrow_max_slots: usize,
+    /// Wave 38A: Coordinator-owned Mirrored-KV Narrow `TP=2/4` slot allocator & hysteresis state.
+    pub(crate) narrow_mirrors: NarrowMirrorPool,
+    /// Wave 38A: Static per-rank GDDR7 KV base pointers & device ordinals for direct PCIe 5.0 P2P mirror sync.
+    pub(crate) peer_kv_ptrs: [ep_mesh::RankKvPeerPtrs; 16],
     /// Tracks whether the most recent DP-Attention step actually overlapped `dspark_seed_kv` on `aux_stream`
     /// (never `true` if DBO or `encoder_only` skipped seeding!).
     pub(super) last_dp_step_seeded_dspark: bool,
@@ -4320,6 +4520,29 @@ fn load_layer_slabs(
                 stream,
             )?
         },
+        shared_w2_tp: if full_shared && (ep_size == 2 || ep_size == 4) {
+            Some(load_fp8_hbm_k_sliced(
+                store,
+                &format!("{p}.ffn.shared_experts.w2"),
+                ep_rank,
+                ep_size,
+                stream,
+            )?)
+        } else {
+            None
+        },
+        shared_w13_tp: if full_shared && (ep_size == 2 || ep_size == 4) {
+            Some(load_stacked_fp8_w13_hbm_sliced(
+                store,
+                &format!("{p}.ffn.shared_experts.w1"),
+                &format!("{p}.ffn.shared_experts.w3"),
+                ep_rank,
+                ep_size,
+                stream,
+            )?)
+        } else {
+            None
+        },
         hbm_expert_slab,
         uva_expert_slab,
         n_routed_experts: max_experts,
@@ -4907,6 +5130,11 @@ impl Gb300ModelRunner {
             warmed_prefill_m: std::collections::HashSet::new(),
             tp_replica_state: None,
             warmed_tp_prefill_m: std::collections::HashSet::new(),
+            warmed_cp_prefill_m: std::collections::HashSet::new(),
+            narrow_mirror_base: max_batch,
+            narrow_max_slots: 0,
+            narrow_mirrors: NarrowMirrorPool::new(0, max_batch, 0),
+            peer_kv_ptrs: [ep_mesh::RankKvPeerPtrs::default(); 16],
             last_dp_step_seeded_dspark: false,
             ep_pool: None,
         })
@@ -5055,12 +5283,20 @@ impl Gb300ModelRunner {
                 "Enabling True Arbitrary-N DP-Attention (DP=N Attention + EP=N MoE)"
             );
         }
-        // Reserve 1 extra local KV slot (`local_max_batch`) under DP-Attention exclusively as a
-        // crash-proof dummy KV sink for Wave 34C bucket-padded CUDA Graph rows (`pos = 0`).
-        // Scheduler caps global slots at `dp_max_global_b = local_max_batch * ep_size`, so every
-        // real local slot is strictly `< local_max_batch < max_batch` and never aliases this sink.
+        // Local slot layout under DP-Attention:
+        // - `[0 .. local_max_batch)`: canonical Wide slots owned by this rank (`gslot / ep_size`)
+        // - `[local_max_batch .. local_max_batch + narrow_max_slots)`: Wave 38A non-owner mirror slots
+        // - `max_batch - 1`: reserved dummy KV sink for bucket-padded CUDA Graph rows (`pos = 0`)
+        // Scheduler caps global slots at `dp_max_global_b = local_max_batch * ep_size`, so canonical
+        // slots, mirror slots, and `dummy_slot` are strictly pairwise disjoint.
+        let narrow_max_slots = if dp_attn_enabled && (ep_size == 2 || ep_size == 4) {
+            NARROW_MAX_SLOTS
+        } else {
+            0
+        };
+        let narrow_mirror_base = local_max_batch;
         let max_batch = if dp_attn_enabled {
-            local_max_batch + 1
+            local_max_batch + narrow_max_slots + 1
         } else {
             local_max_batch
         };
@@ -5137,6 +5373,8 @@ impl Gb300ModelRunner {
         let min_replicas_per_gpu = AtomicUsize::new(usize::MAX);
         let shared_engram_slot: parking_lot::Mutex<Option<ep_mesh::SharedEngramPtrs>> =
             parking_lot::Mutex::new(None);
+        let shared_peer_kv_slots: parking_lot::Mutex<[ep_mesh::RankKvPeerPtrs; 16]> =
+            parking_lot::Mutex::new([ep_mesh::RankKvPeerPtrs::default(); 16]);
         let engram_barrier = std::sync::Barrier::new(ep_size);
         let min_free_post_kv = AtomicUsize::new(usize::MAX);
         let max_prog_needed_cluster = AtomicUsize::new(0);
@@ -5163,6 +5401,7 @@ impl Gb300ModelRunner {
             let rep_bar = &replica_barrier;
             let min_rep_ref = &min_replicas_per_gpu;
             let se_slot = &shared_engram_slot;
+            let pkv_slots = &shared_peer_kv_slots;
             let eng_bar = &engram_barrier;
             let min_post_kv_ref = &min_free_post_kv;
             let max_prog_ref = &max_prog_needed_cluster;
@@ -5263,7 +5502,12 @@ impl Gb300ModelRunner {
                         let extra_high_batch_reserve =
                             local_max_batch.saturating_sub(1024) * (6 * 1024 * 1024);
                         let full_shared_extra_bytes = if dp_shared_full {
-                            1_100 * 1024 * 1024usize
+                            let tp_shared_extra = if ep_size == 2 || ep_size == 4 {
+                                360 * 1024 * 1024usize
+                            } else {
+                                0
+                            };
+                            1_100 * 1024 * 1024usize + tp_shared_extra
                         } else {
                             0
                         };
@@ -5612,12 +5856,38 @@ impl Gb300ModelRunner {
                                 expected: ptr_usize(scratch.d_engram_expected.as_ptr()),
                             });
                         }
+                        {
+                            let mut comp_kv_ptrs = [0usize; 3];
+                            let mut comp_sc_ptrs = [0usize; 3];
+                            for src in 0..3 {
+                                comp_kv_ptrs[src] = ptr_usize(scratch.comp_kv_state[src].as_ptr());
+                                comp_sc_ptrs[src] = ptr_usize(scratch.comp_sc_state[src].as_ptr());
+                            }
+                            let mut paged_comp_ptrs = [0usize; 4];
+                            let mut paged_idx_ptrs = [0usize; 4];
+                            let mut paged_max_pages = [0usize; 4];
+                            for (src, pkv) in scratch.paged_kv.iter().enumerate().take(4) {
+                                paged_comp_ptrs[src] = ptr_usize(pkv.compress_kv_pool.as_ptr());
+                                paged_idx_ptrs[src] = ptr_usize(pkv.index_k_pool.as_ptr());
+                                paged_max_pages[src] = pkv.max_pages();
+                            }
+                            pkv_slots.lock()[ep_rank] = ep_mesh::RankKvPeerPtrs {
+                                dev_id,
+                                win_kv_ptr: ptr_usize(scratch.window_kv.as_ptr()),
+                                comp_kv_state_ptrs: comp_kv_ptrs,
+                                comp_sc_state_ptrs: comp_sc_ptrs,
+                                paged_comp_ptrs,
+                                paged_idx_ptrs,
+                                paged_max_pages,
+                            };
+                        }
                         eng_bar.wait();
                         let shared_engram = if ep_rank > 0 {
                             *se_slot.lock()
                         } else {
                             None
                         };
+                        let peer_kv_ptrs = *pkv_slots.lock();
 
                         let cluster_post_kv_free = min_post_kv_ref.load(Ordering::Acquire);
                         let cluster_max_prog_needed = max_prog_ref.load(Ordering::Acquire);
@@ -5894,6 +6164,19 @@ impl Gb300ModelRunner {
                             warmed_prefill_m: std::collections::HashSet::new(),
                             tp_replica_state: None,
                             warmed_tp_prefill_m: std::collections::HashSet::new(),
+                            warmed_cp_prefill_m: std::collections::HashSet::new(),
+                            narrow_mirror_base,
+                            narrow_max_slots,
+                            narrow_mirrors: NarrowMirrorPool::new(
+                                if ep_rank == 0 && narrow_max_slots > 0 {
+                                    dp_max_global_b
+                                } else {
+                                    0
+                                },
+                                narrow_mirror_base,
+                                narrow_max_slots,
+                            ),
+                            peer_kv_ptrs,
                             last_dp_step_seeded_dspark: false,
                             ep_pool: None,
                         }))
