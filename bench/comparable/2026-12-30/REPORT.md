@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash-1214 Comparable Benchmark & Competitor Report (`sage`, 2026-12-30)
 
-**Status:** Measure-and-report only. Nothing submitted to any leaderboard; `README.md` untouched pending review.
+**Status:** Measure-and-report comparable benchmark record (2026-12-30). Nothing submitted to any leaderboard; findings incorporated into `README.md`.
 
 ---
 
@@ -171,7 +171,7 @@
    - *Opened URLs:* [`llamaperf 5aefca11`](https://llamaperf.com/report/5aefca11-f306-447f-8a0d-ffa0d2652dd4), [`llamaperf 0620a7fc`](https://llamaperf.com/report/0620a7fc-53d2-47e8-afa3-bb4611525f1f), [`github.com/0xSero/deepseek-v4.1-flash-4x-rtx-pro-6000`](https://github.com/0xSero/deepseek-v4.1-flash-4x-rtx-pro-6000).
    - *Setup (`5aefca11`):* 4× RTX PRO 6000 Max-Q (Dell Precision, 768 GB RAM), SGLang `0.5.23`, **`1017` checkpoint**, FP8 config, TP4 + Sybil/DeepGEMM/HiCache/SWA patches. Concurrency `C`, prompt/output lengths, sampling, and metric definition are **not disclosed** — `1,280 tok/s` is not a C=1 number and cannot be compared like-for-like.
    - *Setup (`0620a7fc` / `0xSero`):* 4× PRO 6000 capped at **275 W**, SGLang, **`1017` checkpoint**, FP4 routed experts + FP8 components, DSpark block 5, `524,288` ctx, 128 GB RAM + NVMe Engram, max **8 slots**, `8,192` forced output tokens on repeated synthetic text (`~79–88%` DSpark acceptance).
-   - *Why faster/slower:* `0xSero` beats our `rtx6kpro` `C=1`/`C=8` (`200.9`/`713.5` vs `168.6`/`535.5`) largely due to **TP=4 attention**, repeated synthetic text giving `79–88%` acceptance, and `1017` ckpt; we crush it on **multi-stream cold prefill** (`30.7k` vs `7.4k` at 32K = `4.1×`), **context** (`1M` vs `512K`), and **concurrency** (`C=4096` vs max 8 slots).
+   - *Why faster/slower:* `0xSero` beats our `rtx6kpro` `C=1`/`C=8` (`200.9`/`713.5` vs `168.6`/`535.5`) largely due to **TP=4 attention**, repeated synthetic text giving `79–88%` acceptance, and `1017` ckpt; our engine is faster on **multi-stream cold prefill** (`30.7k` vs `7.4k` at 32K = `4.1×`), **context** (`1M` vs `512K`), and **concurrency** (`C=4096` vs max 8 slots).
 
 3. **vLLM + B12X (`local-inference-lab/rtx6kpro`: Karmic Kraken & Community R38)**
    - *Opened URLs:* [`karmic-kraken-serving.md`](https://github.com/local-inference-lab/rtx6kpro/blob/master/benchmarks/karmic-kraken-serving.md), [`deepseek-v4.1-flash-community-r38.md`](https://github.com/local-inference-lab/rtx6kpro/blob/master/models/deepseek-v4.1-flash-community-r38.md).
@@ -183,7 +183,7 @@
 4. **VokBench (`8× RTX PRO 6000D` SGLang / HyperFlare & `4× B200` Lambda vLLM)**
    - *Opened URLs:* [`bench.vok.sh/api/v1/runs?model=deepseek-v4.1-flash`](https://bench.vok.sh/api/v1/runs?model=deepseek-v4.1-flash), [`hyperflare_86kd` V3 report](https://github.com/a775828b-dot/hyperflare_86kd/blob/main/bench/reports/02-tf500-hyperflare-4x2-%E5%90%8C%E5%8F%A3%E5%BE%84%E9%95%BF%E4%B8%8A%E4%B8%8B%E6%96%87%E6%B5%8B%E9%80%9F%E7%9F%A9%E9%98%B5.md).
    - *`8× 6000D`:* 8× 84 GB GPUs (672 GB total, `3,177 W` peak on HyperFlare V3 `2×TP4`), `8,192/1,280`, `1M` ctx -> Wave 4 SGLang: `255.4` C1 / `1,365.1` C8 / `3,225.8` C32; HyperFlare V3: `323.5` C1 / `1,552.7` C8 / `3,249.5` C32 / `68K` PF. Faster at C=1..32 due to **2× GPUs (2.5× power)** + TP4/K7; stops at C=32.
-   - *`4× B200`:* 4× 192 GB HBM3e (768 GB, NVLink 5, ~4,000 W), vLLM `deepseekv41-flash-0909` (Oct 4, pre-1214), **`16,384` ctx**, `--language-model-only`, NVFP4 + FP4 KV, MTP k=5 adaptive, AIPerf `8,192/1,024` -> `410.8` C1, `1,637.7` C8, `3,197.5` C32, `4,347.7` C128, `4,858.7` C256. Faster at C=1..256 due to **~4.5× higher HBM3e bandwidth + NVLink 5**; capped at `C=256` & `16K` ctx (our 4× Max-Q surpasses its peak aggregate decode at `C=1024`: `7,075.3 tok/s`).
+   - *`4× B200`:* 4× 192 GB HBM3e (768 GB, NVLink 5, ~4,000 W), vLLM `deepseekv41-flash-0909` (Oct 4, pre-1214), **`16,384` ctx**, `--language-model-only`, NVFP4 + FP4 KV, MTP k=5 adaptive, AIPerf `8,192/1,024` -> `410.8` C1, `1,637.7` C8, `3,197.5` C32, `4,347.7` C128, `4,858.7` C256. **4× B200 is ahead at every concurrency up to `C=256`** due to ~4.5× higher HBM3e bandwidth and NVLink 5; it stops at `C=256` & `16K` ctx, and our 4× Max-Q passes its peak aggregate decode only at `C=1024` (`7,075.3 tok/s`).
 
 5. **ModelPerf (`4× NVIDIA B300` vLLM `0.32.0`)**
    - *Opened URLs:* [`modelperf.ai/models/deepseek-ai/DeepSeek-V4.1-Flash`](https://modelperf.ai/models/deepseek-ai/DeepSeek-V4.1-Flash), [`modelperf.ai/methodology`](https://modelperf.ai/methodology).
@@ -208,10 +208,10 @@
   - `C=512..4096` on DeepSeek-V4.1-Flash-1214 (both `vok` and `1K/8K` sweeps).
   - `128K × C=128` cold (`17.5M` uncached input tokens, `0` errors) and warm `KvPark` (`16.6M` live KV tokens, `4.06 s` TTFT, `2,896 E2E`).
 
-### Proposed `README.md` Changes Checklist (Pending Your Review — Not Yet Applied)
-1. **Make Max-Q hardware unmistakable everywhere:** Update the title/hero, Measured Performance header, and **all rows of the "Lowering the Hardware Barrier" table** (`2×, 3×, 4×` rows currently omit `Max-Q`) to explicitly state **`NVIDIA RTX PRO 6000 Blackwell Max-Q (96 GiB GDDR7, 300 W inner / 325 W outer = 1,250 W total, stock 14,001 MHz GDDR7 — no VRAM overclock)`**, explicitly contrasting against 600 W full Workstation cards (`2,400 W`) and `+6000` VRAM OC runs.
-2. **Add a dedicated "Public Leaderboard-Style Comparable Benchmarks" section** with separate tables by sampling mode (`temp=0.0` official `vok` client vs `temp=1.0, top_p=1.0` ModelPerf-style vs `temp=1.0, top_p=0.95` VokBench-style & `rtx6kpro` vs Cold/Warm `32K`/`128K` Long Context), linking directly to `bench/comparable/2026-12-30/` raw JSONs and exact commands.
-3. **Never mix sampling temperatures or speculative settings:** Add explicit `Temp / top_p` and `DSpark (on/off + avg tok/step)` columns to the main performance table so `temp=0.0`, `temp=0.6`, and `temp=1.0` are never conflated.
-4. **Honest trade-offs callout box:** Explicitly document the three measured gaps (single-stream `C=1` DP=4 cold prefill `5.2K–7.2K` vs `30.7K` multi-stream; `rtx6kpro` `C=1`/`C=8` `168.6`/`535.5` with stock Max-Q + K=5 vs 600W/OC + adaptive K=7; and `C=4096 × 8K` uncached exceeding the 7.16M GPU KV pool).
-5. **Add attributions for newly studied peers:** Credit `local-inference-lab/rtx6kpro` & `B12X` (adaptive DSpark K=7 / padded-graph verification pricing), `NVIDIA FLARE`, `0xSero/deepseek-v4.1-flash-4x-rtx-pro-6000`, `hyperflare_86kd`, `VokBench` (`vok`), and `ModelPerf.ai`.
-6. **Keep prior-repo note clean:** Do not add any speedup comparison against our old SGLang V4-0731 repo.
+### `README.md` Changes Applied From This Report
+1. **Unmistakable Max-Q hardware labeling:** Updated title/hero, Measured Performance header, and all rows of the "Lowering the Hardware Barrier" table to state **`NVIDIA RTX PRO 6000 Blackwell Max-Q (96 GiB GDDR7, 300 W inner / 325 W outer = 1,250 W total, stock 14,001 MHz GDDR7 — no VRAM overclock)`**, explicitly contrasting against 600 W full Workstation cards (`2,400 W`) and `+6000` VRAM OC runs.
+2. **Public Leaderboard-Style Comparable Benchmarks section:** Added strictly separated tables (`temp=0.0` official `vok`, `temp=1.0 top_p=0.95` VokBench-style & `rtx6kpro`, `temp=1.0 top_p=1.0` ModelPerf-style, Cold vs. Warm `32K`/`128K`) linking directly to `bench/comparable/2026-12-30/` raw JSONs.
+3. **Explicit conditions on every headline figure:** Added `temp`, `top_p`, DSpark on/off, prompt/output lengths, E2E vs decode, and `300/325 W` power cap on every row.
+4. **Honest trade-offs callout box:** Documented the three measured gaps (`C=1` DP=4 cold prefill, `rtx6kpro` `C=1`/`C=8` fixed K=5 stock Max-Q vs adaptive K=7 600W/OC, and `C=4096 × 8K` exceeding the 7.16M GPU KV pool).
+5. **Attributions for studied peers:** Credited `local-inference-lab/rtx6kpro` & `B12X`, `NVIDIA FLARE`, `0xSero/deepseek-v4.1-flash-4x-rtx-pro-6000`, `hyperflare_86kd`, `VokBench` (`vok`), and `ModelPerf.ai`.
+6. **Prior-repo exclusion:** Kept our earlier SGLang V4-0731 repo excluded from all comparison tables.

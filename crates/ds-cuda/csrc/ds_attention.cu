@@ -3166,7 +3166,7 @@ sparse_mla_tc_fused_kernel(
 }
 
 // =============================================================================
-// Wave 35A: Multi-Query Shared-Prefix / Same-Slot Group-Q Cascade MLA (SAGE_MLA_CASCADE, default ON)
+// Wave 35A: Multi-Query Shared-Prefix / Same-Slot Group-Q Cascade MLA (SAGE_MLA_CASCADE=1, opt-in; default OFF)
 //   4 queries x 16 heads = 64 Q-vectors/CTA (512 threads, 4 WGs, 1 WG per query):
 //   - Same-slot groups (DSpark vlen=6/16/32 verify & prefill): deduplicates BOTH window KV
 //     (exact 256-slot bitmap respecting every -1 bounded mask!) AND compressed KV (parallel
