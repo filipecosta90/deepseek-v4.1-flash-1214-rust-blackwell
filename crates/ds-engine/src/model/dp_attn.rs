@@ -35,11 +35,10 @@ use super::{
 /// Maximum concurrent global tokens across all `N` DP-Attention GPUs in one decode/short-prefill step.
 pub(super) const DP_MAX_GLOBAL_TOKENS: usize = 8192;
 
-/// Chunked LM-head strip height (`<= 2048` cuts 331 MB `head_weight` reloads from 8x -> 2x at `B=4096`,
-/// while `max_global_b.min(DP_LM_HEAD_CHUNK)` allocates zero extra VRAM on small-VRAM rigs with `max_global_b <= 512`).
-/// Wave 37A VRAM Diet: `512`-row LM-head strip (`64 MiB/GPU` vs `256 MiB/GPU` at `2048` -> `+192 MiB/GPU`
-/// freed for KV cache while still holding `64 * 7 = 448` DSpark/sharded-verify rows in 1 chunk!).
-const DP_LM_HEAD_CHUNK: usize = 512;
+/// Chunked LM-head strip height (`1024`-row LM-head strip = `126.25 MiB/GPU` at EP=4, within
+/// `mod.rs`'s 2048-row reserve, cutting 331 MB `head_weight` reloads & P2P barriers 2x at `C=1024..4096`
+/// while `max_global_b.min(DP_LM_HEAD_CHUNK)` allocates zero extra VRAM on small-VRAM rigs).
+const DP_LM_HEAD_CHUNK: usize = 1024;
 
 /// Maximum cached CUDA Graphs per rank for DP-Attention `(rank_counts, mode)` shapes.
 const DP_MAX_CACHED_GRAPHS: usize = 128;
@@ -395,15 +394,15 @@ pub(super) fn engram_use_raw_mxfp8(b_global: usize) -> bool {
     env_on && b_global >= 1
 }
 
-/// Wave 37B: Opt-in (`SAGE_FUSED_AR_NORM=1`, default OFF) for single-owner TP fused
-/// PCIe P2P AllReduce + optional Masked TopK-Sum + HC-Post + RMSNorm (`B12X` + `vLLM-Moet`).
-/// Live A/B on 4x RTX PRO 6000 Max-Q showed 6-CTA fused AR under-saturates PCIe 5.0 BAR1
-/// write combining vs 20-32 CTA unfused RHD (`168` vs `225 tok/s` on `bmx c1`), so kept opt-in.
+/// Wave 39B: Default ON (`SAGE_FUSED_AR_NORM=0` opt-out) for `b <= 16` (`P2P_MODE == 1 || 2`)
+/// fused PCIe P2P AllReduce + optional Masked TopK-Sum (`direct_partials`) + HC-Post + RMSNorm
+/// backed by Track 39A's `K_SPLIT=4` multi-CTA BAR1 saturation kernel.
 #[inline]
 pub(super) fn fused_ar_norm_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("SAGE_FUSED_AR_NORM").is_ok_and(|v| v == "1" || v == "true")
+        std::env::var("SAGE_FUSED_AR_NORM")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
     })
 }
 
@@ -553,7 +552,7 @@ fn dp_use_attn_ag_overlap(
     let env_on = *ENABLED.get_or_init(|| {
         std::env::var("SAGE_ATTN_AG_OVERLAP").is_ok_and(|v| v == "1" || v == "true")
     });
-    if has_cold_uva || ep_size <= 1 || b_global < 1024
+    if has_cold_uva || ep_size <= 1 || b_global < 96
         || ds41::HIDDEN_SIZE != 5120
         || ds41::NUM_EXPERTS_PER_TOK != 6
         || !(0..ep_size).all(|r| rank_counts[r] >= 16)
@@ -561,8 +560,11 @@ fn dp_use_attn_ag_overlap(
         return false;
     }
     // Wave 23A / Wave 26: 2-Half Sequential-Chunk Attn/AG for 21-layer YOCO cold prefill
-    // (ON by default; opt-out via `SAGE_YOCO_2WAVE=0`), allowing 2x128 = 256 tok/seq (`b_global=4096`) in ONE MoE pass!
+    // (ON by default for `b_global >= 1024`; opt-out via `SAGE_YOCO_2WAVE=0`), allowing 2x128 = 256 tok/seq (`b_global=4096`) in ONE MoE pass!
     if encoder_only {
+        if b_global < 1024 {
+            return false;
+        }
         static YOCO_AG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         return *YOCO_AG.get_or_init(|| {
             let y2w = std::env::var("SAGE_YOCO_2WAVE")
@@ -656,6 +658,82 @@ fn narrow_tp_pad_b(b: usize, cap: usize) -> usize {
         }
     }
     cap
+}
+
+/// Wave 39B: Maximum `b_global` eligible for Mirrored-KV Narrow `TP=2/4` decode.
+/// Default `32` (optimal crossover vs Wide DP on 4x RTX PRO 6000; overrideable via
+/// `SAGE_NARROW_TP_MAX_B`, clamped to `256` for Narrow TP kernel/bucket bounds).
+#[inline]
+fn narrow_tp_max_b_env() -> usize {
+    static MAX_B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_B.get_or_init(|| {
+        std::env::var("SAGE_NARROW_TP_MAX_B")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(32, |v| v.min(256))
+    })
+}
+
+/// Wave 39B: Maximum concurrent unique sequence slots eligible for Mirrored-KV Narrow `TP=2/4`
+/// decode. Default `4` (overrideable via `SAGE_NARROW_TP_MAX_SLOTS`, clamped to `narrow_max_slots`).
+#[inline]
+fn narrow_tp_max_slots_env() -> usize {
+    static MAX_SLOTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_SLOTS.get_or_init(|| {
+        std::env::var("SAGE_NARROW_TP_MAX_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4)
+    })
+}
+
+/// Wave 39B: Computes bucket-padded `(exec_rank_counts, exec_rank_offsets, target_b)` for Narrow TP.
+///
+/// Always pads strictly to `target_b = narrow_tp_pad_b(b_global, narrow_cap)` (NEVER inflating by
+/// `max_rank_count * ep_n` on skewed/single-owner batches like `C=1 copy_draft` `b=17..32`!):
+/// - Single active rank `r_only`: places all `target_b - b_global` tail dummies on `r_only` so
+///   every `b` in a bucket shares ONE symmetric CUDA Graph (e.g. `17..=20 -> [20, 0, 0, 0]`).
+/// - Balanced multi-rank (`max_rank_count <= target_b / ep_n`): pads symmetrically across ranks.
+/// - Skewed multi-rank: appends `target_b - b_global` tail dummies onto rank `ep_n - 1`.
+#[inline]
+fn narrow_tp_pad_rank_counts(
+    rank_counts: [i32; 16],
+    rank_offsets: [usize; 16],
+    b_global: usize,
+    max_rank_count: usize,
+    ep_n: usize,
+    narrow_cap: usize,
+) -> ([i32; 16], [usize; 16], usize) {
+    let target_b = narrow_tp_pad_b(b_global, narrow_cap);
+    let mut exec_rc = rank_counts;
+    let mut exec_ro = rank_offsets;
+    let mut n_active = 0usize;
+    let mut single_rank = 0usize;
+    for r in 0..ep_n {
+        if exec_rc[r] > 0 {
+            n_active += 1;
+            single_rank = r;
+        }
+    }
+    if n_active == 1 {
+        let extra = target_b.saturating_sub(b_global);
+        exec_rc[single_rank] += count_i32(extra);
+        let mut off = 0usize;
+        for r in 0..ep_n {
+            exec_ro[r] = off;
+            off += idx_usize(exec_rc[r]);
+        }
+    } else if target_b.is_multiple_of(ep_n) && max_rank_count <= target_b / ep_n {
+        let padded_local = target_b / ep_n;
+        for r in 0..ep_n {
+            exec_rc[r] = count_i32(padded_local);
+            exec_ro[r] = r * padded_local;
+        }
+    } else {
+        let extra = target_b.saturating_sub(b_global);
+        exec_rc[ep_n - 1] += count_i32(extra);
+    }
+    (exec_rc, exec_ro, target_b)
 }
 
 /// Wave 38A: Maximum total P2P bytes copied during one `Wide -> Narrow` consolidation step (`150 MiB`).
@@ -866,10 +944,10 @@ impl Gb300ModelRunner {
                     count_i32(l0.wo_b.k),
                     s,
                 );
-                // Wave 38A: Pre-warm TP-sliced `wq_b` (`N = my_h_count * 512`), `wo_a` (`o_groups = my_g_count`),
-                // and K-sliced `wo_b` on idle GPU before `ep_barrier` for Mirrored-KV Narrow `TP=2/4`!
+                // Wave 38A / Wave 39B: Pre-warm TP-sliced `wq_b` (`N = my_h_count * 512`), `wo_a` (`o_groups = my_g_count`),
+                // and `wo_b_tp` / K-sliced `wo_b` on idle GPU before `ep_barrier` for Mirrored-KV Narrow `TP=2/4`!
                 if (self.ep_size == 2 || self.ep_size == 4)
-                    && local_b <= 256.min(self.scratch.max_batch)
+                    && local_b <= narrow_tp_max_b_env().min(self.scratch.max_batch)
                 {
                     let my_h_start = (ds41::NUM_ATTENTION_HEADS * self.ep_rank) / self.ep_size;
                     let my_h_count = ds41::NUM_ATTENTION_HEADS / self.ep_size;
@@ -920,18 +998,31 @@ impl Gb300ModelRunner {
                         count_i32(group_in_dim),
                         s,
                     );
-                    let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16_kslice(
-                        self.scratch.o_lora.as_ptr(),
-                        l0.wo_b.weight.as_ptr(),
-                        l0.wo_b.scale_swizzled.as_ptr(),
-                        self.scratch.sub_out.as_ptr().cast_mut(),
-                        b,
-                        count_i32(l0.wo_b.n),
-                        count_i32(l0.wo_b.k),
-                        count_i32(my_g_start * ds41::O_LORA_RANK),
-                        count_i32(my_g_count * ds41::O_LORA_RANK),
-                        s,
-                    );
+                    if let Some(ref w_tp) = l0.wo_b_tp {
+                        let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                            self.scratch.o_lora.as_ptr(),
+                            w_tp.weight.as_ptr(),
+                            w_tp.scale_swizzled.as_ptr(),
+                            self.scratch.sub_out.as_ptr().cast_mut(),
+                            b,
+                            count_i32(w_tp.n),
+                            count_i32(w_tp.k),
+                            s,
+                        );
+                    } else {
+                        let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16_kslice(
+                            self.scratch.o_lora.as_ptr(),
+                            l0.wo_b.weight.as_ptr(),
+                            l0.wo_b.scale_swizzled.as_ptr(),
+                            self.scratch.sub_out.as_ptr().cast_mut(),
+                            b,
+                            count_i32(l0.wo_b.n),
+                            count_i32(l0.wo_b.k),
+                            count_i32(my_g_start * ds41::O_LORA_RANK),
+                            count_i32(my_g_count * ds41::O_LORA_RANK),
+                            s,
+                        );
+                    }
                 }
                 if local_b > 8 {
                     let _ = ffi::ds_cublaslt_bf16_gemm_f32(
@@ -1107,10 +1198,10 @@ impl Gb300ModelRunner {
                     count_i32(l0.shared_w2.k),
                     aux,
                 );
-                // Wave 38A: Pre-warm TP-sliced `shared_w13_tp` / `shared_w2_tp` (`b_global <= 256`)
-                // and global router GEMM (`b_global in 9..=256`) before `ep_barrier`!
+                // Wave 38A / Wave 39B: Pre-warm TP-sliced `shared_w13_tp` / `shared_w2_tp`
+                // and global router GEMM (`b_global <= narrow_tp_max_b_env()`) before `ep_barrier`!
                 if (self.ep_size == 2 || self.ep_size == 4)
-                    && b_global <= 256.min(self.scratch.max_batch)
+                    && b_global <= narrow_tp_max_b_env().min(self.scratch.max_batch)
                 {
                     let sw13 = l0.shared_w13_tp.as_ref().unwrap_or(&l0.shared_w13);
                     let sw2 = l0.shared_w2_tp.as_ref().unwrap_or(&l0.shared_w2);
@@ -3361,6 +3452,7 @@ impl Gb300ModelRunner {
         fused_ar_norm: bool,
         stream: &CudaStream,
         aux_stream: &CudaStream,
+        phase_evs: Option<&[CudaEvent; 4]>,
     ) -> Result<bool> {
         let dp = self
             .dp_scratch
@@ -3504,6 +3596,9 @@ impl Gb300ModelRunner {
             },
             "narrow_tp_moe_gate_topk",
         )?;
+        if let Some(ev) = phase_evs {
+            ev[0].record(stream)?;
+        }
         let use_fused = fused_ar_norm && b_global <= 16;
         let sub_out_f32_ptr = if use_fused {
             std::ptr::null_mut()
@@ -3534,9 +3629,15 @@ impl Gb300ModelRunner {
             },
             "narrow_tp_moe_routed_mxfp4",
         )?;
+        if let Some(ev) = phase_evs {
+            ev[1].record(stream)?;
+        }
 
         // 3. Wait for `hc_ffn_mixes + shared_w13_tp + swiglu + shared_w2_tp`, then run PCIe Collective #2!
         self.ev_join_ffn.wait_on(stream)?;
+        if let Some(ev) = phase_evs {
+            ev[2].record(stream)?;
+        }
         let fuse_next_attn = !(is_last || self.layers[lid + 1].engram.is_some());
         if use_fused {
             let (out_extra, next_pre_mix, norm_weight, out_norm) = if is_last {
@@ -3656,10 +3757,15 @@ impl Gb300ModelRunner {
             }
         }
 
-        if is_last && local_b > 0 && allow_dspark_seed {
-            return self.record_dspark_seed_overlap_aux(local_b, tok_off, stream, aux_stream);
+        let seeded = if is_last && local_b > 0 && allow_dspark_seed {
+            self.record_dspark_seed_overlap_aux(local_b, tok_off, stream, aux_stream)?
+        } else {
+            false
+        };
+        if let Some(ev) = phase_evs {
+            ev[3].record(stream)?;
         }
-        Ok(false)
+        Ok(seeded)
     }
 
     /// Records a full 40-layer DP-Attention + EP=N step (100% CUDA-Graph capturable!).
@@ -3756,10 +3862,13 @@ impl Gb300ModelRunner {
         let allow_dspark_seed = skip_lm_head || (local_b <= 1024 && b_global <= 4096);
         let engram_raw_cap_rows = engram_use_raw_mxfp8(b_global).then_some(b_global);
         if narrow_tp {
-            // Wave 38A: Mirrored-KV Narrow `TP=2/4` Decode (`C=1..32`, `B <= 256`, `160 -> 80`
-            // PCIe collectives/step, 4x local 16-head MLA, boot-time TP-sliced shared expert,
-            // ZERO MoE AG, ZERO Final Norm AG, 100% CUDA-Graph safe!).
-            let use_fused_ar = fused_ar_norm_enabled() && b_global <= 16 && self.ep_size >= 2;
+            // Wave 38A / Wave 39B: Mirrored-KV Narrow `TP=2/4` Decode (`C=1..4`, `B <= 32` default,
+            // `160 -> 80` PCIe collectives/step, 4x local 16-head MLA, boot-time `wo_b_tp` +
+            // TP-sliced shared expert, ZERO MoE AG, ZERO Final Norm AG, 100% CUDA-Graph safe!).
+            let use_fused_ar = fused_ar_norm_enabled()
+                && b_global <= 16
+                && self.ep_size >= 2
+                && self.ep_size.is_power_of_two();
             let tok_off = engram_row_off;
             for lid in 0..active_layers {
                 let is_last = lid + 1 == active_layers;
@@ -3774,6 +3883,7 @@ impl Gb300ModelRunner {
                     stream,
                     aux_st,
                     engram_raw_cap_rows,
+                    None,
                 )?;
                 dspark_seed_inflight |= self.record_layer_moe_narrow_tp(
                     lid,
@@ -3785,13 +3895,17 @@ impl Gb300ModelRunner {
                     use_fused_ar,
                     stream,
                     aux_st,
+                    None,
                 )?;
             }
         } else if let Some(owner_rank) = single_owner_tp {
             // Wave 23B / Wave 37B: `C=1` Single-Owner `TP=N` Replicated-Weight Attention + Replicated `h_hc`
             // + Fused PCIe AR + Masked TopK-Sum + HC-Post + RMSNorm (ZERO MoE AG, ZERO Final Norm AG, 100% CUDA-Graph safe!).
             let is_owner = self.ep_rank == owner_rank;
-            let use_fused_ar = fused_ar_norm_enabled() && b_global <= 16 && self.ep_size >= 2;
+            let use_fused_ar = fused_ar_norm_enabled()
+                && b_global <= 16
+                && self.ep_size >= 2
+                && self.ep_size.is_power_of_two();
             for lid in 0..active_layers {
                 let is_last = lid + 1 == active_layers;
                 self.record_layer_attn_single_owner_tp_ex(
@@ -4896,9 +5010,17 @@ impl Gb300ModelRunner {
         let ep_n = self.ep_size;
         let mut rank_counts = [0i32; 16];
         let mut per_rank_indices: Vec<Vec<usize>> = (0..ep_n).map(|_| Vec::new()).collect();
-        // Collect unique active global slots along with `(min_pos, max_pos)` in this step
-        // for Mirrored-KV Narrow `TP=2/4` eligibility, consolidation, and post-step sync tracking.
+        // Wave 39B: Only scan `unique_slots` when Narrow TP is actually eligible (`b_global <= narrow_cap`)
+        // and early-break once `unique_slots.len() > narrow_max_slots_gate` (eliminates O(B^2) 8.4M scan at B=4096!).
+        let narrow_cap = narrow_tp_max_b_env().min(self.scratch.max_batch);
+        let narrow_max_slots_gate = narrow_tp_max_slots_env().min(self.narrow_max_slots);
+        let scan_narrow_slots = super::narrow_tp_env_enabled()
+            && narrow_max_slots_gate > 0
+            && !encoder_only
+            && (ep_n == 2 || ep_n == 4)
+            && b_global <= narrow_cap;
         let mut unique_slots: Vec<(usize, usize, usize)> = Vec::new();
+        let mut narrow_slots_overflow = false;
         for (i, &gslot_i) in seq_slots.iter().enumerate() {
             let gslot = idx_usize(gslot_i);
             let (owner, lslot) = self.dp_slot_owner(gslot);
@@ -4908,12 +5030,16 @@ impl Gb300ModelRunner {
                 self.scratch.max_batch
             );
             per_rank_indices[owner].push(i);
-            let p = usize::try_from(pos_ids[i].max(0)).unwrap_or(0);
-            if let Some(entry) = unique_slots.iter_mut().find(|e| e.0 == gslot) {
-                entry.1 = entry.1.min(p);
-                entry.2 = entry.2.max(p);
-            } else {
-                unique_slots.push((gslot, p, p));
+            if scan_narrow_slots && !narrow_slots_overflow {
+                let p = usize::try_from(pos_ids[i].max(0)).unwrap_or(0);
+                if let Some(entry) = unique_slots.iter_mut().find(|e| e.0 == gslot) {
+                    entry.1 = entry.1.min(p);
+                    entry.2 = entry.2.max(p);
+                } else if unique_slots.len() >= narrow_max_slots_gate {
+                    narrow_slots_overflow = true;
+                } else {
+                    unique_slots.push((gslot, p, p));
+                }
             }
         }
         let mut rank_offsets = [0usize; 16];
@@ -4945,16 +5071,14 @@ impl Gb300ModelRunner {
             has_cold_uva,
         );
 
-        // Wave 38A: Mirrored-KV Narrow `TP=2/4` entry, `0.00 ms` Widen, and `< 3 ms` P2P Consolidate.
-        let narrow_cap = 256.min(self.scratch.max_batch);
-        let narrow_eligible = super::narrow_tp_env_enabled()
-            && self.narrow_max_slots > 0
-            && !encoder_only
+        // Wave 38A / Wave 39B: Mirrored-KV Narrow `TP=2/4` entry (capped by `SAGE_NARROW_TP_MAX_B`
+        // default `32` and `SAGE_NARROW_TP_MAX_SLOTS` default `4`), `0.00 ms` Widen, and `< 3 ms` Consolidate.
+        let narrow_eligible = scan_narrow_slots
+            && !narrow_slots_overflow
             && !has_cold_uva
             && !raw_use_dbo
-            && (ep_n == 2 || ep_n == 4)
             && !unique_slots.is_empty()
-            && unique_slots.len() <= self.narrow_max_slots
+            && unique_slots.len() <= narrow_max_slots_gate
             && b_global >= 1
             && b_global <= narrow_cap;
 
@@ -5009,26 +5133,17 @@ impl Gb300ModelRunner {
         let mut exec_rank_counts = rank_counts;
         let mut exec_rank_offsets = rank_offsets;
         let exec_b_global = if use_narrow_tp && use_bucket_pad {
-            if max_rank_count * ep_n <= narrow_cap {
-                let target_b = narrow_tp_pad_b(max_rank_count * ep_n, narrow_cap);
-                if target_b.is_multiple_of(ep_n) {
-                    let padded_local = target_b / ep_n;
-                    for r in 0..ep_n {
-                        exec_rank_counts[r] = count_i32(padded_local);
-                        exec_rank_offsets[r] = r * padded_local;
-                    }
-                    target_b
-                } else {
-                    let extra = target_b.saturating_sub(b_global);
-                    exec_rank_counts[ep_n - 1] += count_i32(extra);
-                    target_b
-                }
-            } else {
-                let target_b = narrow_tp_pad_b(b_global, narrow_cap);
-                let extra = target_b.saturating_sub(b_global);
-                exec_rank_counts[ep_n - 1] += count_i32(extra);
-                target_b
-            }
+            let (rc, ro, target_b) = narrow_tp_pad_rank_counts(
+                rank_counts,
+                rank_offsets,
+                b_global,
+                max_rank_count,
+                ep_n,
+                narrow_cap,
+            );
+            exec_rank_counts = rc;
+            exec_rank_offsets = ro;
+            target_b
         } else if use_bucket_pad {
             let padded_local = dp_pad_local_b(max_rank_count, real_local_cap);
             for r in 0..ep_n {
@@ -5839,6 +5954,145 @@ impl Gb300ModelRunner {
                     lm = format_args!("{:.2}", lm_us * 1e-3),
                     "SAGE_PHASE_PROFILE"
                 );
+            } else if phase_prof && self.ep_rank == 0 && !encoder_only && use_narrow_tp {
+                let n_layers = self.layers.len();
+                let mut l_start: Vec<CudaEvent> = Vec::with_capacity(n_layers);
+                let mut a_evs: Vec<[CudaEvent; 6]> = Vec::with_capacity(n_layers);
+                let mut m_evs: Vec<[CudaEvent; 4]> = Vec::with_capacity(n_layers);
+                for _ in 0..n_layers {
+                    l_start.push(CudaEvent::new_timed()?);
+                    a_evs.push([
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                    ]);
+                    m_evs.push([
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                    ]);
+                }
+                let lm_ev0 = CudaEvent::new_timed()?;
+                let lm_ev1 = CudaEvent::new_timed()?;
+                let allow_dspark_seed =
+                    skip_lm_head || (exec_local_b0 <= 1024 && exec_b_global <= 4096);
+                let use_fused_ar = fused_ar_norm_enabled()
+                    && exec_b_global <= 16
+                    && self.ep_size >= 2
+                    && self.ep_size.is_power_of_two();
+                let mut dspark_seed_inflight = false;
+                for lid in 0..n_layers {
+                    let is_last = lid + 1 == n_layers;
+                    l_start[lid].record(&self.stream)?;
+                    self.record_layer_attn_narrow_tp(
+                        lid,
+                        exec_b_global,
+                        exec_local_b0,
+                        0,
+                        allow_dspark_seed,
+                        eff_max_ctx,
+                        use_fused_ar,
+                        &self.stream,
+                        &self.aux_stream,
+                        engram_raw_cap_rows,
+                        Some(&a_evs[lid]),
+                    )?;
+                    dspark_seed_inflight |= self.record_layer_moe_narrow_tp(
+                        lid,
+                        exec_b_global,
+                        exec_local_b0,
+                        0,
+                        is_last,
+                        allow_dspark_seed,
+                        use_fused_ar,
+                        &self.stream,
+                        &self.aux_stream,
+                        Some(&m_evs[lid]),
+                    )?;
+                }
+                lm_ev0.record(&self.stream)?;
+                if !skip_lm_head && self.head_weight.is_some() {
+                    self.record_dp_lm_head_select(
+                        exec_b_global,
+                        lm_head_mode,
+                        can_sharded_sample && has_top_p,
+                        &self.stream,
+                    )?;
+                }
+                if dspark_seed_inflight {
+                    self.ev_join_ffn.wait_on(&self.stream)?;
+                }
+                lm_ev1.record(&self.stream)?;
+                let ts = prof_enabled.then(std::time::Instant::now);
+                self.stream.sync()?;
+                if let Some(t) = ts {
+                    sync_ms = t.elapsed().as_secs_f64() * 1e3;
+                }
+                let (
+                    mut pre_us,
+                    mut wqa_us,
+                    mut wqb_us,
+                    mut mla_idx_us,
+                    mut wo_us,
+                    mut ar_attn_us,
+                    mut gate_us,
+                    mut moe_us,
+                    mut sh_wait_us,
+                    mut ar_moe_us,
+                ) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                for lid in 0..n_layers {
+                    let ae = &a_evs[lid];
+                    let me = &m_evs[lid];
+                    pre_us += ae[0].elapsed_us(&l_start[lid]).unwrap_or(0.0);
+                    wqa_us += ae[1].elapsed_us(&ae[0]).unwrap_or(0.0);
+                    wqb_us += ae[2].elapsed_us(&ae[1]).unwrap_or(0.0);
+                    mla_idx_us += ae[3].elapsed_us(&ae[2]).unwrap_or(0.0);
+                    wo_us += ae[4].elapsed_us(&ae[3]).unwrap_or(0.0);
+                    ar_attn_us += ae[5].elapsed_us(&ae[4]).unwrap_or(0.0);
+                    gate_us += me[0].elapsed_us(&ae[5]).unwrap_or(0.0);
+                    moe_us += me[1].elapsed_us(&me[0]).unwrap_or(0.0);
+                    sh_wait_us += me[2].elapsed_us(&me[1]).unwrap_or(0.0);
+                    ar_moe_us += me[3].elapsed_us(&me[2]).unwrap_or(0.0);
+                }
+                let lm_us = lm_ev1.elapsed_us(&lm_ev0).unwrap_or(0.0);
+                let tot_ms = (pre_us
+                    + wqa_us
+                    + wqb_us
+                    + mla_idx_us
+                    + wo_us
+                    + ar_attn_us
+                    + gate_us
+                    + moe_us
+                    + sh_wait_us
+                    + ar_moe_us
+                    + lm_us)
+                    * 1e-3;
+                tracing::info!(
+                    b_global,
+                    exec_b_global,
+                    fused_ar = use_fused_ar,
+                    tot_ms = format_args!("{tot_ms:.2}"),
+                    pre = format_args!("{:.2}", pre_us * 1e-3),
+                    wq_a_kv = format_args!("{:.2}", wqa_us * 1e-3),
+                    wq_b = format_args!("{:.2}", wqb_us * 1e-3),
+                    mla_idx = format_args!("{:.2}", mla_idx_us * 1e-3),
+                    wo_a_wo_b = format_args!("{:.2}", wo_us * 1e-3),
+                    ar_attn = format_args!("{:.2}", ar_attn_us * 1e-3),
+                    gate_shared = format_args!(
+                        "{:.2} (gate={:.2} sh_wait={:.2})",
+                        (gate_us + sh_wait_us) * 1e-3,
+                        gate_us * 1e-3,
+                        sh_wait_us * 1e-3
+                    ),
+                    moe_w13_w2 = format_args!("{:.2}", moe_us * 1e-3),
+                    ar_moe = format_args!("{:.2}", ar_moe_us * 1e-3),
+                    lm = format_args!("{:.2}", lm_us * 1e-3),
+                    "NARROW_TP_PHASE_PROFILE"
+                );
             } else {
                 self.record_dp_full_step(
                     exec_local_b0,
@@ -5932,6 +6186,11 @@ impl Gb300ModelRunner {
                 eprintln!(
                     "[SAGE_PROF] b={b_global} r0={local_b0} skip_lm={} ghit={graph_hit} ng={n_graphs} eng0={eng0_ms:.2}ms eng1={eng1_ms:.2}ms post={post_ms:.2}ms sync={sync_ms:.2}ms tot={tot_ms:.2}ms",
                     skip_lm_head
+                );
+            } else if b_global <= 16 && std::env::var_os("SAGE_TRACE_B1").is_some() {
+                let tot_ms = t0.elapsed().as_secs_f64() * 1e3;
+                eprintln!(
+                    "[SAGE_B1] b={b_global} eb={exec_b_global} nar={use_narrow_tp} ghit={graph_hit} lm={lm_head_mode:?} sync={sync_ms:.2}ms tot={tot_ms:.2}ms"
                 );
             }
         }
@@ -8449,6 +8708,7 @@ impl Gb300ModelRunner {
                         if let Some(em) = self.narrow_mirrors.get_mut(gslot) {
                             em.synced_pos = 0;
                             em.dec_min_win_pos = 0;
+                            em.reset_writable();
                         }
                     }
                     None => fresh_zero.push(gslot),
@@ -8545,8 +8805,11 @@ impl Gb300ModelRunner {
         Ok(true)
     }
 
-    /// Wave 38A: Ensures compressed KV pages are writable on ALL `ep_size` ranks for a Narrow TP
-    /// batch (using `owner_local_slot` on `owner_rank` and `mirror_slot` on non-owner ranks).
+    /// Wave 38A / Wave 39B: Ensures compressed KV pages are writable on ALL `ep_size` ranks for a
+    /// Narrow TP batch (using `owner_local_slot` on `owner_rank` and `mirror_slot` on non-owner ranks).
+    ///
+    /// Fast path: when every active `(pos, gslot)` is already covered by `entry.writable_r{1,2}`,
+    /// returns `Ok(())` immediately with ZERO `Vec` allocations and ZERO worker RPCs!
     fn ensure_narrow_kv_pages_writable_batch(
         &mut self,
         pos_ids: &[i32],
@@ -8556,6 +8819,42 @@ impl Gb300ModelRunner {
         if self.scratch.paged_kv.is_empty() {
             return Ok(());
         }
+        let n_pkv = self.scratch.paged_kv.len();
+        let max_r2 = (0..n_pkv.min(3))
+            .map(|s| self.scratch.compress_max_lens[s])
+            .max()
+            .unwrap_or(0);
+        let max_r1 = if n_pkv > 3 {
+            self.scratch.compress_max_lens[3]
+        } else {
+            0
+        };
+
+        let mut all_covered = true;
+        for (&pos_i, &slot_i) in pos_ids.iter().zip(seq_slots.iter()) {
+            if pos_i < 0 || slot_i < 0 {
+                continue;
+            }
+            let pos = usize::try_from(pos_i).expect("checked non-negative");
+            let gslot = usize::try_from(slot_i).expect("checked non-negative");
+            let need_r2 = (pos + 1).is_multiple_of(2) && (pos / 2) < max_r2;
+            let need_r1 = pos < max_r1;
+            if !need_r2 && !need_r1 {
+                continue;
+            }
+            if !self
+                .narrow_mirrors
+                .get(gslot)
+                .is_some_and(|e| e.covers_pos(pos, need_r2, need_r1))
+            {
+                all_covered = false;
+                break;
+            }
+        }
+        if all_covered {
+            return Ok(());
+        }
+
         let ep_n = self.ep_size;
         let mut per_rank_slots: Vec<Vec<i32>> = (0..ep_n)
             .map(|_| Vec::with_capacity(seq_slots.len()))
@@ -8587,6 +8886,18 @@ impl Gb300ModelRunner {
         self.ensure_local_kv_pages_writable_batch(pos_ids, &per_rank_slots[0])?;
         if let Some(ref pool) = self.ep_pool {
             pool.wait_all()?;
+        }
+        for (&pos_i, &slot_i) in pos_ids.iter().zip(seq_slots.iter()) {
+            if pos_i < 0 || slot_i < 0 {
+                continue;
+            }
+            let pos = usize::try_from(pos_i).expect("checked non-negative");
+            let gslot = usize::try_from(slot_i).expect("checked non-negative");
+            let wrote_r2 = (pos + 1).is_multiple_of(2) && (pos / 2) < max_r2;
+            let wrote_r1 = pos < max_r1;
+            if let Some(entry) = self.narrow_mirrors.get_mut(gslot) {
+                entry.mark_pos_writable(pos, wrote_r2, wrote_r1);
+            }
         }
         Ok(())
     }
@@ -8752,5 +9063,87 @@ mod cold_stage_tests {
             assert_eq!(p % 4, 0);
             assert_eq!(p % 2, 0);
         }
+    }
+
+    #[test]
+    fn narrow_tp_pad_rank_counts_no_single_owner_bloat() {
+        use super::narrow_tp_pad_rank_counts;
+        // C=1 copy_draft on rank 0: b=17..32 must pad strictly to narrow_tp_pad_b(b_global) (20/24/32),
+        // NEVER 4x/5.6x to 96/128!
+        for &(b, expect) in &[(17usize, 20usize), (20, 20), (21, 24), (24, 24), (25, 32), (32, 32)] {
+            let mut rc = [0i32; 16];
+            rc[0] = b as i32;
+            let ro = [0, b, b, b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let (erc, ero, tb) = narrow_tp_pad_rank_counts(rc, ro, b, b, 4, 32);
+            assert_eq!(tb, expect);
+            assert_eq!(&erc[..4], &[expect as i32, 0, 0, 0]);
+            assert_eq!(&ero[..4], &[0, expect, expect, expect]);
+            assert_eq!(erc[..4].iter().sum::<i32>() as usize, tb);
+        }
+        // Single-owner on rank 2: b=19 -> [0, 0, 20, 0]
+        let mut rc2 = [0i32; 16];
+        rc2[2] = 19;
+        let ro2 = [0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (erc2, ero2, tb2) = narrow_tp_pad_rank_counts(rc2, ro2, 19, 19, 4, 32);
+        assert_eq!(tb2, 20);
+        assert_eq!(&erc2[..4], &[0, 0, 20, 0]);
+        assert_eq!(&ero2[..4], &[0, 0, 0, 20]);
+
+        // Balanced C=4: [6, 6, 6, 4] (b=22 -> 24) pads symmetrically to [6, 6, 6, 6]
+        let mut rcb = [0i32; 16];
+        rcb[..4].copy_from_slice(&[6, 6, 6, 4]);
+        let rob = [0, 6, 12, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (ercb, erob, tbb) = narrow_tp_pad_rank_counts(rcb, rob, 22, 6, 4, 32);
+        assert_eq!(tbb, 24);
+        assert_eq!(&ercb[..4], &[6, 6, 6, 6]);
+        assert_eq!(&erob[..4], &[0, 6, 12, 18]);
+
+        // Skewed C=2: [12, 6, 0, 0] (b=18 -> 20) puts only 2 dummies on tail rank 3
+        let mut rcs = [0i32; 16];
+        rcs[..4].copy_from_slice(&[12, 6, 0, 0]);
+        let ros = [0, 12, 18, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (ercs, eros, tbs) = narrow_tp_pad_rank_counts(rcs, ros, 18, 12, 4, 32);
+        assert_eq!(tbs, 20);
+        assert_eq!(&ercs[..4], &[12, 6, 0, 2]);
+        assert_eq!(&eros[..4], &[0, 12, 18, 18]);
+    }
+
+    #[test]
+    fn narrow_mirror_entry_writable_page_fast_path() {
+        use crate::model::{KV_PAGE_SIZE, NarrowMirrorPool};
+        let mut pool = NarrowMirrorPool::new(16, 8, 4);
+        let _ = pool.alloc(0).expect("alloc");
+        let e = pool.get_mut(0).expect("entry");
+        assert_eq!(e.writable_until_pos(), 0);
+        assert!(!e.covers_pos(0, false, true));
+
+        // Fresh pos=0 writes only ratio=1 (src=3), NOT ratio=2 (src=0..3).
+        e.mark_pos_writable(0, false, true);
+        assert!(e.covers_pos(0, false, true));
+        assert!(!e.covers_pos(1, true, true)); // pos=1 still needs ratio=2 page 0!
+
+        // pos=1 writes both ratio=2 and ratio=1 -> covers [0..256) for all sources!
+        e.mark_pos_writable(1, true, true);
+        assert_eq!(e.writable_until_pos(), KV_PAGE_SIZE);
+        for p in 0..KV_PAGE_SIZE {
+            assert!(e.covers_pos(p, (p + 1) % 2 == 0, true));
+        }
+        // Page boundary at 256 misses ratio=1, then extends [0..512).
+        assert!(!e.covers_pos(KV_PAGE_SIZE, false, true));
+        e.mark_pos_writable(KV_PAGE_SIZE, false, true);
+        assert_eq!(e.writable_until_pos(), 2 * KV_PAGE_SIZE);
+        assert!(e.covers_pos(2 * KV_PAGE_SIZE - 1, true, true));
+        assert!(!e.covers_pos(2 * KV_PAGE_SIZE, false, true));
+
+        // set_synced resets writable bounds so post-consolidation / post-prefill always checks once.
+        pool.set_synced(0, 1000, 0);
+        let e2 = pool.get_mut(0).expect("entry");
+        assert_eq!(e2.writable_until_pos(), 0);
+        assert!(!e2.covers_pos(1000, false, true));
+        e2.mark_pos_writable(1000, false, true);
+        e2.mark_pos_writable(1001, true, true);
+        assert!(e2.covers_pos(1023, true, true));
+        // Rollback before verified page_lo (768) safely triggers slow path!
+        assert!(!e2.covers_pos(767, true, true));
     }
 }

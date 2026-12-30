@@ -7,13 +7,12 @@ use std::sync::Arc;
 
 use ds_engine::StreamEvent;
 use ds_frontend::{
-    IncrementalDecoder,
-    ChatAssistantMessage, ChatCompletionChoice, ChatCompletionChunk, ChatCompletionChunkChoice,
-    ChatCompletionDelta, ChatCompletionRequest, ChatCompletionResponse,
+    ChatAssistantMessage, ChatCompletionChoice, ChatCompletionRequest, ChatCompletionResponse,
     ChatCompletionTokensDetails, ChatCompletionUsage, ChatPromptTokensDetails, ChatToolCall,
-    ChatToolCallDelta, ChatToolCallFunction, ChatToolCallFunctionDelta, DeepSeekTokenizer,
-    DeepSeekV41OutputParser, ParsedEvent, Thinking,
+    ChatToolCallFunction, DeepSeekTokenizer, DeepSeekV41OutputParser, IncrementalDecoder,
+    ParsedEvent, Thinking,
 };
+use serde::Serialize;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -371,6 +370,7 @@ impl ChatAccum {
 /// Incremental decode + parse pipeline of one non-streaming chat completion.
 struct ChatPipe {
     dec: IncrementalDecoder,
+    piece_buf: String,
     parser: DeepSeekV41OutputParser,
     parsed_events: Vec<ParsedEvent>,
     stopper: StopSequenceMatcher,
@@ -388,8 +388,9 @@ impl ChatPipe {
         if let Some(piece) = text_override {
             self.parser.push(&piece, &mut self.parsed_events);
         } else {
-            let piece = self.dec.push_token(token_id);
-            self.parser.push_token(token_id, &piece, &mut self.parsed_events);
+            self.dec.push_token_into(token_id, &mut self.piece_buf);
+            self.parser
+                .push_token(token_id, &self.piece_buf, &mut self.parsed_events);
         }
         acc.apply_parsed_events(&mut self.parsed_events, &mut self.stopper)
     }
@@ -465,6 +466,7 @@ async fn collect_non_streaming_chat_completion(job: ChatSseJob) -> HttpResponse 
     } = job;
     let mut pipe = ChatPipe {
         dec: tokenizer.incremental_decoder(),
+        piece_buf: String::with_capacity(64),
         parser: DeepSeekV41OutputParser::new(Thinking::from(thinking_enabled)),
         parsed_events: Vec::new(),
         stopper: StopSequenceMatcher::new(stop_sequences),
@@ -541,19 +543,72 @@ async fn collect_non_streaming_chat_completion(job: ChatSseJob) -> HttpResponse 
 }
 
 
+/// Borrowed zero-allocation wire view of `ChatCompletionChunk` (schema-identical JSON).
+#[derive(Serialize)]
+struct ChatChunkBorrowed<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: &'a [ChatChoiceBorrowed<'a>],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<&'a ChatCompletionUsage>,
+}
+
+/// Borrowed zero-allocation wire view of `ChatCompletionChunkChoice`.
+#[derive(Serialize)]
+struct ChatChoiceBorrowed<'a> {
+    index: u32,
+    delta: ChatDeltaBorrowed<'a>,
+    logprobs: Option<()>,
+    finish_reason: Option<&'static str>,
+}
+
+/// Borrowed zero-allocation wire view of `ChatCompletionDelta`.
+#[derive(Serialize, Default)]
+struct ChatDeltaBorrowed<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<[ChatToolCallDeltaBorrowed<'a>; 1]>,
+}
+
+/// Borrowed zero-allocation wire view of `ChatToolCallDelta`.
+#[derive(Serialize)]
+struct ChatToolCallDeltaBorrowed<'a> {
+    index: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
+    function: ChatToolCallFunctionDeltaBorrowed<'a>,
+}
+
+/// Borrowed zero-allocation wire view of `ChatToolCallFunctionDelta`.
+#[derive(Serialize)]
+struct ChatToolCallFunctionDeltaBorrowed<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    arguments: &'a str,
+}
+
 async fn write_chat_chunk(
     writer: &mut SseWriter,
     completion_id: &str,
     created: u64,
     model: &str,
-    choices: Vec<ChatCompletionChunkChoice>,
-    usage: Option<ChatCompletionUsage>,
+    choices: &[ChatChoiceBorrowed<'_>],
+    usage: Option<&ChatCompletionUsage>,
 ) -> bool {
-    let chunk = ChatCompletionChunk {
-        id: completion_id.to_string(),
+    let chunk = ChatChunkBorrowed {
+        id: completion_id,
         object: "chat.completion.chunk",
         created,
-        model: model.to_string(),
+        model,
         choices,
         usage,
     };
@@ -563,6 +618,7 @@ async fn write_chat_chunk(
 /// Stream-side accumulators of one `/v1/chat/completions` SSE run.
 struct ChatDrain {
     dec: IncrementalDecoder,
+    piece_buf: String,
     parser: DeepSeekV41OutputParser,
     parsed_events: Vec<ParsedEvent>,
     stopper: StopSequenceMatcher,
@@ -600,28 +656,25 @@ impl ChatDrain {
     }
 }
 
-/// Apply parsed output events, writing one chat chunk per event to the client.
-///
-/// Returns `(still_open, stoppped)`: `still_open == false` means the client disconnected and the
-/// caller must stop immmediately; `stoppped == true` means a stop sequence matched.
 /// Write one chat chunk carrying `delta` for the single choice this server emits.
 async fn write_chat_delta_chunk(
     writer: &mut SseWriter,
     target: &ChatChunkTarget,
-    delta: ChatCompletionDelta,
-    usage: Option<ChatCompletionUsage>,
+    delta: ChatDeltaBorrowed<'_>,
+    usage: Option<&ChatCompletionUsage>,
 ) -> bool {
+    let choice = [ChatChoiceBorrowed {
+        index: 0,
+        delta,
+        logprobs: None,
+        finish_reason: None,
+    }];
     write_chat_chunk(
         writer,
         &target.completion_id,
         target.created,
         &target.model,
-        vec![ChatCompletionChunkChoice {
-            index: 0,
-            delta,
-            logprobs: None,
-            finish_reason: None,
-        }],
+        &choice,
         usage,
     )
     .await
@@ -632,20 +685,20 @@ async fn write_chat_tool_chunk(
     writer: &mut SseWriter,
     target: &ChatChunkTarget,
     index: u32,
-    call_id: String,
-    name: String,
-    arguments: String,
-    usage: Option<ChatCompletionUsage>,
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+    usage: Option<&ChatCompletionUsage>,
 ) -> bool {
     write_chat_delta_chunk(
         writer,
         target,
-        ChatCompletionDelta {
-            tool_calls: Some(vec![ChatToolCallDelta {
+        ChatDeltaBorrowed {
+            tool_calls: Some([ChatToolCallDeltaBorrowed {
                 index,
                 id: Some(call_id),
                 kind: Some("function"),
-                function: ChatToolCallFunctionDelta {
+                function: ChatToolCallFunctionDeltaBorrowed {
                     name: Some(name),
                     arguments,
                 },
@@ -661,18 +714,18 @@ async fn write_chat_tool_args_delta(
     writer: &mut SseWriter,
     target: &ChatChunkTarget,
     index: u32,
-    arguments: String,
-    usage: Option<ChatCompletionUsage>,
+    arguments: &str,
+    usage: Option<&ChatCompletionUsage>,
 ) -> bool {
     write_chat_delta_chunk(
         writer,
         target,
-        ChatCompletionDelta {
-            tool_calls: Some(vec![ChatToolCallDelta {
+        ChatDeltaBorrowed {
+            tool_calls: Some([ChatToolCallDeltaBorrowed {
                 index,
                 id: None,
                 kind: None,
-                function: ChatToolCallFunctionDelta {
+                function: ChatToolCallFunctionDeltaBorrowed {
                     name: None,
                     arguments,
                 },
@@ -698,28 +751,38 @@ async fn dispatch_chat_parsed(
     for pe in d.parsed_events.drain(..) {
         match pe {
             ParsedEvent::ReasoningDelta(delta) => {
-                let chunk = ChatCompletionDelta {
-                    reasoning_content: Some(delta),
+                let chunk = ChatDeltaBorrowed {
+                    reasoning_content: Some(&delta),
                     ..Default::default()
                 };
-                if !write_chat_delta_chunk(writer, target, chunk, usage.clone()).await {
+                if !write_chat_delta_chunk(writer, target, chunk, usage.as_ref()).await {
                     return (false, false);
                 }
             }
             ParsedEvent::ReasoningDone => {}
             ParsedEvent::TextDelta(delta) => {
-                let (safe, hit) = d.stopper.push(&delta);
-                if !safe.is_empty() {
-                    let chunk = ChatCompletionDelta {
-                        content: Some(safe),
+                if d.stopper.has_stops() {
+                    let (safe, hit) = d.stopper.push(&delta);
+                    if !safe.is_empty() {
+                        let chunk = ChatDeltaBorrowed {
+                            content: Some(&safe),
+                            ..Default::default()
+                        };
+                        if !write_chat_delta_chunk(writer, target, chunk, usage.as_ref()).await {
+                            return (false, false);
+                        }
+                    }
+                    if hit {
+                        return (true, true);
+                    }
+                } else if !delta.is_empty() {
+                    let chunk = ChatDeltaBorrowed {
+                        content: Some(&delta),
                         ..Default::default()
                     };
-                    if !write_chat_delta_chunk(writer, target, chunk, usage.clone()).await {
+                    if !write_chat_delta_chunk(writer, target, chunk, usage.as_ref()).await {
                         return (false, false);
                     }
-                }
-                if hit {
-                    return (true, true);
                 }
             }
             ParsedEvent::ToolCall {
@@ -729,39 +792,51 @@ async fn dispatch_chat_parsed(
             } => {
                 let rem = d.stopper.flush();
                 if !rem.is_empty() {
-                    let chunk = ChatCompletionDelta {
-                        content: Some(rem),
+                    let chunk = ChatDeltaBorrowed {
+                        content: Some(&rem),
                         ..Default::default()
                     };
-                    if !write_chat_delta_chunk(writer, target, chunk, usage.clone()).await {
+                    if !write_chat_delta_chunk(writer, target, chunk, usage.as_ref()).await {
                         return (false, false);
                     }
                 }
                 let idx = d.tool_call_index;
                 d.tool_call_index += 1;
-                if !write_chat_tool_chunk(writer, target, idx, call_id, name, arguments, usage.clone()).await {
+                if !write_chat_tool_chunk(
+                    writer,
+                    target,
+                    idx,
+                    &call_id,
+                    &name,
+                    &arguments,
+                    usage.as_ref(),
+                )
+                .await
+                {
                     return (false, false);
                 }
             }
             ParsedEvent::ToolCallStart { call_id, name } => {
                 let rem = d.stopper.flush();
                 if !rem.is_empty() {
-                    let chunk = ChatCompletionDelta {
-                        content: Some(rem),
+                    let chunk = ChatDeltaBorrowed {
+                        content: Some(&rem),
                         ..Default::default()
                     };
-                    if !write_chat_delta_chunk(writer, target, chunk, usage.clone()).await {
+                    if !write_chat_delta_chunk(writer, target, chunk, usage.as_ref()).await {
                         return (false, false);
                     }
                 }
                 let idx = d.tool_call_index;
-                if !write_chat_tool_chunk(writer, target, idx, call_id, name, String::new(), usage.clone()).await {
+                if !write_chat_tool_chunk(writer, target, idx, &call_id, &name, "", usage.as_ref())
+                    .await
+                {
                     return (false, false);
                 }
             }
             ParsedEvent::ToolCallArgsDelta(delta) => {
                 let idx = d.tool_call_index;
-                if !write_chat_tool_args_delta(writer, target, idx, delta, usage.clone()).await {
+                if !write_chat_tool_args_delta(writer, target, idx, &delta, usage.as_ref()).await {
                     return (false, false);
                 }
             }
@@ -789,8 +864,9 @@ fn push_chat_token(d: &mut ChatDrain, token_id: u32, text_override: Option<Strin
     if let Some(piece) = text_override {
         d.parser.push(&piece, &mut d.parsed_events);
     } else {
-        let piece = d.dec.push_token(token_id);
-        d.parser.push_token(token_id, &piece, &mut d.parsed_events);
+        d.dec.push_token_into(token_id, &mut d.piece_buf);
+        d.parser
+            .push_token(token_id, &d.piece_buf, &mut d.parsed_events);
     }
 }
 
@@ -910,20 +986,21 @@ async fn drian_chat_events(
 
 /// Write the initial assistant role chunk that opens a chat-completion stream.
 async fn write_chat_role_chunk(writer: &mut SseWriter, target: &ChatChunkTarget) -> bool {
+    let choice = [ChatChoiceBorrowed {
+        index: 0,
+        delta: ChatDeltaBorrowed {
+            role: Some("assistant"),
+            ..Default::default()
+        },
+        logprobs: None,
+        finish_reason: None,
+    }];
     write_chat_chunk(
         writer,
         &target.completion_id,
         target.created,
         &target.model,
-        vec![ChatCompletionChunkChoice {
-            index: 0,
-            delta: ChatCompletionDelta {
-                role: Some("assistant"),
-                ..Default::default()
-            },
-            logprobs: None,
-            finish_reason: None,
-        }],
+        &choice,
         None,
     )
     .await
@@ -959,12 +1036,12 @@ async fn finish_chat_drain(
     if !hit {
         let rem = d.stopper.flush();
         if !rem.is_empty() {
-            let chunk = ChatCompletionDelta {
-                content: Some(rem),
+            let chunk = ChatDeltaBorrowed {
+                content: Some(&rem),
                 ..Default::default()
             };
             let usage = d.continuous_usage.then(|| d.usage_snapshot());
-            if !write_chat_delta_chunk(writer, target, chunk, usage).await {
+            if !write_chat_delta_chunk(writer, target, chunk, usage.as_ref()).await {
                 return ChatDrainOutcome::ClientDisconnected;
             }
         }
@@ -1007,6 +1084,7 @@ pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) 
     }
     let mut d = ChatDrain {
         dec: tokenizer.incremental_decoder(),
+        piece_buf: String::with_capacity(64),
         parser: DeepSeekV41OutputParser::new(Thinking::from(thinking_enabled)),
         parsed_events: Vec::new(),
         stopper: StopSequenceMatcher::new(stop_sequences),
@@ -1047,17 +1125,18 @@ pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) 
         }
     }
 
+    let final_choice = [ChatChoiceBorrowed {
+        index: 0,
+        delta: ChatDeltaBorrowed::default(),
+        logprobs: None,
+        finish_reason: Some(d.finish_reason),
+    }];
     if !write_chat_chunk(
         &mut writer,
         &target.completion_id,
         target.created,
         &target.model,
-        vec![ChatCompletionChunkChoice {
-            index: 0,
-            delta: ChatCompletionDelta::default(),
-            logprobs: None,
-            finish_reason: Some(d.finish_reason),
-        }],
+        &final_choice,
         None,
     )
     .await
@@ -1065,13 +1144,14 @@ pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) 
         return;
     }
     if include_usage {
+        let usage = d.usage_snapshot();
         let _ = write_chat_chunk(
             &mut writer,
             &target.completion_id,
             target.created,
             &target.model,
-            Vec::new(),
-            Some(d.usage_snapshot()),
+            &[],
+            Some(&usage),
         )
         .await;
     }

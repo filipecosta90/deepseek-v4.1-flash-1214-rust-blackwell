@@ -20,6 +20,63 @@ use super::{
     prefill_yoco_decoder_window, schedule_dspark_varlen_by_confidence, size_f32,
 };
 
+/// Parallelizes CPU `hash_and_gather_dequant_bf16` across 4–8 contiguous token slices (keeping
+/// every slice `>= 505` tokens so `ds-engram` stays on its lock-free L3-bypass fast path).
+/// Callers MUST compute `hists` sequentially with exact `cur_h` continuity before calling so
+/// the output is 100% bit-exact.
+fn gather_engram_layer_parallel(
+    hasher: &ds_engram::EngramHasher,
+    eng_idx: usize,
+    tokens: &[u32],
+    hists: &[[i64; 3]],
+    w_bytes: &[u8],
+    s_bytes: &[u8],
+    out_bf16: &mut [bf16],
+) -> Result<()> {
+    const TOK_ELEMS: usize = ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+    let n = tokens.len();
+    let n_slices = (n / 512).clamp(1, 8);
+    if n_slices <= 1 {
+        return hasher.hash_and_gather_dequant_bf16(
+            eng_idx, tokens, hists, w_bytes, s_bytes, out_bf16,
+        );
+    }
+    let slice_toks = n.div_ceil(n_slices);
+    let first_err: parking_lot::Mutex<Option<anyhow::Error>> = parking_lot::Mutex::new(None);
+    std::thread::scope(|scope| {
+        let mut rem_out = out_bf16;
+        let mut off = 0usize;
+        while off < n {
+            let cnt = (n - off).min(slice_toks);
+            let (out_chunk, rest) = rem_out.split_at_mut(cnt * TOK_ELEMS);
+            rem_out = rest;
+            let tok_chunk = &tokens[off..off + cnt];
+            let hist_chunk = &hists[off..off + cnt];
+            let err_ref = &first_err;
+            scope.spawn(move || {
+                if let Err(e) = hasher.hash_and_gather_dequant_bf16(
+                    eng_idx,
+                    tok_chunk,
+                    hist_chunk,
+                    w_bytes,
+                    s_bytes,
+                    out_chunk,
+                ) {
+                    let mut g = err_ref.lock();
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                }
+            });
+            off += cnt;
+        }
+    });
+    if let Some(e) = first_err.into_inner() {
+        return Err(e);
+    }
+    Ok(())
+}
+
 impl Gb300ModelRunner {
     /// Maximum prompt prefill chunk size supported by this runner (`8192` with `PrefillScratch`, else `<= 16`).
     #[inline]
@@ -492,6 +549,12 @@ impl Gb300ModelRunner {
             super::tp_prefill::set_active_tp_prefill_mirror_slot(narrow_mirror_slot);
 
             let ready_addr = ptr_usize(engram_ready.as_ptr());
+            if let Some((nb_idx, true, _, _, _)) = next_prefetch_plan
+                && let Some(ref mut ps) = self.prefill_scratch
+            {
+                ps.input_banks[nb_idx].done_ev.sync()?;
+                ps.input_banks[nb_idx].in_flight = false;
+            }
             let imgs_vec: Vec<crate::vision::EncodedImage> =
                 encoded_images.map_or_else(Vec::new, |s| s.to_vec());
             let in_warm = self.in_warmup;
@@ -519,40 +582,96 @@ impl Gb300ModelRunner {
             let eng_hasher_owned = self.engram_hasher.clone();
             let tp_res = std::thread::scope(|scope| -> Result<()> {
                 if let (Some(ptrs), Some(hasher)) = (engram_table_ptrs, &eng_hasher_owned)
-                    && !cur_engram_done
+                    && (!cur_engram_done || next_prefetch_plan.is_some())
                 {
                     let ready_ref = &engram_ready;
                     let err_ref = &engram_err;
+                    let next_ok_ref = &next_prefetched_ok;
                     let hasher_ref = hasher.as_ref();
+                    let next_job = next_prefetch_plan.map(|(_, _, n_ptrs, nt, _)| (n_ptrs, nt, cur_h));
                     scope.spawn(move || {
-                        for eng_idx in 0..2 {
-                            let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
-                            // SAFETY: immutable mmap backed by `self.store` for the full lifetime of `self`.
-                            let (w_bytes, s_bytes) = unsafe {
-                                (
-                                    std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
-                                    std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
-                                )
-                            };
-                            // SAFETY: live portable pinned Engram staging buffer for `in_bank_idx`.
-                            let out_bf16: &mut [bf16] = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    addr_ptr_mut::<u16>(engram_dst_addrs[eng_idx]).cast::<bf16>(),
-                                    engram_elems,
-                                )
-                            };
-                            if let Err(e) = hasher_ref.hash_and_gather_dequant_bf16(
-                                eng_idx,
-                                tokens,
-                                hists_sl,
-                                w_bytes,
-                                s_bytes,
-                                out_bf16,
-                            ) {
-                                *err_ref.lock() = Some(e);
+                        let mut cur_failed = false;
+                        if !cur_engram_done {
+                            for eng_idx in 0..2 {
+                                let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+                                // SAFETY: immutable mmap backed by `self.store` for the full lifetime of `self`.
+                                let (w_bytes, s_bytes) = unsafe {
+                                    (
+                                        std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                                        std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
+                                    )
+                                };
+                                // SAFETY: live portable pinned Engram staging buffer for `in_bank_idx`.
+                                let out_bf16: &mut [bf16] = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        addr_ptr_mut::<u16>(engram_dst_addrs[eng_idx]).cast::<bf16>(),
+                                        engram_elems,
+                                    )
+                                };
+                                if let Err(e) = gather_engram_layer_parallel(
+                                    hasher_ref,
+                                    eng_idx,
+                                    tokens,
+                                    hists_sl,
+                                    w_bytes,
+                                    s_bytes,
+                                    out_bf16,
+                                ) {
+                                    *err_ref.lock() = Some(e);
+                                    cur_failed = true;
+                                }
+                                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                                ready_ref[eng_idx].store(true, std::sync::atomic::Ordering::Release);
                             }
-                            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-                            ready_ref[eng_idx].store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        if !cur_failed
+                            && let Some((n_ptrs, nt, init_nh)) = next_job
+                        {
+                            let nk = nt.len();
+                            let mut nhists = Vec::with_capacity(nk);
+                            let mut ch = init_nh;
+                            for &tid in nt {
+                                nhists.push(ch);
+                                let cid = hasher_ref.compress_id(tid);
+                                ch = [ch[1], ch[2], cid];
+                            }
+                            let n_elems = nk * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+                            let mut ok = true;
+                            for eng_idx in 0..2 {
+                                let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+                                // SAFETY: immutable mmap backed by `self.store` for the full lifetime of `self`.
+                                let (w_bytes, s_bytes) = unsafe {
+                                    (
+                                        std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                                        std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
+                                    )
+                                };
+                                // SAFETY: alternate pinned Engram staging buffer `nb_idx` is idle (synced above).
+                                let out_bf16: &mut [bf16] = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        addr_ptr_mut::<u16>(n_ptrs[eng_idx]).cast::<bf16>(),
+                                        n_elems,
+                                    )
+                                };
+                                if gather_engram_layer_parallel(
+                                    hasher_ref,
+                                    eng_idx,
+                                    nt,
+                                    &nhists,
+                                    w_bytes,
+                                    s_bytes,
+                                    out_bf16,
+                                )
+                                .is_err()
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                                next_ok_ref.store(true, std::sync::atomic::Ordering::Release);
+                            }
                         }
                     });
                 }
@@ -592,6 +711,20 @@ impl Gb300ModelRunner {
                     self.release_narrow_mirror_for_slot(global_slot_u);
                 }
                 return Err(err);
+            }
+            if let Some(ref mut ps) = self.prefill_scratch
+                && let Some((nb_idx, _, _, nt, n_hash)) = next_prefetch_plan
+                && next_prefetched_ok.load(std::sync::atomic::Ordering::Acquire)
+            {
+                ps.input_banks[nb_idx].in_flight = false;
+                ps.prefetched_engram = Some(PrefetchedEngram {
+                    bank_idx: nb_idx,
+                    seq_slot,
+                    start_pos: start_pos + k,
+                    len: nt.len(),
+                    init_hist: cur_h,
+                    tokens_hash: n_hash,
+                });
             }
             if narrow_mirror_slot.is_some() {
                 let eff_dec_min_win_pos = if !encoder_only_chunk
@@ -723,7 +856,8 @@ impl Gb300ModelRunner {
                                     engram_elems,
                                 )
                             };
-                            if let Err(e) = hasher_ref.hash_and_gather_dequant_bf16(
+                            if let Err(e) = gather_engram_layer_parallel(
+                                hasher_ref,
                                 eng_idx,
                                 tokens,
                                 hists_sl,
@@ -870,7 +1004,8 @@ impl Gb300ModelRunner {
                                         engram_elems,
                                     )
                                 };
-                                if let Err(e) = hasher.hash_and_gather_dequant_bf16(
+                                if let Err(e) = gather_engram_layer_parallel(
+                                    hasher,
                                     eng_idx,
                                     tokens,
                                     hists_sl,
@@ -919,16 +1054,16 @@ impl Gb300ModelRunner {
                                         n_elems,
                                     )
                                 };
-                                if hasher
-                                    .hash_and_gather_dequant_bf16(
-                                        eng_idx,
-                                        nt,
-                                        &nhists,
-                                        w_bytes,
-                                        s_bytes,
-                                        out_bf16,
-                                    )
-                                    .is_err()
+                                if gather_engram_layer_parallel(
+                                    hasher,
+                                    eng_idx,
+                                    nt,
+                                    &nhists,
+                                    w_bytes,
+                                    s_bytes,
+                                    out_bf16,
+                                )
+                                .is_err()
                                 {
                                     ok = false;
                                     break;

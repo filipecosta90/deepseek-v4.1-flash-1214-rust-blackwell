@@ -501,39 +501,53 @@ impl std::fmt::Debug for IncrementalDecoder {
 impl IncrementalDecoder {
     /// Push token in `O(1)` time via precomputed ByteLevel byte-piece lookup.
     pub fn push_token(&mut self, token_id: u32) -> String {
+        let mut out = String::new();
+        self.push_token_into(token_id, &mut out);
+        out
+    }
+
+    /// Push token in `O(1)` time, writing valid UTF-8 directly into the caller's reusable
+    /// `out` buffer (cleared first) without allocating a fresh `String` on every token.
+    pub fn push_token_into(&mut self, token_id: u32, out: &mut String) {
+        out.clear();
         if !self.use_fallback
             && let Some(Some(bytes)) = self.tokenizer.byte_pieces.get(token_id as usize)
         {
+            if self.pending_bytes.is_empty()
+                && let Ok(s) = std::str::from_utf8(bytes)
+            {
+                out.push_str(s);
+                return;
+            }
             self.pending_bytes.extend_from_slice(bytes);
-            return self.drain_valid_utf8();
+            self.drain_valid_utf8_into(out);
+            return;
         }
         // Fallback for non-ByteLevel tokenizers or out-of-table token IDs.
         if !self.use_fallback {
             self.use_fallback = true;
             if !self.pending_bytes.is_empty() {
-                let prefix = String::from_utf8_lossy(&self.pending_bytes).into_owned();
+                out.push_str(&String::from_utf8_lossy(&self.pending_bytes));
                 self.pending_bytes.clear();
                 self.fallback_tokens.push(token_id);
-                let tail = self.decode_fallback_delta();
-                return format!("{prefix}{tail}");
+                self.decode_fallback_delta_into(out);
+                return;
             }
         }
         self.fallback_tokens.push(token_id);
-        self.decode_fallback_delta()
+        self.decode_fallback_delta_into(out);
     }
 
-    fn drain_valid_utf8(&mut self) -> String {
+    fn drain_valid_utf8_into(&mut self, out: &mut String) {
         if self.pending_bytes.is_empty() {
-            return String::new();
+            return;
         }
         match std::str::from_utf8(&self.pending_bytes) {
             Ok(s) => {
-                let out = s.to_owned();
+                out.push_str(s);
                 self.pending_bytes.clear();
-                out
             }
-            Err(e) => {
-                let mut out = String::new();
+            Err(_) => {
                 let mut pos = 0usize;
                 loop {
                     match std::str::from_utf8(&self.pending_bytes[pos..]) {
@@ -545,7 +559,8 @@ impl IncrementalDecoder {
                         Err(err) => {
                             let valid = err.valid_up_to();
                             if valid > 0
-                                && let Ok(s) = std::str::from_utf8(&self.pending_bytes[pos..pos + valid])
+                                && let Ok(s) =
+                                    std::str::from_utf8(&self.pending_bytes[pos..pos + valid])
                             {
                                 out.push_str(s);
                                 pos += valid;
@@ -563,27 +578,24 @@ impl IncrementalDecoder {
                         }
                     }
                 }
-                let _ = e;
-                out
             }
         }
     }
 
-    fn decode_fallback_delta(&mut self) -> String {
+    fn decode_fallback_delta_into(&mut self, out: &mut String) {
         let decoded = self
             .tokenizer
             .decode_all(&self.fallback_tokens, SpecialTok::Keep)
             .unwrap_or_default();
         if decoded.len() <= self.fallback_emitted_bytes {
-            return String::new();
+            return;
         }
         let delta = &decoded[self.fallback_emitted_bytes..];
         if delta.ends_with('\u{FFFD}') {
-            return String::new();
+            return;
         }
-        let out = delta.to_string();
+        out.push_str(delta);
         self.fallback_emitted_bytes = decoded.len();
-        out
     }
 
     /// Flush any remaining incomplete UTF-8 trailing bytes at end-of-stream.

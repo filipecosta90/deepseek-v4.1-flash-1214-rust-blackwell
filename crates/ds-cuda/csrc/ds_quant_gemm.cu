@@ -4837,15 +4837,15 @@ static inline int sm120_moe_nvfp4_act_mode() {
     return cached;
 }
 
-// Wave 38 Feature 3: Prefill-only W4A4-MX MoE mode (default 2 = W13+W2 NVFP4 activations;
-// decode remains strictly W4A8 via `sm120_moe_nvfp4_act_mode()` == 0).
+// Wave 38 Feature 3: Prefill-only W4A4-MX MoE mode (default 0 = W4A8 MXFP8 activations,
+// unlocking W2 m128_p64 + 4-slice overlapped W2 || Q8-RS; opt-in 1/2 via SAGE_PREFILL_NVFP4_ACT).
 static inline int sm120_prefill_nvfp4_act_mode() {
     static int cached = -1;
     if (cached < 0) {
-        int v = 2; // Default ON (2) for prefill
+        int v = 0; // Default OFF (0) for prefill (unlocks m128_p64 + overlapped W2 || Q8-RS)
         if (const char* env = std::getenv("SAGE_PREFILL_NVFP4_ACT")) {
             v = std::atoi(env);
-            if (v < 0 || v > 2) v = 2;
+            if (v < 0 || v > 2) v = 0;
         }
         cached = v;
     }
@@ -8814,7 +8814,7 @@ static int g_sm120_swap_ab_max_m = -1;
 
 static inline int sm120_init_swap_ab_max_m() {
     if (g_sm120_swap_ab_max_m < 0) {
-        int val = 256;
+        int val = 384;
         if (const char* env = std::getenv("DS_SM120_SWAP_AB_MAX_M")) {
             int parsed = std::atoi(env);
             if (parsed >= 0) val = parsed;

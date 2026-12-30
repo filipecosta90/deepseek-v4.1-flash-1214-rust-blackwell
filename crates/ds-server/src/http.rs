@@ -9,6 +9,7 @@
 
 use std::cell::Cell;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
@@ -25,8 +26,9 @@ use std::fmt::{self, Debug};
 use crate::tool_recall::ToolCallRecallCache;
 use crate::{AppState, MAX_REQUEST_BODY_BYTES};
 
-/// Default thread-per-core Monoio `io_uring` HTTP workers (scaled for 1,000–4,096 concurrent SSE streams).
-pub const DEFAULT_MONOIO_WORKERS: usize = 12;
+/// Default thread-per-core Monoio `io_uring` HTTP workers (scaled for 1,000–4,096 concurrent SSE streams;
+/// overridable via `SAGE_HTTP_WORKERS`).
+pub const DEFAULT_MONOIO_WORKERS: usize = 24;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -130,6 +132,11 @@ pub struct SseWriter {
     sse_buf: Vec<u8>,
     /// Reusable `io_uring` peer-read buffer for instant TCP FIN/RST detection during prefill.
     peer_buf: Vec<u8>,
+    /// Single pinned keep-alive timer reused across all tokens (zero per-token timer-wheel
+    /// insert/cancel churn); reset only when its 15s deadline actually elapses.
+    keepalive_sleep: Option<Pin<Box<monoio::time::Sleep>>>,
+    /// Monotonic timestamp of the latest streamed token or keep-alive heartbeat.
+    last_activity: monoio::time::Instant,
     disconnected: bool,
     /// Once the first token has been streamed, active decode writes catch TCP FIN/RST
     /// immediately without submitting & cancelling an `io_uring` read on every token!
@@ -185,6 +192,8 @@ Access-Control-Allow-Headers: *\r\n\
             frame_buf: returned,
             sse_buf: Vec::with_capacity(1024),
             peer_buf: vec![0u8; 16],
+            keepalive_sleep: None,
+            last_activity: monoio::time::Instant::now(),
             disconnected: false,
             streaming_active: false,
         })
@@ -251,6 +260,24 @@ Access-Control-Allow-Headers: *\r\n\
         self.write_chunk_from_sse_buf().await
     }
 
+    /// Handle one firing of the reused keep-alive timer: defer without sending if tokens arrived
+    /// within the last `SSE_KEEPALIVE_INTERVAL`, otherwise send `: keep-alive` and re-arm.
+    async fn handle_keepalive_tick(&mut self) -> bool {
+        let now = monoio::time::Instant::now();
+        let next_deadline = self.last_activity + SSE_KEEPALIVE_INTERVAL;
+        if now < next_deadline {
+            if let Some(ka_sleep) = self.keepalive_sleep.as_mut() {
+                ka_sleep.as_mut().reset(next_deadline);
+            }
+            return true;
+        }
+        if let Some(ka_sleep) = self.keepalive_sleep.as_mut() {
+            ka_sleep.as_mut().reset(now + SSE_KEEPALIVE_INTERVAL);
+        }
+        self.last_activity = now;
+        self.send_keepalive().await
+    }
+
     /// Receive the next engine event while simultaneously watching for client TCP disconnect
     /// (FIN/RST via `io_uring` read) and 15-second SSE keep-alive heartbeats!
     pub async fn next_event(&mut self, rx: &flume::Receiver<StreamEvent>) -> SseNext {
@@ -262,65 +289,73 @@ Access-Control-Allow-Headers: *\r\n\
             match rx.try_recv() {
                 Ok(ev) => {
                     self.streaming_active = true;
+                    self.last_activity = monoio::time::Instant::now();
                     return SseNext::Event(ev);
                 }
                 Err(flume::TryRecvError::Disconnected) => return SseNext::StreamClosed,
                 Err(flume::TryRecvError::Empty) => {}
             }
 
-            // Once streaming is active, skip per-token `io_uring` read+cancel churn (zero heap alloc
-            // per token!): active `write_all` detects TCP disconnect immediately, and the 15s keepalive
-            // still probes idle streams. During initial prefill (before first token), keep the instant
-            // `read_half.read` FIN/RST watcher so aborted long prefills cancel within milliseconds!
-            if self.streaming_active {
+            // Once streaming is active, skip per-token `io_uring` read+cancel churn and reuse ONE
+            // pinned `Sleep` future (ZERO timer-wheel insert/cancel per token!). Active `write_all`
+            // detects TCP disconnect immediately, and the keepalive timer only fires at most every
+            // 15s (deferring without emitting `: keep-alive` if tokens streamed recently).
+            // During initial prefill (before first token), keep the instant `read_half.read`
+            // FIN/RST watcher so aborted long prefills cancel within milliseconds!
+            let init_deadline = self.last_activity + SSE_KEEPALIVE_INTERVAL;
+            let ka_fired = if self.streaming_active {
+                let ka_sleep = self
+                    .keepalive_sleep
+                    .get_or_insert_with(|| Box::pin(monoio::time::sleep_until(init_deadline)));
                 let recv_fut = rx.recv_async();
-                let ka_fut = monoio::time::sleep(SSE_KEEPALIVE_INTERVAL);
                 monoio::select! {
+                    biased;
                     res = recv_fut => {
+                        self.last_activity = monoio::time::Instant::now();
                         return match res {
                             Ok(ev) => SseNext::Event(ev),
                             Err(_) => SseNext::StreamClosed,
                         };
                     }
-                    () = ka_fut => {
-                        if !self.send_keepalive().await {
-                            return SseNext::ClientDisconnected;
+                    () = ka_sleep.as_mut() => true,
+                }
+            } else {
+                let ka_sleep = self
+                    .keepalive_sleep
+                    .get_or_insert_with(|| Box::pin(monoio::time::sleep_until(init_deadline)));
+                let peer_buf = std::mem::take(&mut self.peer_buf);
+                let read_fut = self.read_half.read(peer_buf);
+                let recv_fut = rx.recv_async();
+                monoio::select! {
+                    biased;
+                    res = recv_fut => {
+                        self.peer_buf = vec![0u8; 16];
+                        self.streaming_active = true;
+                        self.last_activity = monoio::time::Instant::now();
+                        return match res {
+                            Ok(ev) => SseNext::Event(ev),
+                            Err(_) => SseNext::StreamClosed,
+                        };
+                    }
+                    (r, ret_buf) = read_fut => {
+                        self.peer_buf = ret_buf;
+                        match r {
+                            Ok(0) | Err(_) => {
+                                self.disconnected = true;
+                                return SseNext::ClientDisconnected;
+                            }
+                            Ok(_) => false,
                         }
                     }
-                }
-                continue;
-            }
-
-            let peer_buf = std::mem::take(&mut self.peer_buf);
-            let read_fut = self.read_half.read(peer_buf);
-            let recv_fut = rx.recv_async();
-            let ka_fut = monoio::time::sleep(SSE_KEEPALIVE_INTERVAL);
-
-            monoio::select! {
-                res = recv_fut => {
-                    self.peer_buf = vec![0u8; 16];
-                    self.streaming_active = true;
-                    return match res {
-                        Ok(ev) => SseNext::Event(ev),
-                        Err(_) => SseNext::StreamClosed,
-                    };
-                }
-                (r, ret_buf) = read_fut => {
-                    self.peer_buf = ret_buf;
-                    match r {
-                        Ok(0) | Err(_) => {
-                            self.disconnected = true;
-                            return SseNext::ClientDisconnected;
-                        }
-                        Ok(_) => {}
+                    () = ka_sleep.as_mut() => {
+                        self.peer_buf = vec![0u8; 16];
+                        true
                     }
                 }
-                () = ka_fut => {
-                    self.peer_buf = vec![0u8; 16];
-                    if !self.send_keepalive().await {
-                        return SseNext::ClientDisconnected;
-                    }
-                }
+            };
+
+            if ka_fired && !self.handle_keepalive_tick().await {
+                return SseNext::ClientDisconnected;
             }
         }
     }
@@ -426,7 +461,16 @@ pub fn spawn_monoio_server(
     state: &Arc<AppState>,
     workers: usize,
 ) -> Result<MonoioServerHandle> {
-    let workers = workers.max(1);
+    let workers = if workers == DEFAULT_MONOIO_WORKERS {
+        std::env::var("SAGE_HTTP_WORKERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(workers)
+    } else {
+        workers
+    }
+    .max(1);
     let shutdown = Arc::new(AtomicBool::new(false));
     let (shutdown_tx, shutdown_rx) = flume::bounded::<()>(1);
     let in_flight = Arc::new(AtomicUsize::new(0));
@@ -1019,6 +1063,15 @@ async fn handle_connection(
         } else {
             KeepAlive::Close
         };
+
+        struct ActiveRequestGuard;
+        impl Drop for ActiveRequestGuard {
+            fn drop(&mut self) {
+                crate::IN_FLIGHT_HTTP_REQUESTS.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        crate::IN_FLIGHT_HTTP_REQUESTS.fetch_add(1, Ordering::Relaxed);
+        let _active_req_guard = ActiveRequestGuard;
 
         match crate::dispatch_request(Arc::clone(&state), Arc::clone(&tool_recall), req).await {
             DispatchResult::Response(resp) => {

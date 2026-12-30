@@ -40,7 +40,8 @@ fn active_tp_prefill_mirror_slot() -> Option<usize> {
 
 use anyhow::{Context, Result, bail, ensure};
 use ds_config::ds41;
-use ds_cuda::{WIN_KV_BYTES, check_cuda, ffi};
+use ds_cuda::{CudaEvent, WIN_KV_BYTES, check_cuda, ffi};
+use std::time::Instant;
 
 use crate::nums::{addr_ptr, count_i32, ptr_usize, size_f32};
 
@@ -71,6 +72,46 @@ pub(crate) fn cp_prefill_env_enabled() -> bool {
     })
 }
 
+/// Returns `true` when `SAGE_PHASE_PROFILE` is `"1"` or `"true"` (zero overhead when OFF).
+#[inline]
+fn cp_phase_profile_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_PHASE_PROFILE").is_ok_and(|v| v == "1" || v == "true")
+    })
+}
+
+/// Per-(layer, strip) GPU timing checkpoints for `SAGE_PHASE_PROFILE=1` in `CP4`.
+struct CpProfSlice {
+    ev: [CudaEvent; 13],
+    has_comp: bool,
+    is_dead: bool,
+}
+
+impl CpProfSlice {
+    fn new(has_comp: bool, is_dead: bool) -> Result<Self> {
+        Ok(Self {
+            ev: [
+                CudaEvent::new_timed()?,
+                CudaEvent::new_timed()?,
+                CudaEvent::new_timed()?,
+                CudaEvent::new_timed()?,
+                CudaEvent::new_timed()?,
+                CudaEvent::new_timed()?,
+                CudaEvent::new_timed()?,
+                CudaEvent::new_timed()?,
+                CudaEvent::new_timed()?,
+                CudaEvent::new_timed()?,
+                CudaEvent::new_timed()?,
+                CudaEvent::new_timed()?,
+                CudaEvent::new_timed()?,
+            ],
+            has_comp,
+            is_dead,
+        })
+    }
+}
+
 /// One outer sequence-parallel strip `[strip_start .. strip_start + strip_k)` for Wave 38B `CP2`/`CP4`.
 #[derive(Debug, Clone, Copy)]
 struct CpStrip {
@@ -84,7 +125,7 @@ struct CpStrip {
     last_r: usize,
 }
 
-/// Partitions `[0 .. k)` into ring-safe outer strips (`<= 4096.min(PREFILL_WIN_RING - 256)`) with
+/// Partitions `[0 .. k)` into ring-safe outer strips (`<= 8192.min(PREFILL_WIN_RING - 256)`) with
 /// contiguous 16-aligned global boundaries (`start_pos + bounds[r]` always even so `compress_ratio == 2`
 /// pairs are never split across ranks, and every rank's `my_k <= strip_m`).
 fn build_cp_strips(
@@ -96,7 +137,7 @@ fn build_cp_strips(
 ) -> (Vec<CpStrip>, usize, usize) {
     let ring_safe = PREFILL_WIN_RING.saturating_sub(256);
     let max_per_rank = strip_m & !15;
-    let cp_strip_m = (4096usize
+    let cp_strip_m = (8192usize
         .min(ring_safe)
         .min(ep_n.saturating_mul(max_per_rank))
         & !15)
@@ -1126,13 +1167,16 @@ impl Gb300ModelRunner {
             .as_ref()
             .expect("prefill_scratch checked Some");
         let in_bank = &prefill.input_banks[in_bank_idx];
-        let win_bounce_win_ptr: *mut u8 = wb_bank_idx
+        let (win_bounce_win_ptr, win_bounce_win_len): (*mut u8, usize) = wb_bank_idx
             .and_then(|bi| {
-                self.win_bounce
-                    .as_ref()
-                    .map(|p| p.banks[bi].window_kv.as_ptr().cast_mut())
+                self.win_bounce.as_ref().map(|p| {
+                    (
+                        p.banks[bi].window_kv.as_ptr().cast_mut(),
+                        p.banks[bi].window_kv.as_slice().len(),
+                    )
+                })
             })
-            .unwrap_or(std::ptr::null_mut());
+            .unwrap_or((std::ptr::null_mut(), 0));
         let win_bounce_mtp_ptr: *mut u8 = wb_bank_idx
             .and_then(|bi| {
                 self.win_bounce
@@ -1188,16 +1232,42 @@ impl Gb300ModelRunner {
         let h_hc_bytes = prefill.h_hc.len() * std::mem::size_of::<u16>();
 
         // =========================================================================
-        // Wave 38B: True `CP2`/`CP4` Sequence-Parallel Cold Prefill (`k >= 512`)
+        // Wave 38B + 39C: True `CP2`/`CP4` Sequence-Parallel Cold Prefill (`k >= 512`)
         // =========================================================================
         let mut tp_layer_start = 0usize;
+        let win_stage_off = MAX_WIN_BOUNCE_SLOTS * win_blk_bytes;
+        let cp_used_coalesced_win_d2h = use_cp_prefill
+            && !win_bounce_win_ptr.is_null()
+            && !block_ids.is_empty()
+            && win_bounce_win_len >= 2 * win_stage_off;
+        let cp_prof_enabled =
+            use_cp_prefill && cp_phase_profile_enabled() && rank == 0 && !self.in_warmup;
+        let mut cp_prof_slices: Vec<CpProfSlice> = Vec::new();
+        let mut cp_prof_engram_wait_ms = 0.0f64;
+        let mut cp_prof_layers = 0usize;
+        let cp_prof_chunk_evs = if cp_prof_enabled {
+            Some((
+                CudaEvent::new_timed()?,
+                CudaEvent::new_timed()?,
+                CudaEvent::new_timed()?,
+            ))
+        } else {
+            None
+        };
         if use_cp_prefill {
             let cp_layer_end = if cp_decoder {
                 yoco.active_layers
             } else {
                 yoco.active_layers.min(ENC_SWA_LAYERS)
             };
+            cp_prof_layers = cp_layer_end;
+            if let Some((ref ev_start, _, _)) = cp_prof_chunk_evs {
+                cp_prof_slices.reserve(cp_layer_end * cp_strips.len());
+                ev_start.record(&self.stream)?;
+            }
             let live_h_a_bytes = cp_total_my_k * hc_u * d_u * std::mem::size_of::<u16>();
+            let use_4slice_w2_rs =
+                prefill_nvf4 == 0 && d_u == 5120 && self.dp_scratch.is_some();
             let mut cp_aux_kv_pending = false;
 
             for lid in 0..cp_layer_end {
@@ -1367,6 +1437,17 @@ impl Gb300ModelRunner {
                             .add(st.my_compact_off * ds41::CANDIDATE_TOPK_BLOCKS)
                     };
 
+                    let has_comp = layer.indexer.is_some() && layer.compressor.is_some();
+                    let is_dead = is_dead_l20 || is_dead_l39;
+                    let prof_idx = if cp_prof_enabled {
+                        let sl = CpProfSlice::new(has_comp, is_dead)?;
+                        sl.ev[0].record(&self.stream)?;
+                        cp_prof_slices.push(sl);
+                        Some(cp_prof_slices.len() - 1)
+                    } else {
+                        None
+                    };
+
                     // 1. L0: local embed + vision inject for `[bounds[rank] .. bounds[rank+1])`.
                     if lid == 0 && my_k > 0 {
                         check_cuda(
@@ -1413,7 +1494,13 @@ impl Gb300ModelRunner {
 
                     // 2. L1, L14 Engram: read ONLY this rank's `my_k` rows (`4x` less PCIe & compute!).
                     if let Some(ref eng) = layer.engram {
-                        wait_engram(eng.layer_hash_idx);
+                        if cp_prof_enabled {
+                            let t0 = Instant::now();
+                            wait_engram(eng.layer_hash_idx);
+                            cp_prof_engram_wait_ms += t0.elapsed().as_secs_f64() * 1e3;
+                        } else {
+                            wait_engram(eng.layer_hash_idx);
+                        }
                         if my_k > 0 {
                             let eng_base = addr_ptr::<u16>(engram_ptrs[eng.layer_hash_idx]);
                             check_cuda(
@@ -1449,10 +1536,45 @@ impl Gb300ModelRunner {
                             )?;
                         }
                     }
+                    if let Some(pi) = prof_idx {
+                        cp_prof_slices[pi].ev[1].record(&self.stream)?;
+                    }
 
-                    // 4. KV Projection & Tiny Linear-to-Ring All-Gather (`528 B/tok`, ~0.54 MB/rank).
-                    //    Stage inside separate `DeviceBuf` `prefill.sub_out` (100% dead until Step 6 `wo_b`
-                    //    and strictly disjoint from `_transient_arena`!).
+                    // 3. Fork `hc_attn_mixes` onto `aux_stream` (overlapped behind the entire Attention block!).
+                    //    Reads `h_a_s` (ready & immutable throughout attention); writes dedicated `pm_b_strip`,
+                    //    `post_s`, `comb_s` (joined via `ev_join_attn` right before `hc_post_attn_pre_ffn_norm`).
+                    let mut hc_attn_mixes_pending = false;
+                    if !is_dead && my_k > 0 {
+                        self.ev_fork_attn.record(&self.stream)?;
+                        self.ev_fork_attn.wait_on(&self.aux_stream)?;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_hc_mixes_sinkhorn_bf16(
+                                    h_a_s,
+                                    layer.hc_attn_fn.as_ptr(),
+                                    layer.hc_attn_scale.as_ptr(),
+                                    layer.hc_attn_base.as_ptr(),
+                                    pm_b_strip,
+                                    post_s,
+                                    comb_s,
+                                    sm,
+                                    d,
+                                    hc,
+                                    count_i32(ds41::HC_SINKHORN_ITERS),
+                                    ds41::RMS_NORM_EPS,
+                                    ds41::HC_EPS,
+                                    aux,
+                                )
+                            },
+                            "cp_prefill_hc_attn_mixes_aux",
+                        )?;
+                        self.ev_join_attn.record(&self.aux_stream)?;
+                        hc_attn_mixes_pending = true;
+                    }
+
+                    // 4. KV Projection & Overlapped Linear-to-Ring All-Gather (`528 B/tok`) on `swap_stream`.
+                    //    Stage inside separate `DeviceBuf` `prefill.sub_out` (strictly disjoint from
+                    //    `_transient_arena`: `qr`, `q`, `comp_*`, `idx_*`!).
                     let kv_stage = prefill.sub_out.as_ptr().cast_mut().cast::<u8>();
                     if my_k > 0 {
                         check_cuda(
@@ -1504,6 +1626,10 @@ impl Gb300ModelRunner {
                             "cp_prefill_kv_norm_rope_linear",
                         )?;
                     }
+                    // Fork `kv_allgather` + `win_kv_scatter` onto `swap_stream` so it overlaps behind
+                    // `wq_b` (non-compressor layers) or `comp_wkv/wgate/pool/wk` (compressor layers)!
+                    self.ev_fork_ffn.record(&self.stream)?;
+                    self.ev_fork_ffn.wait_on(&self.swap_stream)?;
                     check_cuda(
                         unsafe {
                             ffi::ds_p2p_allgather_var_bytes(
@@ -1512,10 +1638,10 @@ impl Gb300ModelRunner {
                                 kv_stage,
                                 st.rank_counts.as_ptr(),
                                 count_i32(WIN_KV_BYTES),
-                                s,
+                                swap,
                             )
                         },
-                        "cp_prefill_kv_allgather",
+                        "cp_prefill_kv_allgather_swap",
                     )?;
                     check_cuda(
                         unsafe {
@@ -1525,16 +1651,163 @@ impl Gb300ModelRunner {
                                 count_i32(g_strip_start),
                                 count_i32(strip_k),
                                 count_i32(PREFILL_WIN_RING),
-                                s,
+                                swap,
                             )
                         },
-                        "cp_prefill_win_kv_scatter_linear_to_ring",
+                        "cp_prefill_win_kv_scatter_linear_to_ring_swap",
                     )?;
+                    self.ev_fork_shared.record(&self.swap_stream)?;
 
-                    // 5. Compressor (`L2, L8, L14, L20`) & Packed `368 B` Paged-KV All-Gather.
+                    // 5. Compressor (`L2, L8, L14, L20`) + `kv_allgather || wq_b` overlap + coalesced
+                    //    WindowBlock D2H (`1-2` DMAs/layer instead of `32-64`!) on `aux_stream`.
+                    let do_win_commit_now = is_last_strip && need_win_commit;
+                    let launch_aux_win_d2h_and_commit = |cp_aux_flag: &mut bool| -> Result<()> {
+                        let mut launched_aux_kv = false;
+                        if !win_bounce_win_ptr.is_null() && lid < enc_layers {
+                            if cp_used_coalesced_win_d2h {
+                                let stage_layer_ptr = unsafe {
+                                    win_bounce_win_ptr.add(
+                                        win_stage_off + lid * MAX_WIN_BOUNCE_SLOTS * blk_bytes,
+                                    )
+                                };
+                                let mut span: Option<(usize, usize, usize)> = None;
+                                for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
+                                    let b_end = (b_idx + 1) * PREFIX_WIN_BLOCK;
+                                    if b_end > g_strip_start && b_end <= g_strip_end {
+                                        let ring_blk_off = ((b_idx * PREFIX_WIN_BLOCK)
+                                            % PREFILL_WIN_RING)
+                                            * WIN_KV_BYTES;
+                                        match span {
+                                            Some((fs, fro, cnt))
+                                                if bounce_slot == fs + cnt
+                                                    && ring_blk_off == fro + cnt * blk_bytes =>
+                                            {
+                                                span = Some((fs, fro, cnt + 1));
+                                            }
+                                            Some((fs, fro, cnt)) => {
+                                                if !launched_aux_kv {
+                                                    self.ev_fork_attn.record(&self.stream)?;
+                                                    self.ev_fork_attn.wait_on(&self.aux_stream)?;
+                                                    launched_aux_kv = true;
+                                                }
+                                                check_cuda(
+                                                    unsafe {
+                                                        ffi::ds_cuda_memcpy_d2h(
+                                                            stage_layer_ptr
+                                                                .add(fs * blk_bytes)
+                                                                .cast(),
+                                                            prefill
+                                                                .prefill_win_kv
+                                                                .as_ptr()
+                                                                .add(fro)
+                                                                .cast(),
+                                                            cnt * blk_bytes,
+                                                            aux,
+                                                        )
+                                                    },
+                                                    "cp_prefill_blk_save_win_kv_coalesced",
+                                                )?;
+                                                span = Some((bounce_slot, ring_blk_off, 1));
+                                            }
+                                            None => {
+                                                span = Some((bounce_slot, ring_blk_off, 1));
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some((fs, fro, cnt)) = span {
+                                    if !launched_aux_kv {
+                                        self.ev_fork_attn.record(&self.stream)?;
+                                        self.ev_fork_attn.wait_on(&self.aux_stream)?;
+                                        launched_aux_kv = true;
+                                    }
+                                    check_cuda(
+                                        unsafe {
+                                            ffi::ds_cuda_memcpy_d2h(
+                                                stage_layer_ptr.add(fs * blk_bytes).cast(),
+                                                prefill.prefill_win_kv.as_ptr().add(fro).cast(),
+                                                cnt * blk_bytes,
+                                                aux,
+                                            )
+                                        },
+                                        "cp_prefill_blk_save_win_kv_coalesced",
+                                    )?;
+                                }
+                            } else {
+                                for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
+                                    let b_end = (b_idx + 1) * PREFIX_WIN_BLOCK;
+                                    if b_end > g_strip_start && b_end <= g_strip_end {
+                                        if !launched_aux_kv {
+                                            self.ev_fork_attn.record(&self.stream)?;
+                                            self.ev_fork_attn.wait_on(&self.aux_stream)?;
+                                            launched_aux_kv = true;
+                                        }
+                                        let ring_blk_off = ((b_idx * PREFIX_WIN_BLOCK)
+                                            % PREFILL_WIN_RING)
+                                            * WIN_KV_BYTES;
+                                        let dst_off = bounce_slot * win_blk_bytes + lid * blk_bytes;
+                                        check_cuda(
+                                            unsafe {
+                                                ffi::ds_cuda_memcpy_d2h(
+                                                    win_bounce_win_ptr.add(dst_off).cast(),
+                                                    prefill
+                                                        .prefill_win_kv
+                                                        .as_ptr()
+                                                        .add(ring_blk_off)
+                                                        .cast(),
+                                                    blk_bytes,
+                                                    aux,
+                                                )
+                                            },
+                                            "cp_prefill_blk_save_win_kv",
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                        if do_win_commit_now {
+                            if !launched_aux_kv {
+                                self.ev_fork_attn.record(&self.stream)?;
+                                self.ev_fork_attn.wait_on(&self.aux_stream)?;
+                                launched_aux_kv = true;
+                            }
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_prefill_window_kv_commit_mxfp8(
+                                        prefill.prefill_win_kv.as_ptr(),
+                                        win_slot_ptr,
+                                        count_i32(start_pos),
+                                        m,
+                                        count_i32(PREFILL_WIN_RING),
+                                        count_i32(WINDOW_RING_CAP),
+                                        aux,
+                                    )
+                                },
+                                "cp_prefill_win_kv_commit_aux",
+                            )?;
+                        }
+                        if launched_aux_kv {
+                            self.ev_join_kv.record(&self.aux_stream)?;
+                            *cp_aux_flag = true;
+                        }
+                        Ok(())
+                    };
+
                     if let (Some(idx), Some(comp)) =
                         (layer.indexer.as_ref(), layer.compressor.as_ref())
                     {
+                        // Compressor local GEMMs overlap with `kv_allgather + win_kv_scatter` on `swap_stream`
+                        // (`comp_kv_f32/comp_sc_f32/comp_latent/idx_k_raw_f32` are disjoint from `sub_out` & `prefill_win_kv`).
+                        let base_comp_slot = g_strip_start / comp.ratio;
+                        let mut rank_comp_counts = [0i32; 16];
+                        let mut total_comp = 0usize;
+                        for r in 0..ep_n {
+                            let g0 = start_pos + st.bounds[r];
+                            let g1 = start_pos + st.bounds[r + 1];
+                            let c = (g1 / comp.ratio) - (g0 / comp.ratio);
+                            rank_comp_counts[r] = count_i32(c);
+                            total_comp += c;
+                        }
                         if my_k > 0 {
                             check_cuda(
                                 unsafe {
@@ -1597,7 +1870,29 @@ impl Gb300ModelRunner {
                                 },
                                 "cp_prefill_comp_pool_norm",
                             )?;
+                            if total_comp > 0 {
+                                let wk = idx.wk.as_ref().expect("kv source indexer owns wk");
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_cublaslt_bf16_gemm_f32(
+                                            prefill.comp_latent.as_ptr(),
+                                            wk.as_ptr(),
+                                            prefill.idx_k_raw_f32.as_ptr().cast_mut(),
+                                            sm,
+                                            count_i32(ds41::INDEX_HEAD_DIM),
+                                            count_i32(ds41::HEAD_DIM),
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_indexer_wk",
+                                )?;
+                            }
                         }
+                        if let Some(pi) = prof_idx {
+                            cp_prof_slices[pi].ev[2].record(&self.stream)?;
+                        }
+                        // Join `kv_allgather + win_kv_scatter` before touching `sub_out` / P2P ring or `prefill_win_kv`.
+                        self.ev_fork_shared.wait_on(&self.stream)?;
 
                         // Dangling-even odd-end sync when `ratio == 2` and `g_strip_end` is odd!
                         if comp.ratio == 2 && (g_strip_end & 1) == 1 && comp.wgate.is_some() {
@@ -1658,36 +1953,12 @@ impl Gb300ModelRunner {
                             }
                         }
 
-                        let base_comp_slot = g_strip_start / comp.ratio;
-                        let mut rank_comp_counts = [0i32; 16];
-                        let mut total_comp = 0usize;
-                        for r in 0..ep_n {
-                            let g0 = start_pos + st.bounds[r];
-                            let g1 = start_pos + st.bounds[r + 1];
-                            let c = (g1 / comp.ratio) - (g0 / comp.ratio);
-                            rank_comp_counts[r] = count_i32(c);
-                            total_comp += c;
-                        }
+                        let mut paged_kv_ag_pending = false;
                         if total_comp > 0 {
                             let comp_stage = prefill.sub_out.as_ptr().cast_mut().cast::<u8>();
                             if my_k > 0 {
-                                let wk = idx.wk.as_ref().expect("kv source indexer owns wk");
                                 let kn =
                                     idx.k_norm.as_ref().expect("kv source indexer owns k_norm");
-                                check_cuda(
-                                    unsafe {
-                                        ffi::ds_cublaslt_bf16_gemm_f32(
-                                            prefill.comp_latent.as_ptr(),
-                                            wk.as_ptr(),
-                                            prefill.idx_k_raw_f32.as_ptr().cast_mut(),
-                                            sm,
-                                            count_i32(ds41::INDEX_HEAD_DIM),
-                                            count_i32(ds41::HEAD_DIM),
-                                            s,
-                                        )
-                                    },
-                                    "cp_prefill_indexer_wk",
-                                )?;
                                 check_cuda(
                                     unsafe {
                                         ffi::ds_indexer_append_k_and_rope_latent_fp4_pack_linear(
@@ -1710,106 +1981,101 @@ impl Gb300ModelRunner {
                                     "cp_prefill_indexer_pack_linear",
                                 )?;
                             }
-                            check_cuda(
-                                unsafe {
-                                    ffi::ds_p2p_allgather_var_bytes(
-                                        count_i32(rank),
-                                        std::ptr::null(),
-                                        comp_stage,
-                                        rank_comp_counts.as_ptr(),
-                                        368,
-                                        s,
-                                    )
-                                },
-                                "cp_prefill_paged_kv_allgather",
-                            )?;
-                            check_cuda(
-                                unsafe {
-                                    let pkv = &self.scratch.paged_kv[comp.kv_src_idx];
-                                    ffi::ds_paged_kv_scatter_packed_fp4(
-                                        comp_stage,
-                                        pkv.index_k_pool.as_ptr().cast_mut(),
-                                        pkv.compress_kv_pool.as_ptr().cast_mut(),
-                                        pkv.page_table.as_ptr(),
-                                        pkv.max_pages_i32(),
-                                        kv_slot_i32,
-                                        count_i32(base_comp_slot),
-                                        count_i32(total_comp),
-                                        s,
-                                    )
-                                },
-                                "cp_prefill_paged_kv_scatter",
-                            )?;
-                        }
-                    }
-
-                    // Overlap owner WindowBlock D2H (`lid < enc_layers`) + trailing `win_kv_commit` on `aux_stream`.
-                    let do_win_commit_now = is_last_strip && need_win_commit;
-                    let mut launched_aux_kv = false;
-                    if !win_bounce_win_ptr.is_null() && lid < enc_layers {
-                        for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
-                            let b_end = (b_idx + 1) * PREFIX_WIN_BLOCK;
-                            if b_end > g_strip_start && b_end <= g_strip_end {
-                                if !launched_aux_kv {
-                                    self.ev_fork_attn.record(&self.stream)?;
-                                    self.ev_fork_attn.wait_on(&self.aux_stream)?;
-                                    launched_aux_kv = true;
-                                }
-                                let ring_blk_off = ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING)
-                                    * WIN_KV_BYTES;
-                                let dst_off = bounce_slot * win_blk_bytes + lid * blk_bytes;
+                            if !is_dead {
+                                // Overlap `paged_kv_allgather + scatter` on `swap_stream` behind `wq_b` + `indexer_wq_b`!
+                                self.ev_fork_ffn.record(&self.stream)?;
+                                self.ev_fork_ffn.wait_on(&self.swap_stream)?;
                                 check_cuda(
                                     unsafe {
-                                        ffi::ds_cuda_memcpy_d2h(
-                                            win_bounce_win_ptr.add(dst_off).cast(),
-                                            prefill
-                                                .prefill_win_kv
-                                                .as_ptr()
-                                                .add(ring_blk_off)
-                                                .cast(),
-                                            blk_bytes,
-                                            aux,
+                                        ffi::ds_p2p_allgather_var_bytes(
+                                            count_i32(rank),
+                                            std::ptr::null(),
+                                            comp_stage,
+                                            rank_comp_counts.as_ptr(),
+                                            368,
+                                            swap,
                                         )
                                     },
-                                    "cp_prefill_blk_save_win_kv",
+                                    "cp_prefill_paged_kv_allgather_swap",
+                                )?;
+                                check_cuda(
+                                    unsafe {
+                                        let pkv = &self.scratch.paged_kv[comp.kv_src_idx];
+                                        ffi::ds_paged_kv_scatter_packed_fp4(
+                                            comp_stage,
+                                            pkv.index_k_pool.as_ptr().cast_mut(),
+                                            pkv.compress_kv_pool.as_ptr().cast_mut(),
+                                            pkv.page_table.as_ptr(),
+                                            pkv.max_pages_i32(),
+                                            kv_slot_i32,
+                                            count_i32(base_comp_slot),
+                                            count_i32(total_comp),
+                                            swap,
+                                        )
+                                    },
+                                    "cp_prefill_paged_kv_scatter_swap",
+                                )?;
+                                self.ev_fork_shared.record(&self.swap_stream)?;
+                                paged_kv_ag_pending = true;
+                            } else {
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_p2p_allgather_var_bytes(
+                                            count_i32(rank),
+                                            std::ptr::null(),
+                                            comp_stage,
+                                            rank_comp_counts.as_ptr(),
+                                            368,
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_paged_kv_allgather",
+                                )?;
+                                check_cuda(
+                                    unsafe {
+                                        let pkv = &self.scratch.paged_kv[comp.kv_src_idx];
+                                        ffi::ds_paged_kv_scatter_packed_fp4(
+                                            comp_stage,
+                                            pkv.index_k_pool.as_ptr().cast_mut(),
+                                            pkv.compress_kv_pool.as_ptr().cast_mut(),
+                                            pkv.page_table.as_ptr(),
+                                            pkv.max_pages_i32(),
+                                            kv_slot_i32,
+                                            count_i32(base_comp_slot),
+                                            count_i32(total_comp),
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_paged_kv_scatter",
                                 )?;
                             }
                         }
-                    }
-                    if do_win_commit_now {
-                        if !launched_aux_kv {
-                            self.ev_fork_attn.record(&self.stream)?;
-                            self.ev_fork_attn.wait_on(&self.aux_stream)?;
-                            launched_aux_kv = true;
+                        launch_aux_win_d2h_and_commit(&mut cp_aux_kv_pending)?;
+                        if let Some(pi) = prof_idx {
+                            cp_prof_slices[pi].ev[3].record(&self.stream)?;
                         }
-                        check_cuda(
-                            unsafe {
-                                ffi::ds_prefill_window_kv_commit_mxfp8(
-                                    prefill.prefill_win_kv.as_ptr(),
-                                    win_slot_ptr,
-                                    count_i32(start_pos),
-                                    m,
-                                    count_i32(PREFILL_WIN_RING),
-                                    count_i32(WINDOW_RING_CAP),
-                                    aux,
-                                )
-                            },
-                            "cp_prefill_win_kv_commit_aux",
-                        )?;
-                    }
-                    if launched_aux_kv {
-                        self.ev_join_kv.record(&self.aux_stream)?;
-                        cp_aux_kv_pending = true;
-                    }
-
-                    // Dead-L20 / Dead-L39 Skip: after KV AG + paged scatter + D2H/commit, skip attn & MoE!
-                    if is_dead_l20 || is_dead_l39 {
-                        continue;
-                    }
-
-                    // 6. 100% Local Full 64-Head Attention (ZERO weight copy, ZERO wo_b AR, ZERO TopK AG!).
-                    if my_k > 0 {
-                        if let Some(ref idx) = layer.indexer {
+                        if is_dead {
+                            continue;
+                        }
+                        if my_k > 0 {
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                        prefill.qr.as_ptr(),
+                                        qr_kv_stride,
+                                        layer.q_norm.as_ptr(),
+                                        layer.wq_b.weight.as_ptr(),
+                                        layer.wq_b.scale_swizzled.as_ptr(),
+                                        prefill.q_bf16_ptr(),
+                                        sm,
+                                        count_i32(layer.wq_b.n),
+                                        count_i32(ds41::Q_LORA_RANK),
+                                        ds41::RMS_NORM_EPS,
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_wq_b_full",
+                            )?;
                             check_cuda(
                                 unsafe {
                                     ffi::ds_cublaslt_bf16_gemm_f32(
@@ -1858,6 +2124,17 @@ impl Gb300ModelRunner {
                                 },
                                 "cp_prefill_indexer_rope_q",
                             )?;
+                        }
+                        if let Some(pi) = prof_idx {
+                            cp_prof_slices[pi].ev[4].record(&self.stream)?;
+                        }
+                        if paged_kv_ag_pending {
+                            self.ev_fork_shared.wait_on(&self.stream)?;
+                        }
+                        if let Some(pi) = prof_idx {
+                            cp_prof_slices[pi].ev[5].record(&self.stream)?;
+                        }
+                        if my_k > 0 {
                             let cand_mode = match lid {
                                 ds41::CANDIDATE_SOURCE_LAYER_ID => 1,
                                 layer_id if layer_id > ds41::CANDIDATE_SOURCE_LAYER_ID => 2,
@@ -1923,57 +2200,217 @@ impl Gb300ModelRunner {
                                 )?;
                                 off += sub;
                             }
-                        } else if layer.compress_ratio == 0 {
+                            if l_min_win_pos > 0 {
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_mask_window_topk_before_pos(
+                                            pos_s,
+                                            topk_s,
+                                            sm,
+                                            count_i32(topk_row),
+                                            count_i32(ds41::SLIDING_WINDOW),
+                                            count_i32(l_min_win_pos),
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_mask_window_topk_bounded",
+                                )?;
+                            }
+                        }
+                    } else {
+                        // Non-compressor layer (36/40 layers!): overlap `wq_b_full` (+ indexer/window-topk)
+                        // on `stream` COMPLETELY behind `kv_allgather + win_kv_scatter` on `swap_stream`!
+                        // Zero buffer collision: `swap_stream` touches only `prefill.sub_out` + `prefill_win_kv`,
+                        // while `stream` reads `qr`/`h_norm_local` and writes `q`/`idx_*`/`topk_s`.
+                        if let Some(pi) = prof_idx {
+                            cp_prof_slices[pi].ev[2].record(&self.stream)?;
+                        }
+                        if !is_dead && my_k > 0 {
                             check_cuda(
                                 unsafe {
-                                    ffi::ds_build_window_topk_idxs_ring(
-                                        pos_s,
-                                        topk_s,
+                                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                        prefill.qr.as_ptr(),
+                                        qr_kv_stride,
+                                        layer.q_norm.as_ptr(),
+                                        layer.wq_b.weight.as_ptr(),
+                                        layer.wq_b.scale_swizzled.as_ptr(),
+                                        prefill.q_bf16_ptr(),
                                         sm,
-                                        count_i32(ds41::SLIDING_WINDOW),
-                                        count_i32(PREFILL_WIN_RING),
+                                        count_i32(layer.wq_b.n),
+                                        count_i32(ds41::Q_LORA_RANK),
+                                        ds41::RMS_NORM_EPS,
                                         s,
                                     )
                                 },
-                                "cp_prefill_build_window_topk_idxs",
+                                "cp_prefill_wq_b_full",
                             )?;
                         }
+                        if let Some(pi) = prof_idx {
+                            cp_prof_slices[pi].ev[3].record(&self.stream)?;
+                        }
+                        if !is_dead && my_k > 0 {
+                            if let Some(ref idx) = layer.indexer {
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_cublaslt_bf16_gemm_f32(
+                                            h_norm_local,
+                                            idx.weights_proj.as_ptr(),
+                                            prefill.idx_w_f32.as_ptr().cast_mut(),
+                                            sm,
+                                            count_i32(ds41::INDEX_N_HEADS),
+                                            d,
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_indexer_weights_proj",
+                                )?;
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                            prefill.qr.as_ptr(),
+                                            qr_kv_stride,
+                                            layer.q_norm.as_ptr(),
+                                            idx.wq_b.weight.as_ptr(),
+                                            idx.wq_b.scale_swizzled.as_ptr(),
+                                            prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                            sm,
+                                            count_i32(idx.wq_b.n),
+                                            count_i32(idx.wq_b.k),
+                                            ds41::RMS_NORM_EPS,
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_indexer_wq_b",
+                                )?;
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_rope_bf16(
+                                            prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                            rope_ptr,
+                                            pos_s,
+                                            sm,
+                                            count_i32(ds41::INDEX_N_HEADS),
+                                            count_i32(ds41::INDEX_HEAD_DIM),
+                                            count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                            0,
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_indexer_rope_q",
+                                )?;
+                                let cand_mode = match lid {
+                                    ds41::CANDIDATE_SOURCE_LAYER_ID => 1,
+                                    layer_id if layer_id > ds41::CANDIDATE_SOURCE_LAYER_ID => 2,
+                                    _ => 0,
+                                };
+                                let max_cand_blocks = self
+                                    .scratch
+                                    .max_seq_len
+                                    .div_ceil(ds41::CANDIDATE_BLOCK_SIZE);
+                                let max_pos_in_slice =
+                                    start_pos + st.bounds[rank + 1].saturating_sub(1);
+                                let (score_stride, cand_block_stride, idx_batch) =
+                                    prefill_indexer_compact_plan(
+                                        max_pos_in_slice,
+                                        my_k,
+                                        idx.ratio,
+                                        self.scratch.compress_max_lens[idx.kv_src_idx],
+                                        cand_mode,
+                                        prefill.idx_score_scratch.len(),
+                                        prefill.cand_block_scores.len(),
+                                    );
+                                let mut off = 0usize;
+                                while off < my_k {
+                                    let sub = (my_k - off).min(idx_batch);
+                                    check_cuda(
+                                        unsafe {
+                                            let pkv = &self.scratch.paged_kv[idx.kv_src_idx];
+                                            ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
+                                                prefill.idx_q_bf16.as_ptr().add(off * idx_q_row),
+                                                prefill
+                                                    .idx_w_f32
+                                                    .as_ptr()
+                                                    .add(off * ds41::INDEX_N_HEADS),
+                                                pkv.index_k_pool.as_ptr(),
+                                                pkv.page_table.as_ptr(),
+                                                pkv.max_pages_i32(),
+                                                pos_s.add(off),
+                                                slot_s.add(off),
+                                                prefill.idx_score_scratch.as_ptr().cast_mut(),
+                                                prefill.cand_block_scores.as_ptr().cast_mut(),
+                                                cand_s.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
+                                                topk_s.add(off * topk_row),
+                                                count_i32(sub),
+                                                count_i32(ds41::SLIDING_WINDOW),
+                                                count_i32(PREFILL_WIN_RING),
+                                                count_i32(ds41::INDEX_TOPK),
+                                                count_i32(idx.ratio),
+                                                count_i32(
+                                                    self.scratch.compress_max_lens[idx.kv_src_idx],
+                                                ),
+                                                count_i32(score_stride),
+                                                count_i32(max_cand_blocks),
+                                                count_i32(cand_block_stride),
+                                                count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                                                count_i32(ds41::CANDIDATE_BLOCK_SIZE),
+                                                cand_mode,
+                                                count_i32(ds41::INDEX_N_HEADS),
+                                                count_i32(ds41::INDEX_HEAD_DIM),
+                                                s,
+                                            )
+                                        },
+                                        "cp_prefill_indexer_score_topk",
+                                    )?;
+                                    off += sub;
+                                }
+                            } else if layer.compress_ratio == 0 {
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_build_window_topk_idxs_ring(
+                                            pos_s,
+                                            topk_s,
+                                            sm,
+                                            count_i32(ds41::SLIDING_WINDOW),
+                                            count_i32(PREFILL_WIN_RING),
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_build_window_topk_idxs",
+                                )?;
+                            }
+                            if l_min_win_pos > 0 {
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_mask_window_topk_before_pos(
+                                            pos_s,
+                                            topk_s,
+                                            sm,
+                                            count_i32(topk_row),
+                                            count_i32(ds41::SLIDING_WINDOW),
+                                            count_i32(l_min_win_pos),
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_mask_window_topk_bounded",
+                                )?;
+                            }
+                        }
+                        if let Some(pi) = prof_idx {
+                            cp_prof_slices[pi].ev[4].record(&self.stream)?;
+                        }
+                        // Join `kv_allgather + win_kv_scatter` before WindowBlock D2H / `sparse_mla_attn` / `wo_b`.
+                        self.ev_fork_shared.wait_on(&self.stream)?;
+                        launch_aux_win_d2h_and_commit(&mut cp_aux_kv_pending)?;
+                        if let Some(pi) = prof_idx {
+                            cp_prof_slices[pi].ev[5].record(&self.stream)?;
+                        }
+                        if is_dead {
+                            continue;
+                        }
+                    }
 
-                        // Full 64-head `wq_b` -> bounded MLA -> full 8-group `wo_a` -> full `wo_b`.
-                        check_cuda(
-                            unsafe {
-                                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-                                    prefill.qr.as_ptr(),
-                                    qr_kv_stride,
-                                    layer.q_norm.as_ptr(),
-                                    layer.wq_b.weight.as_ptr(),
-                                    layer.wq_b.scale_swizzled.as_ptr(),
-                                    prefill.q_bf16_ptr(),
-                                    sm,
-                                    count_i32(layer.wq_b.n),
-                                    count_i32(ds41::Q_LORA_RANK),
-                                    ds41::RMS_NORM_EPS,
-                                    s,
-                                )
-                            },
-                            "cp_prefill_wq_b_full",
-                        )?;
-                        if l_min_win_pos > 0 {
-                            check_cuda(
-                                unsafe {
-                                    ffi::ds_mask_window_topk_before_pos(
-                                        pos_s,
-                                        topk_s,
-                                        sm,
-                                        count_i32(topk_row),
-                                        count_i32(ds41::SLIDING_WINDOW),
-                                        count_i32(l_min_win_pos),
-                                        s,
-                                    )
-                                },
-                                "cp_prefill_mask_window_topk_bounded",
-                            )?;
-                        }
+                    // 6. 100% Local Full 64-Head Sparse MLA -> `wo_a` -> `wo_b` -> join `hc_attn_mixes` -> `hc_post_attn`.
+                    if my_k > 0 {
                         check_cuda(
                             unsafe {
                                 ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8_paged(
@@ -2002,6 +2439,9 @@ impl Gb300ModelRunner {
                             },
                             "cp_prefill_sparse_mla_attn_full",
                         )?;
+                        if let Some(pi) = prof_idx {
+                            cp_prof_slices[pi].ev[6].record(&self.stream)?;
+                        }
                         check_cuda(
                             unsafe {
                                 ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
@@ -2032,27 +2472,12 @@ impl Gb300ModelRunner {
                             },
                             "cp_prefill_wo_b_full",
                         )?;
-                        check_cuda(
-                            unsafe {
-                                ffi::ds_hc_mixes_sinkhorn_bf16(
-                                    h_a_s,
-                                    layer.hc_attn_fn.as_ptr(),
-                                    layer.hc_attn_scale.as_ptr(),
-                                    layer.hc_attn_base.as_ptr(),
-                                    pm_b_strip,
-                                    post_s,
-                                    comb_s,
-                                    sm,
-                                    d,
-                                    hc,
-                                    count_i32(ds41::HC_SINKHORN_ITERS),
-                                    ds41::RMS_NORM_EPS,
-                                    ds41::HC_EPS,
-                                    s,
-                                )
-                            },
-                            "cp_prefill_hc_attn_mixes",
-                        )?;
+                        if let Some(pi) = prof_idx {
+                            cp_prof_slices[pi].ev[7].record(&self.stream)?;
+                        }
+                        if hc_attn_mixes_pending {
+                            self.ev_join_attn.wait_on(&self.stream)?;
+                        }
                         check_cuda(
                             unsafe {
                                 ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
@@ -2075,10 +2500,16 @@ impl Gb300ModelRunner {
                             },
                             "cp_prefill_hc_post_attn_pre_ffn_norm",
                         )?;
+                    } else if let Some(pi) = prof_idx {
+                        cp_prof_slices[pi].ev[6].record(&self.stream)?;
+                        cp_prof_slices[pi].ev[7].record(&self.stream)?;
+                    }
+                    if let Some(pi) = prof_idx {
+                        cp_prof_slices[pi].ev[8].record(&self.stream)?;
                     }
 
-                    // 7. EP4 Routed MoE (`W4A4-MX` + `NVFP4` EP Dispatch) Overlapped with Full Local SharedExpert
-                    //    + Sequential Q8 Ring Reduce-Scatter (ZERO spin-wait TDP burn!).
+                    // 7. EP4 Routed MoE Overlapped with Full Local SharedExpert + `hc_ffn_mixes` on `aux_stream`
+                    //    + 4-Slice Overlapped `W2 || Q8-RS` (`work_bf16 = null`, zero `sub_out` memset!).
                     let (row_bytes, prequant_nvfp4) = if prefill_nvf4 == 2 {
                         (2928usize, 1i32)
                     } else {
@@ -2152,8 +2583,8 @@ impl Gb300ModelRunner {
                     }
 
                     // Fork 3-stream overlap:
-                    //   - `swap_stream`: P2P All-Gather of packed NVFP4/MXFP8 + routes (`prefill.sub_out`)
-                    //   - `aux_stream`: FULL local `SharedExpert` (`ffn_gate` -> `h_norm_local`, strictly disjoint!)
+                    //   - `swap_stream`: P2P All-Gather of packed MXFP8/NVFP4 + routes (`prefill.sub_out`)
+                    //   - `aux_stream`: FULL local `SharedExpert` (`ffn_gate` -> `h_norm_local`) + `hc_ffn_mixes`!
                     self.ev_fork_ffn.record(&self.stream)?;
                     self.ev_fork_ffn.wait_on(&self.swap_stream)?;
                     self.ev_fork_ffn.wait_on(&self.aux_stream)?;
@@ -2216,10 +2647,37 @@ impl Gb300ModelRunner {
                         )?;
                     }
                     self.ev_join_ffn.record(&self.aux_stream)?;
+                    let need_hc_ffn_mixes =
+                        my_k > 0 && (!is_last || (is_final && is_last_strip && rank == st.last_r));
+                    if use_4slice_w2_rs && need_hc_ffn_mixes {
+                        // Overlap `hc_ffn_mixes` on `aux_stream` behind `W13 + 4-slice W2 || Q8-RS`!
+                        // Reads `h_b_strip`, writes `pm_a_s/post_s/comb_s` (100% disjoint from MoE!).
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_hc_mixes_sinkhorn_bf16(
+                                    h_b_strip,
+                                    layer.hc_ffn_fn.as_ptr(),
+                                    layer.hc_ffn_scale.as_ptr(),
+                                    layer.hc_ffn_base.as_ptr(),
+                                    pm_a_s,
+                                    post_s,
+                                    comb_s,
+                                    sm,
+                                    d,
+                                    hc,
+                                    count_i32(ds41::HC_SINKHORN_ITERS),
+                                    ds41::RMS_NORM_EPS,
+                                    ds41::HC_EPS,
+                                    aux,
+                                )
+                            },
+                            "cp_prefill_hc_ffn_mixes_aux",
+                        )?;
+                        self.ev_join_attn.record(&self.aux_stream)?;
+                    }
 
                     // Unpack gathered routes on `stream` once AG completes, join `SharedExpert`
-                    // (releases `_transient_arena`'s `ffn_gate` before W13 zeros `q_or_shared`),
-                    // then overlap `memset(prefill.sub_out, 0)` on `aux_stream` behind `W13 + W2`!
+                    // (releases `_transient_arena`'s `ffn_gate` before W13 zeros `q_or_shared`).
                     self.ev_fork_shared.wait_on(&self.stream)?;
                     if prequant_nvfp4 != 0 {
                         check_cuda(
@@ -2253,30 +2711,23 @@ impl Gb300ModelRunner {
                         )?;
                     }
                     self.ev_join_ffn.wait_on(&self.stream)?;
-                    self.ev_join_attn.record(&self.stream)?;
-                    self.ev_join_attn.wait_on(&self.aux_stream)?;
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_cuda_memset_async(
-                                prefill.sub_out.as_ptr().cast_mut().cast(),
-                                0,
-                                strip_k * d_u * std::mem::size_of::<u16>(),
-                                aux,
-                            )
-                        },
-                        "cp_prefill_zero_rs_work_bf16",
-                    )?;
-                    self.ev_join_ffn.record(&self.aux_stream)?;
+                    if let Some(pi) = prof_idx {
+                        cp_prof_slices[pi].ev[9].record(&self.stream)?;
+                    }
 
-                    // Carve `moe_act_ptr` (and post-W2 `local_routed_dst`) from the unused upper tail
-                    // of `prefill.h_hc` (strictly disjoint from live `h_a[0..cp_total_my_k)`!).
+                    // Carve `moe_act_ptr` from the unused upper tail of `prefill.h_hc`
+                    // (strictly disjoint from live `h_a[0..cp_total_my_k)`!).
                     let moe_act_need_bytes = (strip_k
                         * ds41::NUM_EXPERTS_PER_TOK
                         * (ds41::MOE_INTERMEDIATE_SIZE + ds41::MOE_INTERMEDIATE_SIZE / 32))
                         .next_multiple_of(256);
                     let local_routed_need_bytes =
                         (my_k * d_u * std::mem::size_of::<u16>()).next_multiple_of(256);
-                    let tail_need_bytes = moe_act_need_bytes.max(local_routed_need_bytes);
+                    let tail_need_bytes = if use_4slice_w2_rs {
+                        moe_act_need_bytes
+                    } else {
+                        moe_act_need_bytes.max(local_routed_need_bytes)
+                    };
                     ensure!(
                         live_h_a_bytes + tail_need_bytes <= h_hc_bytes,
                         "cp_prefill h_hc tail carve overflow: live={live_h_a_bytes} + tail={tail_need_bytes} > {h_hc_bytes}"
@@ -2292,67 +2743,193 @@ impl Gb300ModelRunner {
                     };
                     let partials = prefill.q_or_shared.as_ptr().cast_mut();
                     let topk_e = count_i32(ds41::NUM_EXPERTS_PER_TOK);
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_moe_prefill_mxfp4_w13_prequant_mode(
-                                layer.expert_ptr_table.as_ptr(),
-                                prefill.moe_indices.as_ptr(),
-                                prefill.moe_weights.as_ptr(),
-                                moe_act_ptr,
-                                partials,
-                                count_i32(strip_k),
-                                topk_e,
-                                count_i32(layer.n_routed_experts),
-                                d,
-                                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
-                                ds41::SWIGLU_LIMIT,
-                                prefill_nvf4,
-                                prequant_nvfp4,
-                                s,
-                            )
-                        },
-                        "cp_prefill_moe_w13_prequant",
-                    )?;
-                    // Sequential single-slice W2 (`w2_ctrl = null`, `n_slices = 1`) -> zero spin-wait
-                    // TDP burn and zero `w2_ctrl` mutation, followed by Q8 Ring Reduce-Scatter!
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_moe_prefill_mxfp4_w2_tiled_signal_prequant_mode(
-                                layer.expert_ptr_table.as_ptr(),
-                                moe_act_ptr,
-                                partials,
-                                std::ptr::null_mut(),
-                                count_i32(strip_k),
-                                topk_e,
-                                count_i32(layer.n_routed_experts),
-                                d,
-                                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
-                                1,
-                                prefill_nvf4,
-                                s,
-                            )
-                        },
-                        "cp_prefill_moe_w2_prequant",
-                    )?;
-                    self.ev_join_ffn.wait_on(&self.stream)?;
-                    // `moe_act_ptr` is now dead -> reuse as `local_routed_dst` (`my_k * 5120` BF16),
-                    // 100% disjoint from `work_bf16` (`prefill.sub_out`), `partials`, and `h_norm_local`!
-                    let local_routed_dst = moe_act_ptr;
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_p2p_reducescatter_var_q8_bf16_zero_f32(
-                                count_i32(rank),
-                                prefill.sub_out.as_ptr().cast_mut(),
-                                partials,
-                                local_routed_dst,
-                                st.rank_counts.as_ptr(),
-                                d,
-                                0,
-                                s,
-                            )
-                        },
-                        "cp_prefill_moe_reducescatter_q8",
-                    )?;
+
+                    let local_routed_dst = if use_4slice_w2_rs {
+                        // Track 39C: `prefill.sub_out` is 100% dead after `moe_unpack_mxfp8_routes`
+                        // and strictly disjoint from `moe_act_ptr` (read by W2 slices 1..3 while RS
+                        // slice 0 writes `local_routed_dst`) -> ZERO 40-80 MB `sub_out` memset!
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_moe_prefill_mxfp4_w13_prequant_mode(
+                                    layer.expert_ptr_table.as_ptr(),
+                                    prefill.moe_indices.as_ptr(),
+                                    prefill.moe_weights.as_ptr(),
+                                    moe_act_ptr,
+                                    partials,
+                                    count_i32(strip_k),
+                                    topk_e,
+                                    count_i32(layer.n_routed_experts),
+                                    d,
+                                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                    ds41::SWIGLU_LIMIT,
+                                    0,
+                                    0,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_moe_w13_prequant",
+                        )?;
+                        if let Some(pi) = prof_idx {
+                            cp_prof_slices[pi].ev[10].record(&self.stream)?;
+                        }
+                        let dst = prefill.sub_out.as_ptr().cast_mut();
+                        let dp = self
+                            .dp_scratch
+                            .as_ref()
+                            .expect("dp_scratch checked Some for 4-slice W2||RS");
+                        let slice_4: [(i32, i32); 4] = [(0, 10), (10, 10), (20, 10), (30, 10)];
+                        let slice_2: [(i32, i32); 2] = [(0, 18), (18, 22)];
+                        let slice_blks: &[(i32, i32)] =
+                            if strip_k >= 1024 { &slice_4 } else { &slice_2 };
+                        for (sl, &(blk_off, n_blks)) in slice_blks.iter().enumerate() {
+                            let col_off = blk_off * 128;
+                            let cols_slice = n_blks * 128;
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_moe_prefill_mxfp4_w2_colslice_prequant(
+                                        layer.expert_ptr_table.as_ptr(),
+                                        moe_act_ptr,
+                                        partials,
+                                        count_i32(strip_k),
+                                        topk_e,
+                                        count_i32(layer.n_routed_experts),
+                                        d,
+                                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                        blk_off,
+                                        n_blks,
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_moe_w2_colslice",
+                            )?;
+                            dp.ev_w2_slice[sl].record(&self.stream)?;
+                            dp.ev_w2_slice[sl].wait_on(&self.swap_stream)?;
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_p2p_reducescatter_var_colslice_add_f32_to_bf16(
+                                        count_i32(rank),
+                                        std::ptr::null_mut(),
+                                        partials,
+                                        dst,
+                                        st.rank_counts.as_ptr(),
+                                        d,
+                                        col_off,
+                                        cols_slice,
+                                        swap,
+                                    )
+                                },
+                                "cp_prefill_moe_reducescatter_colslice",
+                            )?;
+                        }
+                        dp.ev_rs_done.record(&self.swap_stream)?;
+                        dp.ev_rs_done.wait_on(&self.stream)?;
+                        dst
+                    } else {
+                        // Fallback for `SAGE_PREFILL_NVFP4_ACT != 0` (or non-DP): overlap `memset(sub_out)`
+                        // + `hc_ffn_mixes` on `aux_stream` behind `W13 + W2`, then run full Q8 RS!
+                        self.ev_fork_attn.record(&self.stream)?;
+                        self.ev_fork_attn.wait_on(&self.aux_stream)?;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_cuda_memset_async(
+                                    prefill.sub_out.as_ptr().cast_mut().cast(),
+                                    0,
+                                    strip_k * d_u * std::mem::size_of::<u16>(),
+                                    aux,
+                                )
+                            },
+                            "cp_prefill_zero_rs_work_bf16",
+                        )?;
+                        self.ev_join_ffn.record(&self.aux_stream)?;
+                        if need_hc_ffn_mixes {
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_hc_mixes_sinkhorn_bf16(
+                                        h_b_strip,
+                                        layer.hc_ffn_fn.as_ptr(),
+                                        layer.hc_ffn_scale.as_ptr(),
+                                        layer.hc_ffn_base.as_ptr(),
+                                        pm_a_s,
+                                        post_s,
+                                        comb_s,
+                                        sm,
+                                        d,
+                                        hc,
+                                        count_i32(ds41::HC_SINKHORN_ITERS),
+                                        ds41::RMS_NORM_EPS,
+                                        ds41::HC_EPS,
+                                        aux,
+                                    )
+                                },
+                                "cp_prefill_hc_ffn_mixes_aux",
+                            )?;
+                            self.ev_join_attn.record(&self.aux_stream)?;
+                        }
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_moe_prefill_mxfp4_w13_prequant_mode(
+                                    layer.expert_ptr_table.as_ptr(),
+                                    prefill.moe_indices.as_ptr(),
+                                    prefill.moe_weights.as_ptr(),
+                                    moe_act_ptr,
+                                    partials,
+                                    count_i32(strip_k),
+                                    topk_e,
+                                    count_i32(layer.n_routed_experts),
+                                    d,
+                                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                    ds41::SWIGLU_LIMIT,
+                                    prefill_nvf4,
+                                    prequant_nvfp4,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_moe_w13_prequant",
+                        )?;
+                        if let Some(pi) = prof_idx {
+                            cp_prof_slices[pi].ev[10].record(&self.stream)?;
+                        }
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_moe_prefill_mxfp4_w2_tiled_signal_prequant_mode(
+                                    layer.expert_ptr_table.as_ptr(),
+                                    moe_act_ptr,
+                                    partials,
+                                    std::ptr::null_mut(),
+                                    count_i32(strip_k),
+                                    topk_e,
+                                    count_i32(layer.n_routed_experts),
+                                    d,
+                                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                    1,
+                                    prefill_nvf4,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_moe_w2_prequant",
+                        )?;
+                        self.ev_join_ffn.wait_on(&self.stream)?;
+                        let dst = moe_act_ptr;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_p2p_reducescatter_var_q8_bf16_zero_f32(
+                                    count_i32(rank),
+                                    prefill.sub_out.as_ptr().cast_mut(),
+                                    partials,
+                                    dst,
+                                    st.rank_counts.as_ptr(),
+                                    d,
+                                    0,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_moe_reducescatter_q8",
+                        )?;
+                        dst
+                    };
+                    if let Some(pi) = prof_idx {
+                        cp_prof_slices[pi].ev[11].record(&self.stream)?;
+                    }
 
                     if my_k > 0 {
                         check_cuda(
@@ -2366,27 +2943,9 @@ impl Gb300ModelRunner {
                             },
                             "cp_prefill_add_local_shared",
                         )?;
-                        check_cuda(
-                            unsafe {
-                                ffi::ds_hc_mixes_sinkhorn_bf16(
-                                    h_b_strip,
-                                    layer.hc_ffn_fn.as_ptr(),
-                                    layer.hc_ffn_scale.as_ptr(),
-                                    layer.hc_ffn_base.as_ptr(),
-                                    pm_a_s,
-                                    post_s,
-                                    comb_s,
-                                    sm,
-                                    d,
-                                    hc,
-                                    count_i32(ds41::HC_SINKHORN_ITERS),
-                                    ds41::RMS_NORM_EPS,
-                                    ds41::HC_EPS,
-                                    s,
-                                )
-                            },
-                            "cp_prefill_hc_ffn_mixes",
-                        )?;
+                    }
+                    if need_hc_ffn_mixes {
+                        self.ev_join_attn.wait_on(&self.stream)?;
                     }
 
                     if is_last {
@@ -2450,6 +3009,9 @@ impl Gb300ModelRunner {
                             "cp_prefill_hc_post_ffn",
                         )?;
                     }
+                    if let Some(pi) = prof_idx {
+                        cp_prof_slices[pi].ev[12].record(&self.stream)?;
+                    }
                 }
 
                 if is_dead_l20 || is_dead_l39 {
@@ -2457,6 +3019,9 @@ impl Gb300ModelRunner {
                 }
             }
 
+            if let Some((_, ref ev_loop_end, _)) = cp_prof_chunk_evs {
+                ev_loop_end.record(&self.stream)?;
+            }
             if cp_aux_kv_pending {
                 self.ev_join_kv.wait_on(&self.stream)?;
             }
@@ -4208,7 +4773,94 @@ impl Gb300ModelRunner {
             self.set_local_slot_dec_min_win_pos(kv_slot, eff_dec_min);
         }
 
+        if let Some((_, _, ref ev_end)) = cp_prof_chunk_evs {
+            ev_end.record(&self.stream)?;
+        }
         self.stream.sync()?;
+        let t_transpose = cp_prof_enabled.then(Instant::now);
+        if cp_used_coalesced_win_d2h
+            && let (Some(bi), Some(pool)) = (wb_bank_idx, self.win_bounce.as_mut())
+        {
+            use rayon::prelude::*;
+            let (primary, stage) = pool.banks[bi]
+                .window_kv
+                .as_mut_slice()
+                .split_at_mut(win_stage_off);
+            let n_blks = block_ids.len();
+            let layer_stride = MAX_WIN_BOUNCE_SLOTS * blk_bytes;
+            primary[..n_blks * win_blk_bytes]
+                .par_chunks_exact_mut(win_blk_bytes)
+                .enumerate()
+                .for_each(|(bounce_slot, dst_blk)| {
+                    for lid in 0..enc_layers {
+                        let src_off = lid * layer_stride + bounce_slot * blk_bytes;
+                        let dst_off = lid * blk_bytes;
+                        dst_blk[dst_off..dst_off + blk_bytes]
+                            .copy_from_slice(&stage[src_off..src_off + blk_bytes]);
+                    }
+                });
+        }
+        let win_transpose_ms = t_transpose.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+        if let Some((ref ev_start, ref ev_loop_end, ref ev_end)) = cp_prof_chunk_evs {
+            let (
+                mut attn_gemms_us,
+                mut kv_ag_us,
+                mut mla_idx_us,
+                mut moe_ag_us,
+                mut w13_us,
+                mut w2_rs_us,
+                mut hc_other_us,
+            ) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for sl in &cp_prof_slices {
+                let ev = &sl.ev;
+                hc_other_us += f64::from(ev[1].elapsed_us(&ev[0]).unwrap_or(0.0));
+                attn_gemms_us += f64::from(ev[2].elapsed_us(&ev[1]).unwrap_or(0.0));
+                if sl.has_comp {
+                    kv_ag_us += f64::from(ev[3].elapsed_us(&ev[2]).unwrap_or(0.0));
+                    if sl.is_dead {
+                        continue;
+                    }
+                    attn_gemms_us += f64::from(ev[4].elapsed_us(&ev[3]).unwrap_or(0.0));
+                    kv_ag_us += f64::from(ev[5].elapsed_us(&ev[4]).unwrap_or(0.0));
+                    mla_idx_us += f64::from(ev[6].elapsed_us(&ev[5]).unwrap_or(0.0));
+                } else {
+                    attn_gemms_us += f64::from(ev[3].elapsed_us(&ev[2]).unwrap_or(0.0));
+                    mla_idx_us += f64::from(ev[4].elapsed_us(&ev[3]).unwrap_or(0.0));
+                    kv_ag_us += f64::from(ev[5].elapsed_us(&ev[4]).unwrap_or(0.0));
+                    if sl.is_dead {
+                        continue;
+                    }
+                    mla_idx_us += f64::from(ev[6].elapsed_us(&ev[5]).unwrap_or(0.0));
+                }
+                attn_gemms_us += f64::from(ev[7].elapsed_us(&ev[6]).unwrap_or(0.0));
+                hc_other_us += f64::from(ev[8].elapsed_us(&ev[7]).unwrap_or(0.0));
+                moe_ag_us += f64::from(ev[9].elapsed_us(&ev[8]).unwrap_or(0.0));
+                w13_us += f64::from(ev[10].elapsed_us(&ev[9]).unwrap_or(0.0));
+                w2_rs_us += f64::from(ev[11].elapsed_us(&ev[10]).unwrap_or(0.0));
+                hc_other_us += f64::from(ev[12].elapsed_us(&ev[11]).unwrap_or(0.0));
+            }
+            let d2h_sync_ms =
+                f64::from(ev_end.elapsed_us(ev_loop_end).unwrap_or(0.0)) * 1e-3 + win_transpose_ms;
+            let tot_ms = f64::from(ev_end.elapsed_us(ev_start).unwrap_or(0.0)) * 1e-3
+                + win_transpose_ms
+                + cp_prof_engram_wait_ms;
+            tracing::info!(
+                k,
+                n_strips = cp_strips.len(),
+                layers = cp_prof_layers,
+                tot_ms = format_args!("{tot_ms:.2}"),
+                engram_wait = format_args!("{cp_prof_engram_wait_ms:.2}"),
+                attn_gemms = format_args!("{:.2}", attn_gemms_us * 1e-3),
+                kv_ag = format_args!("{:.2}", kv_ag_us * 1e-3),
+                mla_idx = format_args!("{:.2}", mla_idx_us * 1e-3),
+                moe_ag = format_args!("{:.2}", moe_ag_us * 1e-3),
+                w13 = format_args!("{:.2}", w13_us * 1e-3),
+                w2_rs = format_args!("{:.2}", w2_rs_us * 1e-3),
+                hc_other = format_args!("{:.2}", hc_other_us * 1e-3),
+                d2h_sync = format_args!("{d2h_sync_ms:.2}"),
+                "SAGE_PHASE_PROFILE CP4"
+            );
+        }
         if let Some(ref mut ps) = self.prefill_scratch {
             ps.input_banks[in_bank_idx].in_flight = false;
         }

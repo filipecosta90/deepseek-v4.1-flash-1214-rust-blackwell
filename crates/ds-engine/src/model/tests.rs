@@ -418,7 +418,7 @@
         // `ds_prefill_window_kv_{prepare,commit}_mxfp8` copies row-by-row with `% src_ring_cap` /
         // `% dst_ring_cap`, so `PREFILL_WIN_RING` does not need to be a multiple of `WINDOW_RING_CAP`.
         const { assert!(PREFILL_WIN_RING >= ds41::SLIDING_WINDOW + PREFILL_ATTN_STRIP_M) };
-        assert_eq!(PREFILL_WIN_RING, 4352);
+        assert_eq!(PREFILL_WIN_RING, 8448);
         assert_eq!(PREFILL_WIN_RING % PREFIX_WIN_BLOCK, 0);
         assert_eq!(MAX_WIN_BOUNCE_SLOTS, 64);
         assert_eq!(MAX_MTP_BOUNCE_SLOTS, 4);

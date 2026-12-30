@@ -150,10 +150,10 @@ pub const PREFILL_ATTN_STRIP_M: usize = 2048;
 /// Trailing token cap for `DSpark` KV seeding on large prefill chunks (covers `WINDOW_RING_CAP`).
 const PREFILL_DSPARK_TAIL_M: usize = 512;
 
-/// Compact rolling per-layer prefill sliding-window ring capacity: `4352` (`34 * 128`, `+1.08 MiB/GPU`)
-/// covers `SLIDING_WINDOW` (`128`) plus `2 * PREFILL_ATTN_STRIP_M` (`4096`) for Wave 38B CP4 prefill,
-/// and stays an exact multiple of `128` (`PREFIX_WIN_BLOCK`, 34 blocks) with zero wraparound!
-const PREFILL_WIN_RING: usize = 4352;
+/// Compact rolling per-layer prefill sliding-window ring capacity: `8448` (`66 * 128`, `4.25 MiB/GPU`)
+/// covers `SLIDING_WINDOW` (`128`) plus `PREFILL_MAX_M` (`8192`) for Wave 39B 8K / CP4 prefill,
+/// and stays an exact multiple of `128` (`PREFIX_WIN_BLOCK`, 66 blocks) with zero wraparound!
+const PREFILL_WIN_RING: usize = 8448;
 
 /// Wave 38A: Dedicated non-owner mirror slots per GPU for Mirrored-KV Narrow `TP=2/4` decode.
 pub(crate) const NARROW_MAX_SLOTS: usize = 32;
@@ -168,7 +168,7 @@ pub(crate) fn narrow_tp_env_enabled() -> bool {
     })
 }
 
-/// Wave 38A: Per-global-slot replica metadata for an active Mirrored-KV Narrow `TP=2/4` sequence.
+/// Wave 38A / Wave 39B: Per-global-slot replica metadata for an active Mirrored-KV Narrow `TP=2/4` sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NarrowMirrorEntry {
     /// Offset in `0..narrow_max_slots`; actual local slot on non-owner ranks is `mirror_base + mirror_idx`.
@@ -177,6 +177,63 @@ pub(crate) struct NarrowMirrorEntry {
     pub synced_pos: usize,
     /// Per-slot minimum valid decoder SWA position mirrored onto non-owner ranks.
     pub dec_min_win_pos: usize,
+    /// Wave 39B: Inclusive..exclusive token range `[lo, hi)` whose `ratio = 2` (`paged_kv[0..3]`)
+    /// compressed KV pages are guaranteed mapped & exclusively writable (`refcount == 1`) on ALL ranks.
+    pub writable_r2: (usize, usize),
+    /// Wave 39B: Inclusive..exclusive token range `[lo, hi)` whose `ratio = 1` (`paged_kv[3]`)
+    /// compressed KV pages are guaranteed mapped & exclusively writable (`refcount == 1`) on ALL ranks.
+    pub writable_r1: (usize, usize),
+}
+
+impl NarrowMirrorEntry {
+    /// Resets cached per-rank writable KV page bounds (called on alloc/resync/reset).
+    #[inline]
+    pub(crate) fn reset_writable(&mut self) {
+        self.writable_r2 = (0, 0);
+        self.writable_r1 = (0, 0);
+    }
+
+    /// Exclusive upper bound across all 4 KV sources (`min(writable_r2.1, writable_r1.1)`).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn writable_until_pos(&self) -> usize {
+        self.writable_r2.1.min(self.writable_r1.1)
+    }
+
+    /// Returns `true` iff every KV source that will write at `pos` already has an exclusively
+    /// writable (`refcount == 1`) page mapped on ALL ranks.
+    #[inline]
+    pub(crate) fn covers_pos(&self, pos: usize, need_r2: bool, need_r1: bool) -> bool {
+        let ok_r2 = !need_r2 || (pos >= self.writable_r2.0 && pos < self.writable_r2.1);
+        let ok_r1 = !need_r1 || (pos >= self.writable_r1.0 && pos < self.writable_r1.1);
+        ok_r2 && ok_r1
+    }
+
+    /// Records that the page(s) written at `pos` are now mapped & exclusively writable on ALL ranks.
+    #[inline]
+    pub(crate) fn mark_pos_writable(&mut self, pos: usize, wrote_r2: bool, wrote_r1: bool) {
+        #[inline]
+        fn extend_range(range: &mut (usize, usize), lo: usize, hi: usize) {
+            if range.0 == range.1 {
+                *range = (lo, hi);
+            } else if lo <= range.1 && hi >= range.0 {
+                range.0 = range.0.min(lo);
+                range.1 = range.1.max(hi);
+            } else {
+                *range = (lo, hi);
+            }
+        }
+        if wrote_r2 {
+            let p2 = 2 * KV_PAGE_SIZE;
+            let lo = (pos / p2) * p2;
+            extend_range(&mut self.writable_r2, lo, lo + p2);
+        }
+        if wrote_r1 {
+            let p1 = KV_PAGE_SIZE;
+            let lo = (pos / p1) * p1;
+            extend_range(&mut self.writable_r1, lo, lo + p1);
+        }
+    }
 }
 
 /// Wave 38A: Coordinator-owned mirror slot pool and `Wide -> Narrow` hysteresis tracker.
@@ -234,6 +291,8 @@ impl NarrowMirrorPool {
             mirror_idx: idx,
             synced_pos: 0,
             dec_min_win_pos: 0,
+            writable_r2: (0, 0),
+            writable_r1: (0, 0),
         });
         Some(self.mirror_base + idx)
     }
@@ -315,6 +374,7 @@ impl NarrowMirrorPool {
         if let Some(e) = self.get_mut(global_slot) {
             e.synced_pos = synced_pos;
             e.dec_min_win_pos = dec_min_win_pos;
+            e.reset_writable();
         }
     }
 
@@ -386,9 +446,10 @@ pub(crate) fn prefill_yoco_decoder_window(
             dec_k: 0,
         };
     }
+    let effective_end = shared_target.map_or(prompt_len, |t| t.min(prompt_len));
+    let is_real_shared = shared_target.is_some_and(|t| t.saturating_add(1) < prompt_len);
     let encoder_only = !is_final
-        && shared_target.is_none()
-        && start_pos.saturating_add(k).saturating_add(WINDOW_RING_CAP) <= prompt_len;
+        && start_pos.saturating_add(k).saturating_add(WINDOW_RING_CAP) <= effective_end;
     if encoder_only {
         return YocoPrefillPlan {
             active_layers: ENC_SWA_LAYERS,
@@ -396,7 +457,7 @@ pub(crate) fn prefill_yoco_decoder_window(
             dec_k: 0,
         };
     }
-    if shared_target.is_none() && k > YOCO_PREFILL_KEEP_TOKENS {
+    if !is_real_shared && k > YOCO_PREFILL_KEEP_TOKENS {
         let dec_k = YOCO_PREFILL_KEEP_TOKENS;
         YocoPrefillPlan {
             active_layers: n_layers,
@@ -1080,6 +1141,10 @@ pub struct LayerWeights {
     pub wo_a: Fp8Weight,
     /// Down projection of the attention output branch (`FP8`).
     pub wo_b: Fp8Weight,
+    /// Wave 39B: Boot-time K-sliced `wo_b` (`[5120, 8192 / ep_size]`, `~413 MiB/GPU` at `EP=4`)
+    /// materialized when `dp_attn_enabled && (ep_size == 2 || ep_size == 4) && loaded_uva_experts == 0`
+    /// so Narrow TP calls `ds_cublaslt_mxfp8_gemm_bf16` directly with zero kslice stride overhead.
+    pub(crate) wo_b_tp: Option<Fp8Weight>,
     // MoE
     /// `[384, 5120]` `BF16`
     pub gate_weight: DeviceBuf<u16>,
@@ -4490,6 +4555,7 @@ fn load_layer_slabs(
         attn_sink: load_f32_hbm(store, &format!("{p}.attn.attn_sink"), stream)?,
         wo_a: load_fp8_hbm(store, &format!("{p}.attn.wo_a"), stream)?,
         wo_b: load_fp8_hbm(store, &format!("{p}.attn.wo_b"), stream)?,
+        wo_b_tp: None,
         gate_weight: load_u16_hbm(store, &format!("{p}.ffn.gate.weight"), stream)?,
         gate_bias: load_f32_hbm(store, &format!("{p}.ffn.gate.bias"), stream)?,
         shared_w2: if full_shared {
@@ -5612,6 +5678,30 @@ impl Gb300ModelRunner {
                             ffi::ds_moe_set_ep_max_local_experts(count_i32(max_local_per_layer));
                         }
 
+                        // Wave 39B: Boot-time K-sliced `wo_b_tp` (`[5120, 8192 / ep_size]`, ~413 MiB/GPU
+                        // at EP=4) allocated BEFORE KV pool sizing so the pure-GDDR7 KV pool trims cleanly.
+                        if dp_attn_enabled && (ep_size == 2 || ep_size == 4) && uva_total == 0 {
+                            for (lid, layer) in layers.iter_mut().enumerate() {
+                                layer.wo_b_tp = Some(load_fp8_hbm_k_sliced(
+                                    store,
+                                    &format!("layers.{lid}.attn.wo_b"),
+                                    ep_rank,
+                                    ep_size,
+                                    &stream,
+                                )?);
+                            }
+                            stream.sync()?;
+                            if ep_rank == 0 {
+                                let local_k = layers[0].wo_b_tp.as_ref().map_or(0, |w| w.k);
+                                info!(
+                                    ep_size,
+                                    n = ds41::HIDDEN_SIZE,
+                                    k = local_k,
+                                    "Materialized boot-time K-sliced wo_b_tp for Narrow TP attention"
+                                );
+                            }
+                        }
+
                         let mut dspark = if !load_dspark {
                             if ep_rank == 0 {
                                 if high_batch_kv_mode && !disable_dspark_env && !low_vram_gpu {
@@ -5667,8 +5757,10 @@ impl Gb300ModelRunner {
                         stream.sync()?;
 
                         // Allocate PrefillScratch FIRST so live free GDDR7 cleanly sizes pure-GDDR7 KV!
-                        // On < 110 GiB GPUs (e.g. 96 GiB RTX PRO 6000), default `max_m = 4096`
-                        // (+443 MiB/GPU for KV cache, overrideable via `SAGE_PREFILL_MAX_M`).
+                        // Wave 39B: On 100%-GDDR7 multi-GPU (`has_cold == false`, `strip_m = 2048`),
+                        // `max_m = 8192` uses only `1,113.1 MiB/GPU` (`+444.8 MiB` vs `4096`), leaving
+                        // `> 7.5 GiB/GPU` for pure-GDDR7 KV. Keep `4096` on cold-UVA / low-VRAM /
+                        // high-batch-KV (`local_max_batch > 1024`) rigs; override via `SAGE_PREFILL_MAX_M`.
                         let has_cold = uva_total > 0;
                         let env_prefill_max_m = std::env::var("SAGE_PREFILL_MAX_M")
                             .ok()
@@ -5676,7 +5768,11 @@ impl Gb300ModelRunner {
                             .filter(|&m| m >= 512)
                             .map(|m| m.min(PREFILL_MAX_M));
                         let target_prefill_m = env_prefill_max_m.unwrap_or_else(|| {
-                            if has_cold || per_gpu_total_gib < 110.0 {
+                            if has_cold
+                                || low_vram_gpu
+                                || high_batch_kv_mode
+                                || (ep_size <= 1 && per_gpu_total_gib < 110.0)
+                            {
                                 4096
                             } else {
                                 PREFILL_MAX_M
@@ -5896,7 +5992,7 @@ impl Gb300ModelRunner {
                         let mut need_pack_sync = false;
 
                         let cert_lm_head_env = std::env::var("SAGE_CERT_LM_HEAD")
-                            .map_or(true, |v| v != "0" && v != "false");
+                            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
                         let progressive_lm_head = if cert_lm_head_env
                             && head_local_vocab.is_multiple_of(32)
                             && ds41::HIDDEN_SIZE.is_multiple_of(32)

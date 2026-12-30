@@ -2797,9 +2797,13 @@ impl Gb300ModelRunner {
             "tp_wo_b_kslice",
         )?;
 
-        // 4-5. Wave 37B: Fused PCIe P2P AllReduce + HC-Post + FFN RMSNorm (+ MXFP8 aux prequant)!
+        // 4-5. Wave 37B / Wave 39B: Fused PCIe P2P AllReduce + HC-Post + FFN RMSNorm (+ MXFP8 aux prequant)!
         //      Wait `ev_join_attn` BEFORE AR so `pm_b / post_mix / comb_mix` are ready in registers.
-        if super::dp_attn::fused_ar_norm_enabled() && b <= 16 && self.ep_size >= 2 {
+        if super::dp_attn::fused_ar_norm_enabled()
+            && b <= 16
+            && self.ep_size >= 2
+            && self.ep_size.is_power_of_two()
+        {
             self.ev_join_attn.wait_on(stream)?;
             check_cuda(
                 // SAFETY: live device buffers; 1-CTA (b=1) or 2-hop RHD (b=2..16) register-resident
@@ -2913,6 +2917,7 @@ impl Gb300ModelRunner {
         stream: &CudaStream,
         aux_stream: &CudaStream,
         engram_raw_cap_rows: Option<usize>,
+        phase_evs: Option<&[ds_cuda::CudaEvent; 6]>,
     ) -> Result<()> {
         if b == 0 {
             return Ok(());
@@ -3100,6 +3105,9 @@ impl Gb300ModelRunner {
         };
 
         // Replicated full `wq_a_kv` (`[b, 1792]`) on all ranks so every GPU maintains identical local KV!
+        if let Some(ev) = phase_evs {
+            ev[0].record(stream)?;
+        }
         check_cuda(
             // SAFETY: pre-quantized `h_norm` in `act_fp8/act_sf` -> `scratch.qr[b, 1792]`.
             unsafe {
@@ -3118,6 +3126,9 @@ impl Gb300ModelRunner {
 
         // Fork `aux_stream` for rank-local KV scatter + compressor + indexer append + weights_proj.
         self.ev_fork_attn.record(stream)?;
+        if let Some(ev) = phase_evs {
+            ev[1].record(stream)?;
+        }
         self.ev_fork_attn.wait_on(aux_stream)?;
         check_cuda(
             #[expect(
@@ -3313,6 +3324,9 @@ impl Gb300ModelRunner {
                 },
                 "narrow_tp_wq_b_slice_post_qnorm",
             )?;
+            if let Some(ev) = phase_evs {
+                ev[2].record(stream)?;
+            }
             check_cuda(
                 // SAFETY: reuses `qr_norm` MXFP8 quant in `act_fp8/act_sf` from `wq_b` immediately above.
                 unsafe {
@@ -3462,6 +3476,9 @@ impl Gb300ModelRunner {
                 },
                 "narrow_tp_q_norm_wq_b_slice",
             )?;
+            if let Some(ev) = phase_evs {
+                ev[2].record(stream)?;
+            }
             if layer.compress_ratio == 0 {
                 check_cuda(
                     // SAFETY: live device buffers sized for `b`.
@@ -3595,6 +3612,9 @@ impl Gb300ModelRunner {
             },
             "narrow_tp_sparse_mla_mxfp8",
         )?;
+        if let Some(ev) = phase_evs {
+            ev[3].record(stream)?;
+        }
 
         // LOCAL `my_g_count`-group `wo_a` (`b = 1..=256`) + LOCAL K-sliced `wo_b` (`b = 1..=256`).
         let pad_k_woa = ((group_in_dim >> 5) + 3) / 4 * 4;
@@ -3620,24 +3640,48 @@ impl Gb300ModelRunner {
             },
             "narrow_tp_grouped_wo_a_slice",
         )?;
-        check_cuda(
-            // SAFETY: `k_start` and `k_len` are multiples of 2048 (`16 * 128`); `b <= 256` supported natively.
-            unsafe {
-                ffi::ds_cublaslt_mxfp8_gemm_bf16_kslice(
-                    self.scratch.o_lora.as_ptr(),
-                    layer.wo_b.weight.as_ptr(),
-                    layer.wo_b.scale_swizzled.as_ptr(),
-                    sub_out_p,
-                    count_i32(b),
-                    count_i32(layer.wo_b.n),
-                    count_i32(layer.wo_b.k),
-                    count_i32(my_g_start * ds41::O_LORA_RANK),
-                    count_i32(my_g_count * ds41::O_LORA_RANK),
-                    s,
-                )
-            },
-            "narrow_tp_wo_b_kslice",
-        )?;
+        if let Some(ref w_tp) = layer.wo_b_tp {
+            check_cuda(
+                // SAFETY: Wave 39B boot-time K-sliced `wo_b_tp` (`[5120, my_g_count * O_LORA_RANK]`)
+                // with swizzled scales; `ds_cublaslt_mxfp8_gemm_bf16` quantizes BF16 `o_lora` and
+                // dispatches `smallm` (`b <= 16`) or cuBLASLt `tcgen05` (`b > 16`) directly.
+                unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                        self.scratch.o_lora.as_ptr(),
+                        w_tp.weight.as_ptr(),
+                        w_tp.scale_swizzled.as_ptr(),
+                        sub_out_p,
+                        count_i32(b),
+                        count_i32(w_tp.n),
+                        count_i32(w_tp.k),
+                        s,
+                    )
+                },
+                "narrow_tp_wo_b_tp",
+            )?;
+        } else {
+            check_cuda(
+                // SAFETY: `k_start` and `k_len` are multiples of 2048 (`16 * 128`); `b <= 256` supported natively.
+                unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_kslice(
+                        self.scratch.o_lora.as_ptr(),
+                        layer.wo_b.weight.as_ptr(),
+                        layer.wo_b.scale_swizzled.as_ptr(),
+                        sub_out_p,
+                        count_i32(b),
+                        count_i32(layer.wo_b.n),
+                        count_i32(layer.wo_b.k),
+                        count_i32(my_g_start * ds41::O_LORA_RANK),
+                        count_i32(my_g_count * ds41::O_LORA_RANK),
+                        s,
+                    )
+                },
+                "narrow_tp_wo_b_kslice",
+            )?;
+        }
+        if let Some(ev) = phase_evs {
+            ev[4].record(stream)?;
+        }
 
         // 3. PCIe Collective #1 — Attn AR + HC-Post + FFN Norm + MXFP8 Aux Prequant!
         if fused_ar_norm && b <= 16 {
@@ -3751,6 +3795,9 @@ impl Gb300ModelRunner {
             },
             "narrow_tp_hc_ffn_mixes_aux",
         )?;
+        if let Some(ev) = phase_evs {
+            ev[5].record(stream)?;
+        }
         Ok(())
     }
 
