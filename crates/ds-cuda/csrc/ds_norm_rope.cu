@@ -3550,11 +3550,12 @@ __device__ __forceinline__ uint64_t nr_l2_policy_evict_first() {
 }
 
 __device__ __forceinline__ uint4 nr_ld128_na_ef(const uint4* ptr, uint64_t cache_policy) {
+    (void)cache_policy;
     uint4 v;
 #if __CUDA_ARCH__ >= 800
-    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-        : "l"(ptr), "l"(cache_policy));
+        : "l"(ptr));
 #else
     (void)cache_policy;
     asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"

@@ -39,7 +39,7 @@ __device__ __forceinline__ void sm120_cp_async_16_ca(void* smem_dst, const void*
 __device__ __forceinline__ uint64_t sm120_lt_l2_evict_first() {
 #if __CUDA_ARCH__ >= 800
     uint64_t policy;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+    policy = 0ull;
     return policy;
 #else
     return 0ull;
@@ -48,7 +48,7 @@ __device__ __forceinline__ uint64_t sm120_lt_l2_evict_first() {
 __device__ __forceinline__ uint64_t sm120_lt_l2_evict_last() {
 #if __CUDA_ARCH__ >= 800
     uint64_t policy;
-    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(policy));
+    policy = 0ull;
     return policy;
 #else
     return 0ull;
@@ -59,8 +59,7 @@ __device__ __forceinline__ void sm120_cp_async_16_cg_ef(
     uint32_t dst_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
 #if __CUDA_ARCH__ >= 800
     asm volatile(
-        "cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0], [%1], 16, %2;\n"
-        :: "r"(dst_addr), "l"(gmem_src), "l"(cache_policy) : "memory");
+        "cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst_addr), "l"(gmem_src) : "memory"); (void)cache_policy;
 #else
     (void)cache_policy;
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst_addr), "l"(gmem_src) : "memory");
@@ -71,8 +70,7 @@ __device__ __forceinline__ void sm120_cp_async_16_ca_el(
     uint32_t dst_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
 #if __CUDA_ARCH__ >= 800
     asm volatile(
-        "cp.async.ca.shared.global.L2::cache_hint.L2::256B [%0], [%1], 16, %2;\n"
-        :: "r"(dst_addr), "l"(gmem_src), "l"(cache_policy) : "memory");
+        "cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst_addr), "l"(gmem_src) : "memory"); (void)cache_policy;
 #else
     (void)cache_policy;
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst_addr), "l"(gmem_src) : "memory");
@@ -82,8 +80,7 @@ __device__ __forceinline__ uint32_t sm120_ld_u32_ef(
     const uint32_t* ptr, uint64_t cache_policy) {
 #if __CUDA_ARCH__ >= 800
     uint32_t v;
-    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;\n"
-        : "=r"(v) : "l"(ptr), "l"(cache_policy));
+    v = __ldg(ptr); (void)cache_policy;
     return v;
 #else
     (void)cache_policy;
@@ -94,8 +91,7 @@ __device__ __forceinline__ uint8_t sm120_ld_u8_ef(
     const uint8_t* ptr, uint64_t cache_policy) {
 #if __CUDA_ARCH__ >= 800
     uint32_t v;
-    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u8 %0, [%1], %2;\n"
-        : "=r"(v) : "l"(ptr), "l"(cache_policy));
+    v = __ldg(ptr); (void)cache_policy;
     return static_cast<uint8_t>(v);
 #else
     (void)cache_policy;

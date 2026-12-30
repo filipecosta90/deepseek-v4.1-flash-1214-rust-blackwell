@@ -1115,15 +1115,31 @@ impl DsparkController {
             chosen_k = self.last_dp_k;
         }
 
-        // 2% periodic exploration probe (every 50 DP adaptive steps).
+        // Periodic exploration probe: every 50 steps when actively speculating, or faster recovery
+        // (every 12 greedy / 25 stochastic steps) probing `max_legal_k.min(5)` when stuck at `K = 0`
+        // so a prior low-acceptance workload never traps a subsequent high-acceptance batch at `K = 0`.
         self.dp_adaptive_steps = self.dp_adaptive_steps.saturating_add(1);
-        if self.dp_adaptive_steps.is_multiple_of(50) {
+        let probe_period = if chosen_k == 0 {
+            if is_stochastic { 25 } else { 12 }
+        } else {
+            50
+        };
+        if self.dp_adaptive_steps.is_multiple_of(probe_period) {
             let b_pad_0 = dp_pad_local_b_shared(max_rank_cnt, local_cap);
             let b0_unmeasured = self.dp_step_bucket_us[cb][dp_bucket_idx(b_pad_0)]
                 .median()
                 .is_none();
             if chosen_k > 0 && b0_unmeasured {
                 return 0;
+            }
+            if chosen_k == 0 && max_legal_k > 0 {
+                let probe_k = CANDIDATES
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|&c| c <= COPY_LADDER_BASE_K && is_legal(c))
+                    .unwrap_or(max_legal_k);
+                return probe_k;
             }
             if chosen_k < max_legal_k
                 && let Some(wider_k) = CANDIDATES
