@@ -2774,6 +2774,84 @@ __global__ void kv_norm_rope_scatter_strided_mxfp8_kernel(
     ds_pdl_trigger();
 }
 
+__global__ void kv_norm_rope_scatter_multi_layer_mxfp8_kernel(
+    const uint16_t* __restrict__ src_kv,
+    const uint16_t* __restrict__ kv_norm_w_all,
+    const float* __restrict__ cos_sin,
+    const int32_t* __restrict__ pos_ids,
+    const int32_t* __restrict__ seq_slots,
+    uint8_t* __restrict__ window_kv_base,
+    size_t layer_stride_bytes,
+    int n_mtp_layers,
+    int window_size,
+    int head_dim,
+    int rope_dim,
+    float eps) {
+    int tok = static_cast<int>(blockIdx.x);
+    int m_lid = static_cast<int>(blockIdx.y);
+    int tid = static_cast<int>(threadIdx.x);
+    int dim2 = head_dim >> 1;
+    const size_t in_stride = static_cast<size_t>(n_mtp_layers) * head_dim;
+    const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(
+        src_kv + static_cast<size_t>(tok) * in_stride + static_cast<size_t>(m_lid) * head_dim);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(
+        kv_norm_w_all + static_cast<size_t>(m_lid) * head_dim);
+    ds_pdl_wait();
+
+    float2 x = (tid < dim2) ? __bfloat1622float2(s2[tid]) : make_float2(0.0f, 0.0f);
+    float sq = x.x * x.x + x.y * x.y;
+
+    __shared__ float s_warp[8];
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    sq = warp_reduce_sum(sq);
+    if (lane == 0) s_warp[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? s_warp[lane] : 0.0f;
+        tot = warp_reduce_sum(tot);
+        if (lane == 0) s_warp[0] = rsqrtf(tot / static_cast<float>(head_dim) + eps);
+    }
+    __syncthreads();
+
+    if (tid < dim2) {
+        float inv_rms = s_warp[0];
+        float2 wf = __bfloat1622float2(w2[tid]);
+        __nv_bfloat162 normed = __floats2bfloat162_rn(x.x * inv_rms * wf.x, x.y * inv_rms * wf.y);
+        int pos = pos_ids[tok];
+        int rope_start_pair = (head_dim - rope_dim) >> 1;
+        if (tid >= rope_start_pair) {
+            int pair = tid - rope_start_pair;
+            const float* cs = cos_sin + static_cast<size_t>(pos) * rope_dim;
+            float c = cs[pair * 2];
+            float s = cs[pair * 2 + 1];
+            float2 nf = __bfloat1622float2(normed);
+            normed = __floats2bfloat162_rn(nf.x * c - nf.y * s, nf.x * s + nf.y * c);
+        }
+        float2 vf = __bfloat1622float2(normed);
+        float amax = fmaxf(fabsf(vf.x), fabsf(vf.y));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 8));
+        uint8_t sf = ds_f32_to_ue8m0_ceil(amax * (1.0f / 448.0f));
+        float inv_sf = ds_ue8m0_inv_f32(sf);
+        uint8_t q0 = ds_f32_to_fp8_e4m3(vf.x * inv_sf);
+        uint8_t q1 = ds_f32_to_fp8_e4m3(vf.y * inv_sf);
+        uint16_t q2 = static_cast<uint16_t>(q0) | (static_cast<uint16_t>(q1) << 8);
+        int seq_slot = seq_slots[tok];
+        int ring_slot = pos % window_size;
+        uint8_t* dst = window_kv_base
+            + static_cast<size_t>(m_lid) * layer_stride_bytes
+            + (static_cast<size_t>(seq_slot) * window_size + ring_slot) * DS_WIN_KV_BYTES;
+        reinterpret_cast<uint16_t*>(dst)[tid] = q2;
+        if ((tid & 15) == 0) {
+            dst[512 + (tid >> 4)] = sf;
+        }
+    }
+    ds_pdl_trigger();
+}
+
 // DeepSeek-V4.1 Compressor: ratio=1 RMSNorm(wkv(x)) or ratio=2 softmax-gated 2-token pool + RMSNorm!
 // Supports causal multi-token chunks (B<=64 consecutive tokens of same seq_slot) and zero-cost rollback
 // via 32-slot even-pair ring buffer in kv_state_f32/sc_state_f32 ([max_batch, 32, head_dim]).
@@ -3461,6 +3539,30 @@ __global__ void build_dspark_topk_idxs_kernel(
     }
 }
 
+__device__ __forceinline__ uint64_t nr_l2_policy_evict_first() {
+#if __CUDA_ARCH__ >= 800
+    uint64_t policy;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+    return policy;
+#else
+    return 0ull;
+#endif
+}
+
+__device__ __forceinline__ uint4 nr_ld128_na_ef(const uint4* ptr, uint64_t cache_policy) {
+    uint4 v;
+#if __CUDA_ARCH__ >= 800
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr), "l"(cache_policy));
+#else
+    (void)cache_policy;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+#endif
+    return v;
+}
+
 // DSpark Markov head: logits[v] += dot(markov_embed[prev_tok], markov_head[v]) + fused stage1 argmax!
 static float* g_dspark_am_val_arr[DS_MAX_GPUS] = {};
 static uint32_t* g_dspark_am_idx_arr[DS_MAX_GPUS] = {};
@@ -3536,11 +3638,9 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_add_argmax_s1_kernel(
     int total_warps = gridDim.x * 8;
     int w_global = blockIdx.x * 8 + warp;
 
-    auto ld128_na_mk = [](const uint4* ptr) -> uint4 {
-        uint4 v;
-        asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
-            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
-        return v;
+    const uint64_t policy_ef = nr_l2_policy_evict_first();
+    auto ld128_na_mk = [policy_ef](const uint4* ptr) -> uint4 {
+        return nr_ld128_na_ef(ptr, policy_ef);
     };
 
     if (w_global < vocab) {
@@ -3720,11 +3820,9 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_add_argmax_batch_kernel(
     int total_warps = static_cast<int>(gridDim.x) * 8;
     int w_global = static_cast<int>(blockIdx.x) * 8 + warp;
 
-    auto ld128_na_mk = [](const uint4* ptr) -> uint4 {
-        uint4 v;
-        asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
-            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
-        return v;
+    const uint64_t policy_ef = nr_l2_policy_evict_first();
+    auto ld128_na_mk = [policy_ef](const uint4* ptr) -> uint4 {
+        return nr_ld128_na_ef(ptr, policy_ef);
     };
 
     if (w_global < vocab) {
@@ -8166,6 +8264,29 @@ int ds_kv_norm_rope_scatter_strided_mxfp8(
         window_size, head_dim, rope_dim, eps));
 }
 
+int ds_kv_norm_rope_scatter_multi_layer_mxfp8(
+    const uint16_t* src_kv,
+    const uint16_t* kv_norm_w_all,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    uint8_t* window_kv_base,
+    size_t layer_stride_bytes,
+    int n_mtp_layers,
+    int window_size,
+    int n_tokens,
+    int head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream) {
+    if (n_tokens <= 0 || n_mtp_layers <= 0) return 0;
+    dim3 grid(static_cast<unsigned int>(n_tokens), static_cast<unsigned int>(n_mtp_layers));
+    return static_cast<int>(ds_launch_pdl(
+        kv_norm_rope_scatter_multi_layer_mxfp8_kernel, grid, 256, 0, static_cast<cudaStream_t>(stream),
+        src_kv, kv_norm_w_all, cos_sin, pos_ids, seq_slots, window_kv_base,
+        layer_stride_bytes, n_mtp_layers, window_size, head_dim, rope_dim, eps));
+}
+
 __global__ void prefill_window_kv_copy_ring_mxfp8_kernel(
     const uint8_t* __restrict__ src_ring,
     uint8_t* __restrict__ dst_ring,
@@ -9592,11 +9713,9 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_add_max_zero_kernel(
     int total_warps = static_cast<int>(gridDim.x) * 8;
     int w_global = static_cast<int>(blockIdx.x) * 8 + warp;
 
-    auto ld128_na_mk = [](const uint4* ptr) -> uint4 {
-        uint4 v;
-        asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
-            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
-        return v;
+    const uint64_t policy_ef = nr_l2_policy_evict_first();
+    auto ld128_na_mk = [policy_ef](const uint4* ptr) -> uint4 {
+        return nr_ld128_na_ef(ptr, policy_ef);
     };
 
     if (w_global < vocab) {
@@ -9775,11 +9894,9 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_add_max_zero_batch_kerne
     int total_warps = static_cast<int>(gridDim.x) * 8;
     int w_global = static_cast<int>(blockIdx.x) * 8 + warp;
 
-    auto ld128_na_mk = [](const uint4* ptr) -> uint4 {
-        uint4 v;
-        asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
-            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
-        return v;
+    const uint64_t policy_ef = nr_l2_policy_evict_first();
+    auto ld128_na_mk = [policy_ef](const uint4* ptr) -> uint4 {
+        return nr_ld128_na_ef(ptr, policy_ef);
     };
 
     if (w_global < vocab) {

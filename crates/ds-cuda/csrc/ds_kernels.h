@@ -319,6 +319,22 @@ int ds_kv_norm_rope_scatter_strided_mxfp8(
     float eps,
     ds_stream_t stream);
 
+int ds_kv_norm_rope_scatter_multi_layer_mxfp8(
+    const uint16_t* src_kv,
+    const uint16_t* kv_norm_w_all,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    uint8_t* window_kv_base,
+    size_t layer_stride_bytes,
+    int n_mtp_layers,
+    int window_size,
+    int n_tokens,
+    int head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
 int ds_prefill_window_kv_prepare_mxfp8(
     const uint8_t* src_ring_slot,
     uint8_t* dst_prefill_ring,
@@ -1369,6 +1385,29 @@ int ds_moe_prefill_mxfp4_w2_colslice_prequant(
     int col_block_cnt,
     ds_stream_t stream);
 
+const int32_t* ds_moe_get_group_ws_ptr(void);
+
+int ds_moe_w2_tiled_signals_per_tile(
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    int n_slices);
+
+int ds_moe_prefill_mxfp4_w2_tiled_signal_prequant(
+    const DsMxfp4ExpertPtrs* experts,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    uint32_t* w2_ctrl,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    int n_slices,
+    ds_stream_t stream);
+
 // Split HBM / Cold-UVA prefill MoE Stage 1 (M <= 8192):
 // Converts a_bf16->MXFP8, partitions active tiles into [0..n_hbm) and [n_hbm..n_total),
 // writes active cold-expert metadata into ATS-pinned cold_meta_uva ([1 + 3*384]),
@@ -1650,6 +1689,18 @@ int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
     float eps,
     ds_stream_t stream);
 int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16(
+    const uint16_t* a_bf16,
+    const uint16_t* norm_w,
+    const uint8_t* b_fp8,
+    const uint8_t* b_scale_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    float eps,
+    ds_stream_t stream);
+
+int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_aux(
     const uint16_t* a_bf16,
     const uint16_t* norm_w,
     const uint8_t* b_fp8,
@@ -2040,6 +2091,27 @@ int ds_p2p_allreduce_add_f32_to_bf16(
     uint16_t* dst_bf16,
     int n_elems,
     ds_stream_t stream);
+uint32_t* ds_p2p_get_w2_ctrl_ptr(int rank);
+int ds_p2p_allreduce_hc_post_norm_5120_bf16(
+    int rank,
+    const uint16_t* src_bf16,
+    const float* src_f32,
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    int topk,
+    int n_loaded_experts,
+    int src_mode,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
+    const float* next_pre_mix,
+    const uint16_t* norm_weight,
+    uint16_t* out_norm,
+    int n_tokens,
+    int out_extra,
+    float eps,
+    ds_stream_t stream);
 int ds_p2p_allreduce_f32_inplace(
     int rank,
     float* buf_f32,
@@ -2329,6 +2401,19 @@ int ds_p2p_reducescatter_var_bf16_zero_f32(
     uint16_t* local_dst,
     const int32_t* rank_counts,
     int hidden_dim,
+    int zero_src_f32,
+    ds_stream_t stream);
+
+int ds_p2p_reducescatter_var_ring_tiled_add_f32_to_bf16(
+    int rank,
+    uint16_t* work_bf16,
+    float* src_f32,
+    uint16_t* local_dst,
+    const int32_t* rank_token_counts,
+    const int32_t* group_ws,
+    int hidden_dim,
+    int n_slices,
+    int signals_per_tile,
     int zero_src_f32,
     ds_stream_t stream);
 

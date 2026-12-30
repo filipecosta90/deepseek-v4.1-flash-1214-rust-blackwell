@@ -5996,14 +5996,16 @@ impl Gb300ModelRunner {
         } else {
             crate::dspark_control::DsparkAvailability::Unavailable
         };
+        let allow_stoch_sa16 = stochastic
+            && crate::suffix_draft::sa16_enabled()
+            && self.dp_attn_enabled
+            && self.head_weight.is_some();
         let copy_hint = if stochastic {
             None
         } else {
             copy_match.map(|m| m.hint(copy_cursor_locked))
         };
-        let pld_hint = if stochastic {
-            None
-        } else {
+        let pld_hint = if !stochastic {
             item.pld_match
                 .map(crate::suffix_draft::SuffixMatch::hint)
                 .or_else(|| {
@@ -6012,6 +6014,17 @@ impl Gb300ModelRunner {
                         draft_len: m.len.min(crate::suffix_draft::MAX_PLD_DRAFT_K),
                     })
                 })
+        } else if allow_stoch_sa16 {
+            item.pld_match
+                .map(crate::suffix_draft::SuffixMatch::hint)
+                .or_else(|| {
+                    copy_match.map(|m| crate::dspark_control::PldMatchHint {
+                        ngram_len: m.ngram_len,
+                        draft_len: m.len.min(crate::dspark_control::DSPARK_MAX_K),
+                    })
+                })
+        } else {
+            None
         };
         let max_extra = if copy_hint.is_some() {
             max_copy_extra
@@ -6140,16 +6153,50 @@ impl Gb300ModelRunner {
         let mut emitted = Vec::with_capacity(vlen);
         let mut n_accepted = 0usize;
         if stochastic && self.head_weight.is_some() {
-            let (raw_count, raw_tokens) = self.forward_real_verify_prob_k(
-                chosen_k,
-                &verify_tids[..vlen],
-                &verify_pos[..vlen],
-                &verify_slots[..vlen],
-                &hists[..vlen],
-                temperature,
-                top_p,
-                &mut item.rng_state,
-            )?;
+            let (raw_count, raw_tokens) = if pld_ngram_chosen.is_some() {
+                // Wave 37C Zero-Bias `SA-16` Stochastic Verification:
+                // Exact Leviathan/Chen point-mass rejection (`q(d_j) = 1.0`, `draft_local_logits = None`)
+                // via sharded zero-gather verifier (`p2p_sharded_reject_verify[_top_p]_f32`):
+                // accepts `d_j` with exact prob `p(d_j)` and on first rejection draws from exact
+                // residual `p(v)/(1 - p(d_j))` (masking only `d_j`). NEVER greedy argmax!
+                let mut sa_draft_ids = [0u32; crate::dspark_control::DSPARK_MAX_K];
+                sa_draft_ids[..chosen_k].copy_from_slice(&wide_draft[..chosen_k]);
+                let verify_stream = super::dp_attn::DpProbVerifyStream {
+                    stream_idx: 0,
+                    row_off: 0,
+                    k_steps: chosen_k,
+                    draft_slot: usize::MAX,
+                    point_mass_draft: true,
+                    draft_ids: sa_draft_ids,
+                    draft_q_probs: [1.0f32; crate::dspark_control::DSPARK_MAX_K],
+                    draft_q_meta: [[0.0f32; 3]; crate::dspark_control::DSPARK_MAX_K],
+                    temperature,
+                    top_p,
+                    rng_seed: super::dp_attn::dp_splitmix64_next(&mut item.rng_state),
+                };
+                let out = self.dp_forward_real_step_sharded_prob_verify(
+                    &verify_tids[..vlen],
+                    &verify_pos[..vlen],
+                    &verify_slots[..vlen],
+                    &hists[..vlen],
+                    &[verify_stream],
+                    chosen_k,
+                    top_p < 0.9999,
+                )?;
+                let (toks, cnt) = out[0];
+                (cnt, toks)
+            } else {
+                self.forward_real_verify_prob_k(
+                    chosen_k,
+                    &verify_tids[..vlen],
+                    &verify_pos[..vlen],
+                    &verify_slots[..vlen],
+                    &hists[..vlen],
+                    temperature,
+                    top_p,
+                    &mut item.rng_state,
+                )?
+            };
             for (k, &tok) in raw_tokens[..raw_count].iter().enumerate() {
                 emitted.push(tok);
                 let is_eos = !ignore_eos && tok == ds41::EOS_TOKEN_ID;
@@ -6514,6 +6561,7 @@ impl Gb300ModelRunner {
                     row_off: row_offsets[s_idx],
                     k_steps: k_s,
                     draft_slot: draft_slots[s_idx],
+                    point_mass_draft: false,
                     draft_ids: all_drafts[s_idx],
                     draft_q_probs: draft_q_probs[s_idx],
                     draft_q_meta: draft_q_meta

@@ -15,11 +15,389 @@
 //!   only on greedy streams (`temperature <= 1e-4`) against exact target argmax,
 //!   producing 100% bit-identical output to plain greedy decode.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use crate::dspark_control::{COPY_DRAFT_MAX_K, CopyDraftHint, DSPARK_MAX_K, PldMatchHint};
 use crate::nums::id_usize;
 
 /// Rolling token ring capacity (`32,768` tokens = `128 KiB` of `u32`).
 pub const SUFFIX_RING_CAP: usize = 32_768;
+
+/// Maximum sliding-window token length indexed by [`Sa16Automaton`] (`32,768` tokens).
+pub const SAM_WINDOW_CAP: usize = 32_768;
+
+/// Strict upper bound on states in [`Sa16Automaton`] (`2 * SAM_WINDOW_CAP = 65,536`).
+pub const SAM_MAX_STATES: usize = 65_536;
+
+/// Maximum stochastic `SA-16` proposal length (`16` continuation tokens).
+pub const SA16_STOCH_MAX_K: usize = 16;
+
+/// Sentinel for absent state / edge indices in [`Sa16Automaton`].
+const SAM_NONE: u32 = u32::MAX;
+
+/// Out-degree threshold above which a non-root SAM state spills into the `O(1)` hash map.
+const SAM_INLINE_DEG_LIMIT: u16 = 8;
+
+/// Returns `true` when zero-bias `SA-16` causal suffix drafting is enabled for stochastic
+/// (`temperature > 1e-4`) streams. Controlled by `SAGE_SA16` (default: ON).
+#[must_use]
+pub fn sa16_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_SA16").ok().is_none_or(|v| {
+            let trimmed = v.trim();
+            !(trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("no"))
+        })
+    })
+}
+
+/// Minimum exact suffix match length required by `SA-16` at `temperature`:
+/// - `T <= 1e-4` (greedy): `>= 4`
+/// - `1e-4 < T <= 0.7`: `>= 6`
+/// - `T > 0.7`: `>= 8`
+#[inline]
+#[must_use]
+pub const fn sa16_min_match_len(temperature: f32) -> usize {
+    if temperature <= 1e-4 {
+        4
+    } else if temperature <= 0.7 {
+        6
+    } else {
+        8
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SamState {
+    len: u32,
+    link: u32,
+    last_pos: u32,
+    head_edge: u32,
+    deg: u16,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SamEdge {
+    tok: u32,
+    to: u32,
+    next: u32,
+}
+
+/// Bounded Online Causal Suffix Automaton (`SA-16`).
+///
+/// Maintains exact longest-suffix matching over a rolling `<= 32,768`-token window with
+/// `<= 65,536` states (`0` bytes GPU VRAM, `O(1)` amortized `push`, strictly causal — only
+/// observes prompt + committed tokens up to step `t` and never peeks future tokens).
+#[derive(Debug, Clone)]
+pub struct Sa16Automaton {
+    window: Vec<u32>,
+    states: Vec<SamState>,
+    edges: Vec<SamEdge>,
+    root_edges: HashMap<u32, u32>,
+    overflow_edges: HashMap<(u32, u32), u32>,
+    last: u32,
+    pending_link_update: Option<(u32, u32)>,
+}
+
+impl Default for Sa16Automaton {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sa16Automaton {
+    /// Create an empty online causal suffix automaton (root state only).
+    #[must_use]
+    pub fn new() -> Self {
+        let mut states = Vec::with_capacity(64);
+        states.push(SamState {
+            len: 0,
+            link: SAM_NONE,
+            last_pos: 0,
+            head_edge: SAM_NONE,
+            deg: 0,
+        });
+        Self {
+            window: Vec::with_capacity(64),
+            states,
+            edges: Vec::with_capacity(64),
+            root_edges: HashMap::new(),
+            overflow_edges: HashMap::new(),
+            last: 0,
+            pending_link_update: None,
+        }
+    }
+
+    /// Clear all states and tokens while reusing backing allocations.
+    pub fn reset(&mut self) {
+        self.window.clear();
+        self.states.clear();
+        self.states.push(SamState {
+            len: 0,
+            link: SAM_NONE,
+            last_pos: 0,
+            head_edge: SAM_NONE,
+            deg: 0,
+        });
+        self.edges.clear();
+        self.root_edges.clear();
+        self.overflow_edges.clear();
+        self.last = 0;
+        self.pending_link_update = None;
+    }
+
+    /// Current number of automaton states (strictly `<= SAM_MAX_STATES = 65,536`).
+    #[inline]
+    #[must_use]
+    pub fn state_count(&self) -> usize {
+        self.states.len()
+    }
+
+    /// Current number of tokens in the causal sliding window (`<= SAM_WINDOW_CAP = 32,768`).
+    #[inline]
+    #[must_use]
+    pub fn window_len(&self) -> usize {
+        self.window.len()
+    }
+
+    /// Approximate CPU heap footprint in bytes (`0` bytes GPU VRAM).
+    #[inline]
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        self.window.capacity() * std::mem::size_of::<u32>()
+            + self.states.capacity() * std::mem::size_of::<SamState>()
+            + self.edges.capacity() * std::mem::size_of::<SamEdge>()
+            + self.root_edges.capacity() * (std::mem::size_of::<(u32, u32)>() + 1)
+            + self.overflow_edges.capacity() * (std::mem::size_of::<((u32, u32), u32)>() + 1)
+    }
+
+    #[inline]
+    fn alloc_state(&mut self, len: u32, link: u32, last_pos: u32) -> u32 {
+        let idx = u32::try_from(self.states.len()).unwrap_or(SAM_NONE - 1);
+        self.states.push(SamState {
+            len,
+            link,
+            last_pos,
+            head_edge: SAM_NONE,
+            deg: 0,
+        });
+        idx
+    }
+
+    #[inline]
+    fn get_edge(&self, state: u32, tok: u32) -> Option<u32> {
+        if state == 0 {
+            return self.root_edges.get(&tok).copied();
+        }
+        let st = self.states[id_usize(state)];
+        if st.deg > SAM_INLINE_DEG_LIMIT {
+            return self
+                .overflow_edges
+                .get(&(state, tok))
+                .map(|&ei| self.edges[id_usize(ei)].to);
+        }
+        let mut cur = st.head_edge;
+        while cur != SAM_NONE {
+            let e = self.edges[id_usize(cur)];
+            if e.tok == tok {
+                return Some(e.to);
+            }
+            cur = e.next;
+        }
+        None
+    }
+
+    #[inline]
+    fn add_edge(&mut self, state: u32, tok: u32, to: u32) {
+        if state == 0 {
+            self.root_edges.insert(tok, to);
+            return;
+        }
+        let si = id_usize(state);
+        let prev_head = self.states[si].head_edge;
+        let ei = u32::try_from(self.edges.len()).unwrap_or(SAM_NONE - 1);
+        self.edges.push(SamEdge {
+            tok,
+            to,
+            next: prev_head,
+        });
+        self.states[si].head_edge = ei;
+        let new_deg = self.states[si].deg.saturating_add(1);
+        self.states[si].deg = new_deg;
+        if new_deg == SAM_INLINE_DEG_LIMIT + 1 {
+            let mut cur = ei;
+            while cur != SAM_NONE {
+                let e = self.edges[id_usize(cur)];
+                self.overflow_edges.insert((state, e.tok), cur);
+                cur = e.next;
+            }
+        } else if new_deg > SAM_INLINE_DEG_LIMIT {
+            self.overflow_edges.insert((state, tok), ei);
+        }
+    }
+
+    #[inline]
+    fn set_edge(&mut self, state: u32, tok: u32, new_to: u32) {
+        if state == 0 {
+            self.root_edges.insert(tok, new_to);
+            return;
+        }
+        let st = self.states[id_usize(state)];
+        if st.deg > SAM_INLINE_DEG_LIMIT {
+            if let Some(&ei) = self.overflow_edges.get(&(state, tok)) {
+                self.edges[id_usize(ei)].to = new_to;
+            }
+            return;
+        }
+        let mut cur = st.head_edge;
+        while cur != SAM_NONE {
+            let ei = id_usize(cur);
+            if self.edges[ei].tok == tok {
+                self.edges[ei].to = new_to;
+                return;
+            }
+            cur = self.edges[ei].next;
+        }
+    }
+
+    fn clone_edges(&mut self, src: u32, dst: u32) {
+        let mut cur = self.states[id_usize(src)].head_edge;
+        while cur != SAM_NONE {
+            let e = self.edges[id_usize(cur)];
+            self.add_edge(dst, e.tok, e.to);
+            cur = e.next;
+        }
+    }
+
+    /// Keep the trailing half of the sliding window and rebuild cleanly so `window.len() <= 32,768`
+    /// and `states.len() <= 65,536` hold forever with `O(1)` amortized cost.
+    fn rollover_half_window(&mut self) {
+        let keep = (SAM_WINDOW_CAP / 2).min(self.window.len());
+        let start = self.window.len().saturating_sub(keep);
+        let tail: Vec<u32> = self.window[start..].to_vec();
+        self.reset();
+        for &tok in &tail {
+            self.push_unchecked(tok);
+        }
+    }
+
+    /// Push one observed token in `O(1)` amortized time, preserving strict causality and bounded state count.
+    #[inline]
+    pub fn push(&mut self, tok: u32) {
+        if self.window.len() >= SAM_WINDOW_CAP || self.states.len() + 2 > SAM_MAX_STATES {
+            self.rollover_half_window();
+        }
+        self.push_unchecked(tok);
+    }
+
+    fn push_unchecked(&mut self, tok: u32) {
+        // Apply deferred recency update from step `t - 1` before indexing step `t`, ensuring
+        // every state `u != self.last` strictly satisfies `u.last_pos < t`.
+        if let Some((mut u, prev_pos)) = self.pending_link_update.take() {
+            for _ in 0..4 {
+                if u == 0 || u == SAM_NONE {
+                    break;
+                }
+                let ui = id_usize(u);
+                self.states[ui].last_pos = prev_pos;
+                u = self.states[ui].link;
+            }
+        }
+
+        let pos = u32::try_from(self.window.len()).unwrap_or(0);
+        self.window.push(tok);
+
+        let cur_len = self.states[id_usize(self.last)].len + 1;
+        let cur = self.alloc_state(cur_len, SAM_NONE, pos);
+        let mut p = self.last;
+        while p != SAM_NONE && self.get_edge(p, tok).is_none() {
+            self.add_edge(p, tok, cur);
+            p = self.states[id_usize(p)].link;
+        }
+
+        if p == SAM_NONE {
+            self.states[id_usize(cur)].link = 0;
+            self.pending_link_update = None;
+        } else if let Some(q) = self.get_edge(p, tok) {
+            let p_len = self.states[id_usize(p)].len;
+            let q_st = self.states[id_usize(q)];
+            if p_len + 1 == q_st.len {
+                self.states[id_usize(cur)].link = q;
+                self.pending_link_update = Some((q, pos));
+            } else {
+                let clone = self.alloc_state(p_len + 1, q_st.link, q_st.last_pos);
+                self.clone_edges(q, clone);
+                while p != SAM_NONE && self.get_edge(p, tok) == Some(q) {
+                    self.set_edge(p, tok, clone);
+                    p = self.states[id_usize(p)].link;
+                }
+                self.states[id_usize(q)].link = clone;
+                self.states[id_usize(cur)].link = clone;
+                self.pending_link_update = Some((clone, pos));
+            }
+        }
+        self.last = cur;
+    }
+
+    /// Push a slice of tokens in order (`O(tokens.len())` amortized).
+    #[inline]
+    pub fn push_slice(&mut self, tokens: &[u32]) {
+        for &tok in tokens {
+            self.push(tok);
+        }
+    }
+
+    /// Exact `(match_len, end_pos)` of the longest suffix of `window` that occurred earlier
+    /// (`end_pos < window.len() - 1`), or `None` if no earlier occurrence exists.
+    #[inline]
+    #[must_use]
+    pub fn longest_suffix_match(&self) -> Option<(usize, usize)> {
+        let cur_pos = self.window.len().checked_sub(1)?;
+        let p = self.states[id_usize(self.last)].link;
+        if p == 0 || p == SAM_NONE {
+            return None;
+        }
+        let st = self.states[id_usize(p)];
+        let match_len = id_usize(st.len);
+        let end_pos = id_usize(st.last_pos);
+        if match_len == 0 || end_pos >= cur_pos || end_pos + 1 < match_len {
+            return None;
+        }
+        Some((match_len, end_pos))
+    }
+
+    /// Propose up to `k_cap` continuation tokens following the most recent longest-suffix match
+    /// when `cur_match_len >= min_match_len`.
+    #[must_use]
+    pub fn propose_copy(&self, k_cap: usize, min_match_len: usize) -> Option<CopyDraftMatch> {
+        let cap = k_cap.min(MAX_COPY_DRAFT_K);
+        if cap == 0 {
+            return None;
+        }
+        let (match_len, end_pos) = self.longest_suffix_match()?;
+        if match_len < min_match_len {
+            return None;
+        }
+        let cur_pos = self.window.len().checked_sub(1)?;
+        let avail = cur_pos.saturating_sub(end_pos).min(cap);
+        if avail == 0 {
+            return None;
+        }
+        let mut draft = [0u32; MAX_COPY_DRAFT_K];
+        let start = end_pos + 1;
+        draft[..avail].copy_from_slice(&self.window[start..start + avail]);
+        Some(CopyDraftMatch {
+            draft,
+            len: avail,
+            from_prediction: false,
+            ngram_len: match_len,
+        })
+    }
+}
 
 /// Maximum prediction buffer length indexed per sequence (`32,768` tokens = `128 KiB` of `u32`).
 pub const PREDICTION_MAX_TOKENS: usize = 32_768;
@@ -390,6 +768,27 @@ impl PredictionIndex {
         })
     }
 
+    /// Read-only copy proposal returning `(next_pos, base_ngram)` without mutating cursor state.
+    #[inline]
+    fn find_copy_readonly(&self, s0: Option<u32>, s1: u32, s2: u32, s3: u32) -> Option<(usize, usize)> {
+        self.check_cursor(s0, s1, s2, s3)
+            .or_else(|| self.find_resync(s0, s1, s2, s3))
+    }
+
+    /// Exact backward suffix match length ending at `next_pos - 1` against the rolling ring.
+    #[inline]
+    fn suffix_match_len(&self, next_pos: usize, ring: &[u32], cur: u64, live_len: usize) -> usize {
+        let max_check = next_pos.min(live_len).min(64);
+        let cur_idx = usize::try_from(cur).unwrap_or(0);
+        let mut matched = 0usize;
+        while matched < max_check
+            && self.tokens[next_pos - 1 - matched] == ring[cur_idx.wrapping_sub(matched) & RING_MASK]
+        {
+            matched += 1;
+        }
+        matched
+    }
+
     /// Stateful copy proposal updating `pred_cursor` and `last_anchor` in `O(1)` on sequential hits.
     fn propose_copy(
         &mut self,
@@ -431,6 +830,8 @@ pub struct SuffixDrafter {
     total_pushed: u64,
     /// Optional predicted output token index (`prediction` API field) with monotonic cursor.
     prediction: Option<PredictionIndex>,
+    /// Bounded online causal suffix automaton (`<= 65,536` states over `<= 32,768`-token window).
+    sam: Sa16Automaton,
 }
 
 impl Default for SuffixDrafter {
@@ -440,7 +841,7 @@ impl Default for SuffixDrafter {
 }
 
 impl SuffixDrafter {
-    /// Allocate an empty bounded suffix drafter (`0` bytes HBM, `224 KiB` CPU heap).
+    /// Allocate an empty bounded suffix drafter (`0` bytes HBM, `224 KiB` base CPU heap + lazy `Sa16Automaton`).
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -449,6 +850,7 @@ impl SuffixDrafter {
             hash3: vec![[0u32; 2]; HASH3_BUCKETS].into_boxed_slice(),
             total_pushed: 0,
             prediction: None,
+            sam: Sa16Automaton::new(),
         }
     }
 
@@ -540,6 +942,27 @@ impl SuffixDrafter {
         self.ring.len() * std::mem::size_of::<u32>()
     }
 
+    /// CPU heap memory used by the bounded online causal suffix automaton (`0` bytes VRAM).
+    #[inline]
+    #[must_use]
+    pub fn sam_heap_bytes(&self) -> usize {
+        self.sam.heap_bytes()
+    }
+
+    /// Current number of states in the bounded online causal suffix automaton (`<= 65,536`).
+    #[inline]
+    #[must_use]
+    pub fn sam_state_count(&self) -> usize {
+        self.sam.state_count()
+    }
+
+    /// Exact longest earlier suffix match length tracked by [`Sa16Automaton`], or `0` if none.
+    #[inline]
+    #[must_use]
+    pub fn sam_match_len(&self) -> usize {
+        self.sam.longest_suffix_match().map_or(0, |(len, _)| len)
+    }
+
     /// Push one token in `O(1)` time.
     ///
     /// Indexes the *previous* end position (`cur - 1`) once `tok` arrives at `cur`, so every
@@ -585,6 +1008,7 @@ impl SuffixDrafter {
         if let Some(ref mut pred) = self.prediction {
             pred.on_push(tok);
         }
+        self.sam.push(tok);
     }
 
     /// Push a slice of tokens in order (`O(slice.len())`).
@@ -603,6 +1027,7 @@ impl SuffixDrafter {
         if let Some(ref mut pred) = self.prediction {
             pred.reset_cursor();
         }
+        self.sam.reset();
     }
 
     /// Look up the most recent 4-gram (preferred) or 3-gram suffix match ending at the latest
@@ -742,6 +1167,164 @@ impl SuffixDrafter {
         }
 
         // 3. Rolling prompt-ring 3-gram fallback (capped at MAX_PLD_DRAFT_K = 5).
+        let cap3 = cap.min(MAX_PLD_DRAFT_K);
+        let b3 = hash3_bucket(s1, s2, s3);
+        for &entry in &self.hash3[b3] {
+            if entry == 0 {
+                continue;
+            }
+            let m = u64::from(entry - 1);
+            if m >= cur || m < oldest.saturating_add(2) {
+                continue;
+            }
+            let m_idx = id_usize(entry - 1);
+            if self.ring[m_idx & RING_MASK] == s3
+                && self.ring[m_idx.wrapping_sub(1) & RING_MASK] == s2
+                && self.ring[m_idx.wrapping_sub(2) & RING_MASK] == s1
+            {
+                return Some(self.build_ring_copy_match(m, cur, cap3, 3));
+            }
+        }
+
+        None
+    }
+
+    /// Propose temperature-aware continuation tokens using `PredictionIndex`, the online causal
+    /// suffix automaton (`SA-16`), and (for greedy only) 3/4-gram ring fallback:
+    ///
+    /// - At `temperature <= 1e-4` (greedy): checks `PredictionIndex`, then `Sa16Automaton`
+    ///   (`cur_match_len >= 4`, adaptive `k = (cur_match_len * 2).clamp(4, max_k)`), then
+    ///   4-gram / 3-gram ring fallback.
+    /// - At `temperature > 1e-4` (stochastic, gated by `SAGE_SA16`, default ON): uses
+    ///   `PredictionIndex` or `Sa16Automaton` ONLY when `cur_match_len >= sa16_min_match_len(T)`
+    ///   (`>= 6` for `T <= 0.7`, `>= 8` for `T > 0.7`), proposing up to
+    ///   `k = (cur_match_len * 2).clamp(4, max_k.min(16))` continuation tokens.
+    #[must_use]
+    pub fn propose_for_temperature(&self, max_k: usize, temperature: f32) -> Option<CopyDraftMatch> {
+        self.propose_for_temperature_gated(max_k, temperature, sa16_enabled())
+    }
+
+    /// Internal deterministic entry point allowing tests to toggle `sa16_on` without mutating env.
+    #[must_use]
+    pub fn propose_for_temperature_gated(
+        &self,
+        max_k: usize,
+        temperature: f32,
+        sa16_on: bool,
+    ) -> Option<CopyDraftMatch> {
+        let cap = max_k.min(MAX_COPY_DRAFT_K);
+        if cap == 0 || self.total_pushed < 3 {
+            return None;
+        }
+        let cur = self.total_pushed - 1;
+        let cur_idx = usize::try_from(cur).unwrap_or(0);
+        let s3 = self.ring[cur_idx & RING_MASK];
+        let s2 = self.ring[cur_idx.wrapping_sub(1) & RING_MASK];
+        let s1 = self.ring[cur_idx.wrapping_sub(2) & RING_MASK];
+        let s0 = (cur >= 3).then(|| self.ring[cur_idx.wrapping_sub(3) & RING_MASK]);
+        let live_len = usize::try_from(self.total_pushed)
+            .unwrap_or(SUFFIX_RING_CAP)
+            .min(SUFFIX_RING_CAP);
+
+        if temperature > 1e-4 {
+            if !sa16_on {
+                return None;
+            }
+            let min_len = sa16_min_match_len(temperature);
+            let stoch_cap = cap.min(SA16_STOCH_MAX_K);
+            if stoch_cap == 0 {
+                return None;
+            }
+
+            // 1. PredictionIndex when exact suffix match length meets the stochastic threshold.
+            if let Some(ref pred) = self.prediction
+                && let Some((next_pos, _)) = pred.find_copy_readonly(s0, s1, s2, s3)
+            {
+                let ml = pred.suffix_match_len(next_pos, &self.ring, cur, live_len);
+                if ml >= min_len {
+                    let adapt_k = if stoch_cap < 4 {
+                        stoch_cap
+                    } else {
+                        ml.saturating_mul(2).clamp(4, stoch_cap)
+                    };
+                    if let Some(m) = pred.build_copy_match(next_pos, adapt_k, ml) {
+                        return Some(m);
+                    }
+                }
+            }
+
+            // 2. Causal Suffix Automaton (`SA-16`) when exact suffix match length >= min_len.
+            if let Some((ml, _)) = self.sam.longest_suffix_match()
+                && ml >= min_len
+            {
+                let adapt_k = if stoch_cap < 4 {
+                    stoch_cap
+                } else {
+                    ml.saturating_mul(2).clamp(4, stoch_cap)
+                };
+                return self.sam.propose_copy(adapt_k, min_len);
+            }
+
+            return None;
+        }
+
+        // Greedy (`temperature <= 1e-4`):
+        // 1. PredictionIndex (full cap for wide lossless copy).
+        if let Some(ref pred) = self.prediction
+            && let Some((next_pos, base_ng)) = pred.find_copy_readonly(s0, s1, s2, s3)
+        {
+            let ml = pred
+                .suffix_match_len(next_pos, &self.ring, cur, live_len)
+                .max(base_ng);
+            if let Some(m) = pred.build_copy_match(next_pos, cap, ml) {
+                return Some(m);
+            }
+        }
+
+        // 2. Causal Suffix Automaton (`cur_match_len >= 4`, adaptive `k = (len * 2).clamp(4, cap)`).
+        if let Some((ml, _)) = self.sam.longest_suffix_match()
+            && ml >= 4
+        {
+            let adapt_k = if cap < 4 {
+                cap
+            } else {
+                ml.saturating_mul(2).clamp(4, cap)
+            };
+            if let Some(m) = self.sam.propose_copy(adapt_k, 4) {
+                return Some(m);
+            }
+        }
+
+        // 3. Existing 4-gram / 3-gram rolling ring fallback.
+        if self.total_pushed < 4 {
+            return None;
+        }
+        let oldest = self.total_pushed.saturating_sub(
+            u64::try_from(SUFFIX_RING_CAP).unwrap_or(u64::MAX),
+        );
+        if cur >= 4
+            && let Some(t0) = s0
+        {
+            let b4 = hash4_bucket(t0, s1, s2, s3);
+            for &entry in &self.hash4[b4] {
+                if entry == 0 {
+                    continue;
+                }
+                let m = u64::from(entry - 1);
+                if m >= cur || m < oldest.saturating_add(3) {
+                    continue;
+                }
+                let m_idx = id_usize(entry - 1);
+                if self.ring[m_idx & RING_MASK] == s3
+                    && self.ring[m_idx.wrapping_sub(1) & RING_MASK] == s2
+                    && self.ring[m_idx.wrapping_sub(2) & RING_MASK] == s1
+                    && self.ring[m_idx.wrapping_sub(3) & RING_MASK] == t0
+                {
+                    return Some(self.build_ring_copy_match(m, cur, cap, 4));
+                }
+            }
+        }
+
         let cap3 = cap.min(MAX_PLD_DRAFT_K);
         let b3 = hash3_bucket(s1, s2, s3);
         for &entry in &self.hash3[b3] {
@@ -1081,5 +1664,185 @@ mod tests {
             expected.as_slice(),
             "prompt-ring wide draft tokens must match exact continuation"
         );
+    }
+
+    #[test]
+    fn sa16_automaton_is_strictly_causal_and_computes_exact_longest_suffix() {
+        // Build a stream where a 10-token phrase occurs twice with different continuations,
+        // and verify at every step `t` that `Sa16Automaton` matches ONLY tokens strictly `< t`
+        // and matches the brute-force longest earlier suffix length bit-for-bit!
+        let mut seq: Vec<u32> = Vec::new();
+        seq.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+        seq.extend_from_slice(&[901, 902, 903, 904, 905, 906, 907, 908]);
+        seq.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+        seq.extend_from_slice(&[801, 802, 803, 804, 805, 806, 807, 808]);
+        seq.extend_from_slice(&[30, 40, 50, 60, 70, 80, 90, 100]);
+
+        let mut sam = Sa16Automaton::new();
+        for t in 0..seq.len() {
+            sam.push(seq[t]);
+
+            // Brute-force longest earlier suffix of `seq[0..=t]` ending at some `m < t`.
+            let mut expected_len = 0usize;
+            for m in 0..t {
+                let mut l = 0usize;
+                while l <= m && seq[m - l] == seq[t - l] {
+                    l += 1;
+                }
+                if l > expected_len {
+                    expected_len = l;
+                }
+            }
+
+            let got = sam.longest_suffix_match();
+            if expected_len == 0 {
+                assert_eq!(got, None, "step {t}: expected no earlier suffix match");
+            } else {
+                let (got_len, got_end) = got.expect("expected earlier suffix match");
+                assert_eq!(
+                    got_len, expected_len,
+                    "step {t}: SAM match length must equal exact brute-force longest suffix"
+                );
+                assert!(
+                    got_end < t,
+                    "step {t}: strict causality requires end_pos ({got_end}) < t ({t})"
+                );
+                assert_eq!(
+                    &seq[got_end + 1 - got_len..=got_end],
+                    &seq[t + 1 - got_len..=t],
+                    "step {t}: matched historical span must match trailing suffix exactly"
+                );
+                if let Some(cm) = sam.propose_copy(16, 1) {
+                    assert!(
+                        got_end + cm.len <= t,
+                        "step {t}: continuation tokens must come strictly from observed history <= t"
+                    );
+                    assert_eq!(
+                        &cm.draft[..cm.len],
+                        &seq[got_end + 1..got_end + 1 + cm.len],
+                        "step {t}: proposed continuation must match exact historical tokens"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sa16_automaton_bounds_states_and_memory_across_window_rollover() {
+        let mut sam = Sa16Automaton::new();
+        // Push 2.5x the 32,768-token window cap (`81,920` tokens) to force multiple rollovers.
+        for i in 0..(SAM_WINDOW_CAP * 2 + SAM_WINDOW_CAP / 2) {
+            let tok = u32::try_from((i * 17 + (i / 64)) % 12_000).unwrap_or(0);
+            sam.push(tok);
+            assert!(
+                sam.state_count() <= SAM_MAX_STATES,
+                "SAM state count ({}) must stay strictly <= {SAM_MAX_STATES} at step {i}",
+                sam.state_count()
+            );
+            assert!(
+                sam.window_len() <= SAM_WINDOW_CAP,
+                "SAM window len ({}) must stay strictly <= {SAM_WINDOW_CAP} at step {i}",
+                sam.window_len()
+            );
+        }
+
+        // After rollovers, fresh repeated spans must still match accurately.
+        let pattern: Vec<u32> = (80_000u32..80_010).collect();
+        let cont: Vec<u32> = (90_000u32..90_016).collect();
+        sam.push_slice(&pattern);
+        sam.push_slice(&cont);
+        sam.push_slice(&pattern);
+
+        let (ml, _) = sam
+            .longest_suffix_match()
+            .expect("post-rollover fresh pattern must match");
+        assert_eq!(ml, 10, "expected exact 10-token suffix match after rollover");
+        let m = sam
+            .propose_copy(16, 8)
+            .expect("post-rollover continuation must propose 16 tokens");
+        assert_eq!(m.len, 16);
+        assert_eq!(&m.draft[..16], cont.as_slice());
+
+        // Reset clears all states cleanly.
+        sam.reset();
+        assert_eq!(sam.state_count(), 1);
+        assert_eq!(sam.window_len(), 0);
+        assert!(sam.longest_suffix_match().is_none());
+    }
+
+    #[test]
+    fn sa16_temperature_thresholds_and_adaptive_k_for_t0_t06_t10() {
+        let cont: Vec<u32> = (70_000u32..70_024).collect();
+
+        // Case A: Exact 4-token suffix match -> fires at T=0.0 (k=8), blocked at T=0.6 and T=1.0!
+        let mut sd4 = SuffixDrafter::new();
+        sd4.push_slice(&[1001, 1002, 1003, 1004]);
+        sd4.push_slice(&cont);
+        sd4.push_slice(&[5001, 1001, 1002, 1003, 1004]);
+        assert_eq!(sd4.sam_match_len(), 4);
+
+        let m_t0 = sd4
+            .propose_for_temperature_gated(31, 0.0, true)
+            .expect("T=0.0 must fire on 4-token SAM match");
+        assert_eq!(m_t0.ngram_len, 4);
+        assert_eq!(m_t0.len, 8, "adaptive k for len=4 must be (4*2).clamp(4, 31) = 8");
+        assert_eq!(&m_t0.draft[..8], &cont[..8]);
+        assert!(
+            sd4.propose_for_temperature_gated(31, 0.6, true).is_none(),
+            "T=0.6 requires >= 6 token suffix match"
+        );
+        assert!(
+            sd4.propose_for_temperature_gated(31, 1.0, true).is_none(),
+            "T=1.0 requires >= 8 token suffix match"
+        );
+
+        // Case B: Exact 6-token suffix match -> fires at T=0.0 (k=12) and T=0.6 (k=12), blocked at T=1.0!
+        let mut sd6 = SuffixDrafter::new();
+        sd6.push_slice(&[2001, 2002, 2003, 2004, 2005, 2006]);
+        sd6.push_slice(&cont);
+        sd6.push_slice(&[5002, 2001, 2002, 2003, 2004, 2005, 2006]);
+        assert_eq!(sd6.sam_match_len(), 6);
+
+        let m_t06 = sd6
+            .propose_for_temperature_gated(31, 0.6, true)
+            .expect("T=0.6 must fire on 6-token SAM match");
+        assert_eq!(m_t06.ngram_len, 6);
+        assert_eq!(m_t06.len, 12, "adaptive k for len=6 must be (6*2).clamp(4, 16) = 12");
+        assert_eq!(&m_t06.draft[..12], &cont[..12]);
+        assert!(
+            sd6.propose_for_temperature_gated(31, 1.0, true).is_none(),
+            "T=1.0 must block 6-token match (requires >= 8)"
+        );
+        assert!(
+            sd6.propose_for_temperature_gated(31, 0.6, false).is_none(),
+            "SAGE_SA16=0 must disable stochastic proposals cleanly"
+        );
+
+        // Case C: Exact 10-token suffix match -> fires at T=0.0 (k=20), T=0.6 (k=16), T=1.0 (k=16)!
+        let pat10: Vec<u32> = (3001u32..3011).collect();
+        let mut sd10 = SuffixDrafter::new();
+        sd10.push_slice(&pat10);
+        sd10.push_slice(&cont);
+        sd10.push(5003);
+        sd10.push_slice(&pat10);
+        assert_eq!(sd10.sam_match_len(), 10);
+
+        let m10_t0 = sd10
+            .propose_for_temperature_gated(31, 0.0, true)
+            .expect("T=0.0 must fire on 10-token SAM match");
+        assert_eq!(m10_t0.len, 20, "T=0.0 adaptive k for len=10 must be 20");
+        assert_eq!(&m10_t0.draft[..20], &cont[..20]);
+
+        let m10_t06 = sd10
+            .propose_for_temperature_gated(31, 0.6, true)
+            .expect("T=0.6 must fire on 10-token SAM match");
+        assert_eq!(m10_t06.len, 16, "T=0.6 adaptive k must cap at 16");
+        assert_eq!(&m10_t06.draft[..16], &cont[..16]);
+
+        let m10_t10 = sd10
+            .propose_for_temperature_gated(31, 1.0, true)
+            .expect("T=1.0 must fire on 10-token SAM match (>= 8)");
+        assert_eq!(m10_t10.len, 16, "T=1.0 adaptive k must cap at 16");
+        assert_eq!(&m10_t10.draft[..16], &cont[..16]);
     }
 }

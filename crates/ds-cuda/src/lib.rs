@@ -173,6 +173,30 @@ pub mod ffi {
             n_elems: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 37B: Returns device pointer to `local_ctrl[rank]` (`[24..31]` tile counters, `[32]` target gen).
+        pub fn ds_p2p_get_w2_ctrl_ptr(rank: i32) -> *mut u32;
+        /// Wave 37B: Fused PCIe P2P AllReduce + optional Masked TopK-Sum (`src_mode=2`) + HC-Post + RMSNorm (+ MXFP8 prequant).
+        pub fn ds_p2p_allreduce_hc_post_norm_5120_bf16(
+            rank: i32,
+            src_bf16: *const u16,
+            src_f32: *const f32,
+            experts: *const DsMxfp4ExpertPtrs,
+            moe_indices: *const i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            src_mode: i32,
+            residual: *const u16,
+            post_mix: *const f32,
+            comb_mix: *const f32,
+            out_hc: *mut u16,
+            next_pre_mix: *const f32,
+            norm_weight: *const u16,
+            out_norm: *mut u16,
+            n_tokens: i32,
+            out_extra: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
         /// 1-shot direct PCIe P2P FP32 AllReduce in-place across arbitrary `N` GPUs.
         pub fn ds_p2p_allreduce_f32_inplace(
             rank: i32,
@@ -532,6 +556,20 @@ pub mod ffi {
             local_dst: *mut u16,
             rank_counts: *const i32,
             hidden_dim: i32,
+            zero_src_f32: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 37B: Tile-signaled single-batch overlapped variable-length Ring Reduce-Scatter (`W2 -> Ring RS`).
+        pub fn ds_p2p_reducescatter_var_ring_tiled_add_f32_to_bf16(
+            rank: i32,
+            work_bf16: *mut u16,
+            src_f32: *mut f32,
+            local_dst: *mut u16,
+            rank_token_counts: *const i32,
+            group_ws: *const i32,
+            hidden_dim: i32,
+            n_slices: i32,
+            signals_per_tile: i32,
             zero_src_f32: i32,
             stream: DsStream,
         ) -> i32;
@@ -919,6 +957,23 @@ pub mod ffi {
             pos_ids: *const i32,
             seq_slots: *const i32,
             window_kv_layer: *mut u8,
+            window_size: i32,
+            n_tokens: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 37B: Multi-layer fused `DSpark` MXFP8 KV norm + `RoPE` scatter across all `n_mtp_layers` in 1 launch.
+        pub fn ds_kv_norm_rope_scatter_multi_layer_mxfp8(
+            src_kv: *const u16,
+            kv_norm_w_all: *const u16,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            window_kv_base: *mut u8,
+            layer_stride_bytes: usize,
+            n_mtp_layers: i32,
             window_size: i32,
             n_tokens: i32,
             head_dim: i32,
@@ -1979,6 +2034,31 @@ pub mod ffi {
             col_block_cnt: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 37B: Returns device pointer to the current GPU's `group_ws` (`group_ws[0] == num_tiles`).
+        pub fn ds_moe_get_group_ws_ptr() -> *const i32;
+        /// Wave 37B: Returns exact `signals_per_tile` (`gridDim.y`) used by `ds_moe_prefill_mxfp4_w2_tiled_signal_prequant`.
+        pub fn ds_moe_w2_tiled_signals_per_tile(
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            n_slices: i32,
+        ) -> i32;
+        /// Wave 37B: Slice-major tile-signaled SM120 MoE W2 incrementing `w2_ctrl[24 + slice]` per retiring CTA.
+        pub fn ds_moe_prefill_mxfp4_w2_tiled_signal_prequant(
+            experts: *const DsMxfp4ExpertPtrs,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            w2_ctrl: *mut u32,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            n_slices: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Prefill `MoE` stage 1: writes FP32 `[M, topk, hidden_dim]` partials (all routes must be valid), converts the activation, partitions active tiles into HBM and cold-UVA ranges, publishes cold-expert metadata, records `routes_ready_ev` and launches the HBM-only fused `MoE`.
         pub fn ds_moe_prefill_mxfp4_prepare_and_hbm_partials(
             a_bf16: *const u16,
@@ -2336,6 +2416,19 @@ pub mod ffi {
         ) -> i32;
         /// Fused `RMSNorm` + MXFP8 GEMM for contiguous rows at the full layer width.
         pub fn ds_cublaslt_rmsnorm_mxfp8_gemm_bf16(
+            a_bf16: *const u16,
+            norm_w: *const u16,
+            b_fp8: *const u8,
+            b_scale_swizzled: *const u8,
+            c_bf16: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 37B: Fused `RMSNorm` + MXFP8 GEMM on the `aux` cuBLASLt workspace/stream (merged 3-layer `DSpark` `main_kv_proj`).
+        pub fn ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_aux(
             a_bf16: *const u16,
             norm_w: *const u16,
             b_fp8: *const u8,

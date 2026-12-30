@@ -329,31 +329,39 @@
 
     #[test]
     fn prefill_dspark_seed_window_skips_early_chunks_and_covers_tail_ring() {
-        // Short prompt (<= 257 tokens): every chunk must seed DSpark.
+        // Short prompt (<= WINDOW_RING_CAP + 1 tokens): every chunk must seed DSpark.
         assert!(prefill_chunk_needs_dspark_seed(0, 16, 64, None));
-        assert!(prefill_chunk_needs_dspark_seed(0, 16, 256, Some(255)));
+        assert!(prefill_chunk_needs_dspark_seed(
+            0,
+            16,
+            WINDOW_RING_CAP,
+            Some(WINDOW_RING_CAP - 1)
+        ));
 
         // Long 16,000-token prompt with default snapshot target = plen - 1 = 15,999:
-        // tail ring covers [15,743 .. 16,000).
+        // tail ring covers [plen - (WINDOW_RING_CAP + 1) .. plen) = [15,807 .. 16,000) for WINDOW_RING_CAP = 192.
         let plen = 16_000;
         let target = Some(plen - 1);
+        let tail_start = plen - (WINDOW_RING_CAP + 1); // 15_807
+        let pre_chunk = (tail_start / 16) * 16; // 15_792
         assert!(!prefill_chunk_needs_dspark_seed(0, 16, plen, target));
         assert!(!prefill_chunk_needs_dspark_seed(8_000, 16, plen, target));
-        assert!(!prefill_chunk_needs_dspark_seed(15_712, 16, plen, target)); // ends 15_728 <= 15_743
-        assert!(prefill_chunk_needs_dspark_seed(15_728, 16, plen, target)); // ends 15_744 > 15_743 (includes 15_743!)
+        assert!(!prefill_chunk_needs_dspark_seed(pre_chunk - 16, 16, plen, target)); // ends <= tail_start
+        assert!(prefill_chunk_needs_dspark_seed(pre_chunk, 16, plen, target)); // ends > tail_start
         assert!(prefill_chunk_needs_dspark_seed(15_984, 16, plen, target)); // final chunk
 
         // Explicit earlier shared-prefix snapshot target at 4,096:
-        // seeds [3,840 .. 4,096) in addition to final tail [15,743 .. 16,000).
-        assert!(!prefill_chunk_needs_dspark_seed(3_824, 16, plen, Some(4_096)));
-        assert!(prefill_chunk_needs_dspark_seed(3_840, 16, plen, Some(4_096)));
+        // seeds [4,096 - WINDOW_RING_CAP .. 4,096) in addition to final tail.
+        let t_start = 4_096 - WINDOW_RING_CAP; // 3_904
+        assert!(!prefill_chunk_needs_dspark_seed(t_start - 16, 16, plen, Some(4_096)));
+        assert!(prefill_chunk_needs_dspark_seed(t_start, 16, plen, Some(4_096)));
         assert!(prefill_chunk_needs_dspark_seed(4_080, 16, plen, Some(4_096)));
         assert!(!prefill_chunk_needs_dspark_seed(4_096, 16, plen, Some(4_096)));
 
         // WindowBlock capture predicate: skips unseeded early blocks, enables seeded tail blocks.
         assert!(!prefill_block_has_dspark_seed(128, plen, target, 0, false));
-        assert!(!prefill_block_has_dspark_seed(15_744, plen, target, 0, false)); // starts 15_616 < 15_743
-        assert!(prefill_block_has_dspark_seed(15_872, plen, target, 0, false)); // starts 15_744 >= 15_743
+        assert!(!prefill_block_has_dspark_seed(15_872, plen, target, 0, false)); // starts 15_744 < 15_807
+        assert!(prefill_block_has_dspark_seed(16_000, plen, target, 0, false)); // starts 15_872 >= 15_807
         // Unsynced partial cache hit spanning a block boundary must not capture stale mtp_window_kv.
         assert!(!prefill_block_has_dspark_seed(256, 300, Some(299), 150, false));
         assert!(prefill_block_has_dspark_seed(256, 300, Some(299), 150, true));
@@ -391,10 +399,10 @@
         );
 
         // DSpark seed is skipped in the middle of a 64k prompt past 32k without pending blocks,
-        // enabled when capturing blocks, approaching target, or within last WINDOW_RING_CAP=256 tokens.
+        // enabled when capturing blocks, approaching target, or within last WINDOW_RING_CAP (192) tokens.
         assert!(!prefill_needs_dspark_seed(40000, 512, 63189, Some(63188), false, false));
         assert!(prefill_needs_dspark_seed(0, 512, 63189, Some(63188), false, true));
-        assert!(prefill_needs_dspark_seed(62464, 512, 63189, Some(63188), false, false));
+        assert!(prefill_needs_dspark_seed(62528, 512, 63189, Some(63188), false, false));
         assert!(prefill_needs_dspark_seed(15000, 512, 63189, Some(15600), false, false));
         assert!(prefill_needs_dspark_seed(62677, 512, 63189, None, true, false));
     }
@@ -402,14 +410,16 @@
     #[test]
     fn prefill_m8192_ring_aliases_and_strip_decomposition_invariants() {
         assert_eq!(PREFILL_MAX_M, 8192);
-        assert_eq!(PREFILL_ATTN_STRIP_M, 8192);
+        assert_eq!(PREFILL_ATTN_STRIP_M, 2048);
         assert_eq!(PREFILL_DSPARK_TAIL_M, 512);
         assert_eq!(EXP_STRIDE, 18_800_640);
-        // Rolling ring must hold prior SLIDING_WINDOW (128) + PREFILL_ATTN_STRIP_M (512) with zero
-        // wraparound within any strip, and be an exact multiple of 128 (WindowBlock) and 256 (WINDOW_RING_CAP).
+        // Rolling ring must hold prior SLIDING_WINDOW (128) + PREFILL_ATTN_STRIP_M (2048) with zero
+        // wraparound within any strip, and be an exact multiple of 128 (WindowBlock).
+        // `ds_prefill_window_kv_{prepare,commit}_mxfp8` copies row-by-row with `% src_ring_cap` /
+        // `% dst_ring_cap`, so `PREFILL_WIN_RING` does not need to be a multiple of `WINDOW_RING_CAP`.
         const { assert!(PREFILL_WIN_RING >= ds41::SLIDING_WINDOW + PREFILL_ATTN_STRIP_M) };
+        assert_eq!(PREFILL_WIN_RING, 2304);
         assert_eq!(PREFILL_WIN_RING % PREFIX_WIN_BLOCK, 0);
-        assert_eq!(PREFILL_WIN_RING % WINDOW_RING_CAP, 0);
         assert_eq!(MAX_WIN_BOUNCE_SLOTS, 64);
         assert_eq!(MAX_MTP_BOUNCE_SLOTS, 4);
 
@@ -459,13 +469,13 @@
         }
         assert_eq!(captured, blocks);
 
-        // Strip decomposition of arbitrary multiple-of-64 chunks only yields power-of-2 strips <= PREFILL_ATTN_STRIP_M (8192)!
+        // Strip decomposition of arbitrary multiple-of-64 chunks only yields power-of-2 strips <= PREFILL_ATTN_STRIP_M (2048)!
         for &k in &[64usize, 128, 192, 512, 1024, 1408, 1728, 2048, 3456, 3776, 4096, 8192] {
             let mut so = 0usize;
             while so < k {
                 let sub = prefill_strip_pow2(k - so, PREFILL_ATTN_STRIP_M);
                 assert!(
-                    matches!(sub, 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192),
+                    matches!(sub, 64 | 128 | 256 | 512 | 1024 | 2048),
                     "unexpected strip {sub} for k={k}"
                 );
                 so += sub;
@@ -1011,20 +1021,20 @@
         };
         let stream = dev.create_stream().expect("stream");
         let win = ds41::SLIDING_WINDOW; // 128
-        let ring = WINDOW_RING_CAP; // 256
+        let ring = WINDOW_RING_CAP; // 192
         let block = ds41::DSPARK_BLOCK_SIZE; // 5
         let row_stride = win + block;
 
         // 1. Single-stream B=1 invariant: across ring wraparound, for every k_drafts in 1..=5
         //    and every partial acceptance n_accepted in 0..k_drafts, rejected draft ring slots
-        //    `((pos + n_accepted + 1)..=(pos + k_drafts)) % 256` have ZERO intersection with
+        //    `((pos + n_accepted + 1)..=(pos + k_drafts)) % ring` have ZERO intersection with
         //    `ds_build_dspark_topk_idxs(next_start_pos = pos + n_accepted)`, and the next step's
         //    committed token at `new_pos = pos + n_accepted + 1` immediately overwrites the first
         //    rejected slot!
         let mut d_start = UvaPinnedBuf::<i32>::alloc(1).expect("d_start");
         let d_topk = DeviceBuf::<i32>::alloc(block * row_stride).expect("d_topk");
         let mut h_topk = vec![0i32; block * row_stride];
-        for pos in [1usize, 5, 127, 128, 250, 254, 255, 256, 511, 1024] {
+        for pos in [1usize, 5, 127, 128, 188, 190, 191, 192, 255, 383, 511, 1024] {
             for k_drafts in 1..=block {
                 for n_accepted in 0..k_drafts {
                     let next_start_pos = pos + n_accepted;
@@ -1147,7 +1157,8 @@
             return;
         };
         let stream = dev.create_stream().expect("stream");
-        let ring = WINDOW_RING_CAP; // 256
+        let ring = WINDOW_RING_CAP; // 192
+        let p0 = ring - 2; // 190 (wraps across ring boundary during verify!)
         let head_dim = ds41::HEAD_DIM;
         let rope_dim = ds41::QK_ROPE_HEAD_DIM;
         let mut d_win = DeviceBuf::<u8>::alloc(ring * WIN_KV_BYTES).expect("d_win");
@@ -1169,13 +1180,13 @@
         let mut d_slots = UvaPinnedBuf::<i32>::alloc(6).expect("d_slots");
         d_slots.as_mut_slice().fill(0);
 
-        // Step A: k = 0 plain fallback priming at pos = 254.
+        // Step A: k = 0 plain fallback priming at pos = ring - 2.
         let plain_val = vec![bf16::from_f32(1.5).to_bits(); 6 * head_dim];
         d_raw.copy_from_host(&plain_val, &stream).expect("copy plain");
-        d_pos.as_mut_slice()[0] = 254;
+        d_pos.as_mut_slice()[0] = count_i32(p0);
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         check_cuda(
-            // SAFETY: live device/UVA buffers sized for b=1 scatter into 256-slot MXFP8 ring.
+            // SAFETY: live device/UVA buffers sized for b=1 scatter into `ring`-slot MXFP8 ring.
             unsafe {
                 ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
                     d_raw.as_ptr(),
@@ -1198,17 +1209,17 @@
         .expect("scatter k=0");
         stream.sync().expect("sync k=0 before rewriting UVA d_pos");
 
-        // Step B: k = 5 speculative verify at pos = 255..=260; only 255, 256, 257 accepted!
+        // Step B: k = 5 speculative verify at pos = (ring - 1)..=(ring + 4); only first 3 accepted!
         let mut ver_raw = vec![0u16; 6 * head_dim];
         for j in 0..6 {
             let v = if j < 3 { 2.0 + size_f32(j) } else { -7.5 };
             ver_raw[j * head_dim..(j + 1) * head_dim].fill(bf16::from_f32(v).to_bits());
-            d_pos.as_mut_slice()[j] = 255 + count_i32(j);
+            d_pos.as_mut_slice()[j] = count_i32(p0 + 1 + j);
         }
         d_raw.copy_from_host(&ver_raw, &stream).expect("copy ver");
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         check_cuda(
-            // SAFETY: live device/UVA buffers sized for b=6 scatter into 256-slot MXFP8 ring.
+            // SAFETY: live device/UVA buffers sized for b=6 scatter into `ring`-slot MXFP8 ring.
             unsafe {
                 ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
                     d_raw.as_ptr(),
@@ -1233,20 +1244,20 @@
         let mut h_win_after_verify = vec![0u8; ring * WIN_KV_BYTES];
         d_win.copy_to_host(&mut h_win_after_verify, &stream).expect("copy win");
         stream.sync().expect("sync win");
-        for slot in [254usize, 255, 0, 1] {
+        for slot in [ring - 2, ring - 1, 0, 1] {
             let row = &h_win_after_verify[slot * WIN_KV_BYTES..(slot + 1) * WIN_KV_BYTES];
             assert!(row.iter().any(|&b| b != 0), "committed slot {slot} must be populated");
         }
         let rejected_slot_2_before =
             h_win_after_verify[2 * WIN_KV_BYTES..3 * WIN_KV_BYTES].to_vec();
 
-        // Step C: Next step at new_pos = 258 immediately overwrites rejected slot 2 (258 % 256).
+        // Step C: Next step at new_pos = ring + 2 immediately overwrites rejected slot 2 ((ring + 2) % ring).
         let next_val = vec![bf16::from_f32(3.25).to_bits(); 6 * head_dim];
         d_raw.copy_from_host(&next_val, &stream).expect("copy next");
-        d_pos.as_mut_slice()[0] = 258;
+        d_pos.as_mut_slice()[0] = count_i32(ring + 2);
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         check_cuda(
-            // SAFETY: live device/UVA buffers sized for b=1 scatter into 256-slot MXFP8 ring.
+            // SAFETY: live device/UVA buffers sized for b=1 scatter into `ring`-slot MXFP8 ring.
             unsafe {
                 ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
                     d_raw.as_ptr(),
@@ -1273,6 +1284,6 @@
         assert_ne!(
             &h_win_after_next[2 * WIN_KV_BYTES..3 * WIN_KV_BYTES],
             rejected_slot_2_before.as_slice(),
-            "next committed token at pos=258 must immediately overwrite rejected ring slot 2"
+            "next committed token at pos=ring+2 must immediately overwrite rejected ring slot 2"
         );
     }

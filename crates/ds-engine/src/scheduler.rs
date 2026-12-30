@@ -1773,7 +1773,7 @@ impl EngineHandle {
 
                                 // DP=N Parallel 21-Layer YOCO Cold Prefill:
                                 // When >= 2 GPUs have concurrent long cold prompts (`rem > 512`), pack
-                                // up to 128 tokens/seq/step (safe inside `WINDOW_RING_CAP = 256`!) across
+                                // up to 64 tokens/seq/step (safe inside `WINDOW_RING_CAP = 192`!) across
                                 // ALL GPUs simultaneously (`local_max_batch` tok/GPU = up to 4,096 tok/step)
                                 // executing ONLY Encoder layers `0..21` (CUDA-Graph captured `mode_tag = 3`),
                                 // stopping on an even position `plen - 256` so the final 256..384 tokens
@@ -1813,7 +1813,7 @@ impl EngineHandle {
                                         // `dp_max_global_b().min(SAGE_DP_PREFILL_MAX_B)` (default `8192`,
                                         // ready for `16384`) while strictly respecting per-GPU local scratch
                                         // capacity `max_local_prefill_chunk()`. Each sequence packs up to 256
-                                        // tok/step (`half <= 128` inside `WINDOW_RING_CAP = 256`) through ONE
+                                        // tok/step (`half <= 64` inside `WINDOW_RING_CAP = 192`) through ONE
                                         // 1.0x-weight SM120 MoE pass + 4-slice W2||Q8-RS + CUDA Graph!
                                         let yoco_2wave_env = {
                                             static Y2W: std::sync::OnceLock<bool> =
@@ -1856,7 +1856,7 @@ impl EngineHandle {
                                                     continue;
                                                 }
                                                 let avail = stop_pos - cur;
-                                                let fair_k = (local_cap / rank_seqs[owner].max(1)).clamp(4, 256);
+                                                let fair_k = (local_cap / rank_seqs[owner].max(1)).clamp(4, 128);
                                                 let take = (avail.min(fair_k).min(rem_cap)) & !3;
                                                 if take >= 4 {
                                                     r_used2[owner] += take;
@@ -1866,7 +1866,7 @@ impl EngineHandle {
                                             }
                                             if tot2 >= 1024
                                                 && (0..ep_n).all(|rk| r_used2[rk] >= 16)
-                                                && plan2.iter().any(|&(_, t)| t > 128)
+                                                && plan2.iter().any(|&(_, t)| t > 64)
                                             {
                                                 yoco_plan = plan2;
                                                 total_toks = tot2;
@@ -1892,7 +1892,7 @@ impl EngineHandle {
                                                     continue;
                                                 }
                                                 let avail = stop_pos - cur;
-                                                let fair_k = (local_cap / rank_seqs[owner].max(1)).clamp(2, 128);
+                                                let fair_k = (local_cap / rank_seqs[owner].max(1)).clamp(2, 64);
                                                 let mut take = avail.min(fair_k).min(rem_cap);
                                                 if ((cur + take) & 1) != 0 {
                                                     take = take.saturating_sub(1);
@@ -1917,7 +1917,7 @@ impl EngineHandle {
                                             if use_2wave_layout {
                                                 let mut mid_hists: Vec<[i64; 3]> =
                                                     Vec::with_capacity(yoco_plan.len());
-                                                // Wave 0: first half (`take / 2`, even, <= 128) of every sequence.
+                                                // Wave 0: first half (`take / 2`, even, <= 64) of every sequence.
                                                 for &(idx, take) in &yoco_plan {
                                                     let s = &active[idx];
                                                     let cur = s.prefill_idx;
@@ -1936,7 +1936,7 @@ impl EngineHandle {
                                                     }
                                                     mid_hists.push(h);
                                                 }
-                                                // Wave 1: second half (`take / 2`, even, <= 128) of every sequence.
+                                                // Wave 1: second half (`take / 2`, even, <= 64) of every sequence.
                                                 for (pi, &(idx, take)) in yoco_plan.iter().enumerate() {
                                                     let s = &active[idx];
                                                     let cur = s.prefill_idx;
@@ -3061,6 +3061,8 @@ impl EngineHandle {
                                 // `MAX_TRACKED_BATCH = 8` cost medians), collapsing `C=128` /
                                 // `WARM 128x71k` to 1 tok/step.
                                 let pld_lookup_enabled = decode_indices.len() <= 8;
+                                let sa16_stoch_ok =
+                                    r.has_dspark() && crate::suffix_draft::sa16_enabled();
                                 let pld_by_decode_pos: Vec<Option<crate::suffix_draft::SuffixMatch>> =
                                     if pld_lookup_enabled {
                                         decode_indices
@@ -3068,11 +3070,17 @@ impl EngineHandle {
                                             .map(|&idx| {
                                                 let s = &active[idx];
                                                 if !s.has_logit_constraint()
-                                                    && s.req.temperature <= 1e-4
+                                                    && (s.req.temperature <= 1e-4 || sa16_stoch_ok)
                                                 {
-                                                    s.suffix_drafter
-                                                        .as_ref()
-                                                        .and_then(|sd| sd.lookup(5))
+                                                    s.suffix_drafter.as_ref().and_then(|sd| {
+                                                        sd.propose_for_temperature(
+                                                            5,
+                                                            s.req.temperature,
+                                                        )
+                                                        .map(
+                                                            crate::suffix_draft::CopyDraftMatch::as_suffix_match,
+                                                        )
+                                                    })
                                                 } else {
                                                     None
                                                 }
@@ -3261,25 +3269,49 @@ impl EngineHandle {
                                             .min(r.local_max_batch().saturating_sub(1))
                                             .min(crate::suffix_draft::MAX_COPY_DRAFT_K)
                                             .min(probe_cap);
-                                        let (copy_match, copy_cursor_locked) =
-                                            if !seq.has_logit_constraint()
-                                                && seq.req.temperature <= 1e-4
-                                                && max_copy_k > 0
-                                            {
-                                                if let Some(ref mut sd) = seq.suffix_drafter {
-                                                    let m = sd.propose_copy(max_copy_k);
-                                                    let locked = m.is_some()
-                                                        && sd.last_copy_cursor_locked();
-                                                    (m, locked)
-                                                } else {
-                                                    (None, false)
-                                                }
-                                            } else {
-                                                (None, false)
-                                            };
                                         let slot_u = seq.seq_slot;
                                         let slot_synced = r.has_dspark()
                                             && slot_dspark_win[slot_u].is_decode_ready(seq.pos);
+                                        let is_greedy = seq.req.temperature <= 1e-4;
+                                        // Zero-bias invariant: `T > 0` SA-16 copy drafts ONLY fire
+                                        // when the runner has real stochastic rejection verification
+                                        // (`r.has_dspark()`), NEVER on a greedy-argmax-only path!
+                                        let allow_copy = !seq.has_logit_constraint()
+                                            && max_copy_k > 0
+                                            && (is_greedy
+                                                || (r.has_dspark()
+                                                    && crate::suffix_draft::sa16_enabled()));
+                                        let (copy_match, copy_cursor_locked) = if allow_copy {
+                                            if let Some(ref mut sd) = seq.suffix_drafter {
+                                                if is_greedy && sd.has_prediction() {
+                                                    let m = sd.propose_copy(max_copy_k).or_else(
+                                                        || {
+                                                            sd.propose_for_temperature(
+                                                                max_copy_k,
+                                                                seq.req.temperature,
+                                                            )
+                                                        },
+                                                    );
+                                                    let locked = m
+                                                        .is_some_and(|cm| cm.from_prediction)
+                                                        && sd.last_copy_cursor_locked();
+                                                    (m, locked)
+                                                } else {
+                                                    let m = sd.propose_for_temperature(
+                                                        max_copy_k,
+                                                        seq.req.temperature,
+                                                    );
+                                                    let locked = m
+                                                        .is_some_and(|cm| cm.from_prediction)
+                                                        && sd.prediction_cursor().is_some();
+                                                    (m, locked)
+                                                }
+                                            } else {
+                                                (None, false)
+                                            }
+                                        } else {
+                                            (None, false)
+                                        };
                                         (
                                             slot_u,
                                             seq.pos,
@@ -3450,11 +3482,15 @@ impl EngineHandle {
                                     let all_greedy = ordered_spec
                                         .iter()
                                         .all(|&idx| active[idx].req.temperature <= 1e-4);
+                                    let allow_stoch_sa16 = !all_greedy
+                                        && ordered_spec.len() <= 8
+                                        && all_dspark_synced
+                                        && crate::suffix_draft::sa16_enabled();
                                     let mut batch_items: Vec<DsparkBatchItem> = ordered_spec
                                         .iter()
                                         .map(|&idx| {
                                             let s = &active[idx];
-                                            let pld_match = if all_greedy {
+                                            let pld_match = if all_greedy || allow_stoch_sa16 {
                                                 decode_indices
                                                     .iter()
                                                     .position(|&di| di == idx)
@@ -4619,7 +4655,7 @@ fn admit_waiting_sequences_with_affinity(
         let suppression_mask =
             crate::structured::build_suppression_mask(&job.req.suppressed_tokens);
         let suffix_drafter = if mode == EngineMode::Gb300Full
-            && job.req.temperature <= 1e-4
+            && (job.req.temperature <= 1e-4 || crate::suffix_draft::sa16_enabled())
             && suppression_mask.is_none()
             && (active.len().saturating_add(ready.len()) < 16
                 || job.req.prediction_tokens.is_some())
@@ -6407,7 +6443,7 @@ mod tests {
         assert_eq!(win.seeded_len(), 88);
         assert!(
             !win.can_save_tail_snapshot(600),
-            "must NOT save stale 256-slot mtp_window_kv when only 88 trailing tokens were seeded"
+            "must NOT save stale mtp_window_kv when only 88 trailing tokens were seeded"
         );
         assert!(!win.can_capture_window_block(600));
 
@@ -6417,30 +6453,30 @@ mod tests {
         assert!(win.is_decode_ready(1024));
         assert!(
             !win.can_save_tail_snapshot(1024),
-            "128-token WindowBlock restore cannot immediately save a 256-slot tail snapshot"
+            "128-token WindowBlock restore cannot immediately save a 192-slot tail snapshot"
         );
-        // Resume prefill with 64 seeded tokens -> 192 contiguous (still < 256).
-        win.on_prefill_chunk(64, 64);
+        // Resume prefill with 32 seeded tokens -> 160 contiguous (still < WINDOW_RING_CAP = 192).
+        win.on_prefill_chunk(32, 32);
+        assert_eq!(win.seeded_len(), 160);
+        assert!(win.can_capture_window_block(1056));
+        assert!(!win.can_save_tail_snapshot(1056));
+        // Resume prefill with 32 more seeded tokens -> 192 contiguous (full tail ring valid!).
+        win.on_prefill_chunk(32, 32);
         assert_eq!(win.seeded_len(), 192);
-        assert!(win.can_capture_window_block(1088));
-        assert!(!win.can_save_tail_snapshot(1088));
-        // Resume prefill with 64 more seeded tokens -> 256 contiguous (full tail ring valid!).
-        win.on_prefill_chunk(64, 64);
-        assert_eq!(win.seeded_len(), 256);
-        assert!(win.can_save_tail_snapshot(1152));
+        assert!(win.can_save_tail_snapshot(1088));
 
         // 3. Unseeded intermediate chunk after restore resets contiguous tail coverage to 0.
         win.on_prefill_chunk(512, 0);
         assert_eq!(win.seeded_len(), 0);
-        assert!(!win.is_decode_ready(1664));
-        assert!(!win.can_save_tail_snapshot(1664));
+        assert!(!win.is_decode_ready(1600));
+        assert!(!win.can_save_tail_snapshot(1600));
 
         // 4. Batch > 1024 decode invalidates sync; batch <= 1024 keeps sync.
-        win.on_prefix_restore(256);
+        win.on_prefix_restore(crate::model::WINDOW_RING_CAP);
         win.on_decode_step(1024, 1, DsparkAvailability::Ready);
-        assert!(win.is_decode_ready(1665));
+        assert!(win.is_decode_ready(1601));
         win.on_decode_step(1025, 1, DsparkAvailability::Ready);
-        assert!(!win.is_decode_ready(1666));
+        assert!(!win.is_decode_ready(1602));
     }
 
     #[test]

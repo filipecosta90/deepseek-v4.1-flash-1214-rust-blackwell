@@ -601,6 +601,20 @@ impl Gb300ModelRunner {
                 u64::try_from(t).unwrap_or(u64::MAX),
             )
         });
+        let prefill_max_m_target = std::env::var("SAGE_PREFILL_MAX_M")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&m| m >= 512)
+            .map_or_else(
+                || {
+                    if hbm_total_bytes > 0 && hbm_total_bytes < 110 * 1024 * 1024 * 1024 {
+                        4096
+                    } else {
+                        super::PREFILL_MAX_M
+                    }
+                },
+                |m| m.min(super::PREFILL_MAX_M),
+            );
         let node1_cpu_spill_after_load_bytes =
             ds_cuda::read_numa_node_meminfo(1).map_or(0, |n| n.cpu_spill_bytes());
         crate::metrics::BootDiagnostics {
@@ -613,7 +627,7 @@ impl Gb300ModelRunner {
             dspark_total_experts,
             dspark_confidence_head,
             prefill_max_m,
-            prefill_max_m_target: super::PREFILL_MAX_M,
+            prefill_max_m_target,
             vision_enabled: self.vision.is_some(),
             grammar_compiler_enabled: false,
             hbm_free_after_load_bytes,
@@ -1420,8 +1434,13 @@ impl Gb300ModelRunner {
         let max_b = self.scratch.max_batch;
         let ring_bytes = WINDOW_RING_CAP * WIN_KV_BYTES;
         let blk_bytes = PREFIX_WIN_BLOCK * WIN_KV_BYTES;
-        // Block 0, 2, 4... live in ring slots [0..128); block 1, 3, 5... live in [128..256).
-        let ring_half_off = (block_idx & 1) * blk_bytes;
+        // Split across ring wraparound so any `WINDOW_RING_CAP >= PREFIX_WIN_BLOCK` (e.g. 160 or 256)
+        // copies the exact 128 chronological rows in 1 or 2 D2H calls without reading past `seq_slot`.
+        let ring_start = (block_idx * PREFIX_WIN_BLOCK) % WINDOW_RING_CAP;
+        let n1 = (WINDOW_RING_CAP - ring_start).min(PREFIX_WIN_BLOCK);
+        let b1 = n1 * WIN_KV_BYTES;
+        let b2 = (PREFIX_WIN_BLOCK - n1) * WIN_KV_BYTES;
+        let r0_off = ring_start * WIN_KV_BYTES;
         let s = self.stream.raw();
         let win_dst = self
             .win_bounce
@@ -1431,24 +1450,42 @@ impl Gb300ModelRunner {
             .window_kv
             .as_ptr().cast_mut();
         for lid in 0..n_layers {
-            let src_off = (lid * max_b + seq_slot) * ring_bytes + ring_half_off;
+            let slot_base = (lid * max_b + seq_slot) * ring_bytes;
             let dst_off = lid * blk_bytes;
             check_cuda(
                 #[expect(
                     clippy::multiple_unsafe_ops_per_block,
                     reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
                 )]
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                // SAFETY: `r0_off + b1 <= ring_bytes` and `dst_off + b1 <= win_dst.len()`.
                 unsafe {
                     ffi::ds_cuda_memcpy_d2h(
                         win_dst.add(dst_off).cast(),
-                        self.scratch.window_kv.as_ptr().add(src_off).cast(),
-                        blk_bytes,
+                        self.scratch.window_kv.as_ptr().add(slot_base + r0_off).cast(),
+                        b1,
                         s,
                     )
                 },
                 "prefix_blk_save_win_kv",
             )?;
+            if b2 > 0 {
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
+                    )]
+                    // SAFETY: wrapped tail `[0..b2)` stays strictly inside `seq_slot`'s ring.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2h(
+                            win_dst.add(dst_off + b1).cast(),
+                            self.scratch.window_kv.as_ptr().add(slot_base).cast(),
+                            b2,
+                            s,
+                        )
+                    },
+                    "prefix_blk_save_win_kv_wrap",
+                )?;
+            }
         }
         let has_mtp = capture_mtp && self.dspark.is_some();
         if has_mtp {
@@ -1461,24 +1498,42 @@ impl Gb300ModelRunner {
                 .mtp_window_kv
                 .as_ptr().cast_mut();
             for m_lid in 0..ds41::NUM_MTP_LAYERS {
-                let src_off = (m_lid * max_b + seq_slot) * ring_bytes + ring_half_off;
+                let slot_base = (m_lid * max_b + seq_slot) * ring_bytes;
                 let dst_off = m_lid * blk_bytes;
                 check_cuda(
                     #[expect(
                         clippy::multiple_unsafe_ops_per_block,
                         reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
                     )]
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    // SAFETY: `r0_off + b1 <= ring_bytes` and `dst_off + b1 <= mtp_dst.len()`.
                     unsafe {
                         ffi::ds_cuda_memcpy_d2h(
                             mtp_dst.add(dst_off).cast(),
-                            dsp.window_kv.as_ptr().add(src_off).cast(),
-                            blk_bytes,
+                            dsp.window_kv.as_ptr().add(slot_base + r0_off).cast(),
+                            b1,
                             s,
                         )
                     },
                     "prefix_blk_save_mtp_win_kv",
                 )?;
+                if b2 > 0 {
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
+                        )]
+                        // SAFETY: wrapped tail `[0..b2)` stays strictly inside `seq_slot`'s ring.
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2h(
+                                mtp_dst.add(dst_off + b1).cast(),
+                                dsp.window_kv.as_ptr().add(slot_base).cast(),
+                                b2,
+                                s,
+                            )
+                        },
+                        "prefix_blk_save_mtp_win_kv_wrap",
+                    )?;
+                }
             }
         }
         let bank = &mut self
@@ -2665,9 +2720,11 @@ impl Gb300ModelRunner {
                 while cur_p < best_len {
                     let b_idx = cur_p / PREFIX_WIN_BLOCK;
                     let b_end = ((b_idx + 1) * PREFIX_WIN_BLOCK).min(best_len);
-                    let n_tok = b_end - cur_p;
                     let src_tok_off = cur_p % PREFIX_WIN_BLOCK;
                     let dst_ring_off = cur_p % WINDOW_RING_CAP;
+                    // Split at both block boundary AND `WINDOW_RING_CAP` wrap boundary so non-multiple
+                    // rings (e.g. `WINDOW_RING_CAP = 160` with `PREFIX_WIN_BLOCK = 128`) never overflow!
+                    let n_tok = (b_end - cur_p).min(WINDOW_RING_CAP - dst_ring_off);
                     let copy_bytes = n_tok * WIN_KV_BYTES;
                     let blk = &snap.window_blocks[b_idx];
 
@@ -2741,7 +2798,7 @@ impl Gb300ModelRunner {
                     } else {
                         dspark_restored = false;
                     }
-                    cur_p = b_end;
+                    cur_p += n_tok;
                 }
                 if let Some(bctx) = batch.as_deref_mut() {
                     bctx.stream_dirty = true;

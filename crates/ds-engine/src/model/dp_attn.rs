@@ -37,7 +37,9 @@ pub(super) const DP_MAX_GLOBAL_TOKENS: usize = 8192;
 
 /// Chunked LM-head strip height (`<= 2048` cuts 331 MB `head_weight` reloads from 8x -> 2x at `B=4096`,
 /// while `max_global_b.min(DP_LM_HEAD_CHUNK)` allocates zero extra VRAM on small-VRAM rigs with `max_global_b <= 512`).
-const DP_LM_HEAD_CHUNK: usize = 2048;
+/// Wave 37A VRAM Diet: `512`-row LM-head strip (`64 MiB/GPU` vs `256 MiB/GPU` at `2048` -> `+192 MiB/GPU`
+/// freed for KV cache while still holding `64 * 7 = 448` DSpark/sharded-verify rows in 1 chunk!).
+const DP_LM_HEAD_CHUNK: usize = 512;
 
 /// Maximum cached CUDA Graphs per rank for DP-Attention `(rank_counts, mode)` shapes.
 const DP_MAX_CACHED_GRAPHS: usize = 128;
@@ -231,6 +233,9 @@ pub(super) struct DpProbVerifyStream {
     pub row_off: usize,
     pub k_steps: usize,
     pub draft_slot: usize,
+    /// Wave 37C: True for zero-bias point-mass suffix / `SA-16` drafts (`q(d_j) = 1.0`,
+    /// `draft_local_logits = nullptr`) so sharded reject-verify masks only the rejected draft token.
+    pub point_mass_draft: bool,
     pub draft_ids: [u32; crate::dspark_control::DSPARK_MAX_K],
     pub draft_q_probs: [f32; crate::dspark_control::DSPARK_MAX_K],
     pub draft_q_meta: [[f32; 3]; crate::dspark_control::DSPARK_MAX_K],
@@ -254,6 +259,8 @@ pub(crate) struct DpShardedRejectVerifyCmd {
     pub draft_contig_slot: Option<usize>,
     /// Per-stream `draft_slot` inside `dp_prob_draft_local_logits` when `k_steps > 0 && draft_contig_slot.is_none()`.
     pub draft_slots: Vec<usize>,
+    /// Wave 37C: True when all streams in this chunk are point-mass (`SA-16`) drafts (`draft_local_logits = nullptr`).
+    pub point_mass_draft: bool,
     /// Stream-major `[n_streams * k_steps]` draft token IDs.
     pub draft_ids: Vec<u32>,
     /// Stream-major `[n_streams * k_steps]` exact `q(d_j)` probabilities.
@@ -383,7 +390,27 @@ pub(super) fn engram_use_raw_mxfp8(b_global: usize) -> bool {
     let env_on = *ENABLED.get_or_init(|| {
         !std::env::var("SAGE_ENGRAM_RAW_MXFP8").is_ok_and(|v| v == "0" || v == "false")
     });
-    env_on && b_global >= 32
+    env_on && b_global >= 1
+}
+
+/// Wave 37B: Env kill-switch (`SAGE_FUSED_AR_NORM`, default ON) for single-owner TP fused
+/// PCIe P2P AllReduce + optional Masked TopK-Sum + HC-Post + RMSNorm (`B12X` + `vLLM-Moet`).
+#[inline]
+pub(super) fn fused_ar_norm_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("SAGE_FUSED_AR_NORM").is_ok_and(|v| v == "0" || v == "false")
+    })
+}
+
+/// Wave 37B: Env kill-switch (`SAGE_TILED_W2_RS`, default ON) for tile-signaled single-batch
+/// overlapped `W2 -> Ring RS` (`SGLang PR #9660`).
+#[inline]
+pub(super) fn tiled_w2_rs_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("SAGE_TILED_W2_RS").is_ok_and(|v| v == "0" || v == "false")
+    })
 }
 
 #[inline]
@@ -934,18 +961,18 @@ impl Gb300ModelRunner {
                         count_i32(dsp.main_proj.k),
                         aux,
                     );
-                    if let Some(dlayer) = dsp.layers.first() {
-                        let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
-                            dsp.main_x.as_ptr(),
-                            dlayer.wkv.weight.as_ptr(),
-                            dlayer.wkv.scale_swizzled.as_ptr(),
-                            dsp.main_kv_raw.as_ptr().cast_mut(),
-                            b,
-                            count_i32(dlayer.wkv.n),
-                            count_i32(dlayer.wkv.k),
-                            aux,
-                        );
-                    }
+                    let _ = ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_aux(
+                        dsp.main_x_raw.as_ptr(),
+                        dsp.main_norm.as_ptr(),
+                        dsp.main_kv_proj.weight.as_ptr(),
+                        dsp.main_kv_proj.scale_swizzled.as_ptr(),
+                        dsp.main_kv_raw.as_ptr().cast_mut(),
+                        b,
+                        count_i32(dsp.main_kv_proj.n),
+                        count_i32(dsp.main_kv_proj.k),
+                        ds41::RMS_NORM_EPS,
+                        aux,
+                    );
                 }
             }
         }
@@ -1599,6 +1626,120 @@ impl Gb300ModelRunner {
                     ev[3].record(stream)?;
                     ev[4].record(stream)?;
                 }
+            } else if tiled_w2_rs_enabled() && ds41::HIDDEN_SIZE == 5120 {
+                // Wave 37B (`SGLang PR #9660`): Tile-Signaled Single-Batch Overlap (`W2 -> Ring RS`)!
+                // 1. W13+SwiGLU on `stream` (zeroes `dp.sub_out_f32` and writes `group_ws[0] = num_tiles`).
+                check_cuda(
+                    // SAFETY: live device buffers on `stream`; `(a_fp8, a_sf)` populated by `ds_moe_unpack_mxfp8_routes`.
+                    unsafe {
+                        ffi::ds_moe_prefill_mxfp4_w13_prequant(
+                            layer.expert_ptr_table.as_ptr(),
+                            dp.moe_indices.as_ptr(),
+                            dp.moe_weights.as_ptr(),
+                            dp.moe_act.as_ptr().cast_mut(),
+                            dp.sub_out_f32.as_ptr().cast_mut(),
+                            count_i32(b_global),
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                            n_loaded,
+                            d,
+                            count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                            ds41::SWIGLU_LIMIT,
+                            s,
+                        )
+                    },
+                    "dp_moe_prefill_w13_prequant_tiled",
+                )?;
+                // 2. Join `aux_stream` (`shared_w2` / `memset(dp.sub_out)` done!) and hand off to `comm_stream`.
+                self.ev_join_ffn.wait_on(stream)?;
+                if let Some(ev) = moe_prof {
+                    ev[2].record(stream)?;
+                    ev[3].record(stream)?;
+                }
+                dp.ev_w2_slice[0].record(stream)?;
+                dp.ev_w2_slice[0].wait_on(comm_stream)?;
+
+                // 3. Single slice-major W2 launch on `stream` signaling `w2_ctrl[24..31]` as each slice retires,
+                //    concurrently consumed slice-by-slice by 1 tiled Ring RS launch on `comm_stream` (<=16 CTAs)!
+                let _ = use_4slice_gc;
+                let n_slices: i32 = if b_global >= 64 { 8 } else { 4 };
+                // SAFETY: host-side static lookup returning device pointers owned by P2P / MoE subsystems.
+                let (w2_ctrl, group_ws, signals_per_tile) = unsafe {
+                    (
+                        ffi::ds_p2p_get_w2_ctrl_ptr(count_i32(self.ep_rank)),
+                        ffi::ds_moe_get_group_ws_ptr(),
+                        ffi::ds_moe_w2_tiled_signals_per_tile(
+                            count_i32(b_global),
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                            n_loaded,
+                            d,
+                            count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                            n_slices,
+                        ),
+                    )
+                };
+                check_cuda(
+                    // SAFETY: `w2_ctrl` is `local_ctrl[rank]` with `[24..31]` tile counters; `n_slices in {4, 8}` divides `5120`.
+                    unsafe {
+                        ffi::ds_moe_prefill_mxfp4_w2_tiled_signal_prequant(
+                            layer.expert_ptr_table.as_ptr(),
+                            dp.moe_act.as_ptr().cast_mut(),
+                            dp.sub_out_f32.as_ptr().cast_mut(),
+                            w2_ctrl,
+                            count_i32(b_global),
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                            n_loaded,
+                            d,
+                            count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                            n_slices,
+                            s,
+                        )
+                    },
+                    "dp_moe_prefill_w2_tiled_signal",
+                )?;
+                if let Some(ev) = moe_prof {
+                    ev[4].record(stream)?;
+                }
+                check_cuda(
+                    // SAFETY: `signals_per_tile` matches `gridDim.y` of `ds_moe_prefill_mxfp4_w2_tiled_signal_prequant` 100%;
+                    // `blks <= 16` CTAs guarantees >= 172 SMs for W2 so W2->RS can never deadlock.
+                    unsafe {
+                        ffi::ds_p2p_reducescatter_var_ring_tiled_add_f32_to_bf16(
+                            count_i32(self.ep_rank),
+                            dp.sub_out.as_ptr().cast_mut(),
+                            dp.sub_out_f32.as_ptr().cast_mut(),
+                            self.scratch.sub_out.as_ptr().cast_mut(),
+                            rank_counts.as_ptr(),
+                            group_ws,
+                            d,
+                            n_slices,
+                            signals_per_tile,
+                            0,
+                            comm_stream.raw(),
+                        )
+                    },
+                    "dp_p2p_reducescatter_ring_tiled",
+                )?;
+                dp.ev_rs_done.record(comm_stream)?;
+                dp.ev_rs_done.wait_on(stream)?;
+                if local_shared_overlap_ran && local_b > 0 {
+                    check_cuda(
+                        // SAFETY: adds local full `SharedExpert` output (`scratch.h_norm`) into
+                        // reduced routed FFN (`scratch.sub_out`) for this rank's `local_b` rows.
+                        unsafe {
+                            ffi::ds_bf16_add_inplace(
+                                self.scratch.sub_out.as_ptr().cast_mut(),
+                                self.scratch.h_norm.as_ptr(),
+                                count_i32(local_b * ds41::HIDDEN_SIZE),
+                                s,
+                            )
+                        },
+                        "dp_add_local_shared_out_tiled",
+                    )?;
+                }
+                if let Some(ev) = moe_prof {
+                    ev[5].record(stream)?;
+                }
+                return Ok(());
             } else if b_global >= 128 && ds41::HIDDEN_SIZE == 5120 {
                 check_cuda(
                     // SAFETY: live device buffers on `stream`; `(a_fp8, a_sf)` populated by `ds_moe_unpack_mxfp8_routes`.
@@ -2789,10 +2930,16 @@ impl Gb300ModelRunner {
     /// Wave 23B: Zero-AG, 1-shot-AR MoE stage for single-owner `TP=N` mode (`1 <= b_global <= 8`).
     /// `self.scratch.h_norm` is already bit-identical on all ranks and `act_fp8_aux/act_sf_aux` is
     /// pre-quantized by `tp_hc_post_attn_pre_ffn_norm` (`out_extra=4`) when `b_global >= 2`!
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-owner TP MoE optionally fuses AR + masked TopK-sum + HC-Post + next/final RMSNorm"
+    )]
     fn record_layer_moe_single_owner_tp(
         &self,
         lid: usize,
         b_global: usize,
+        is_last: bool,
+        fused_ar_norm: bool,
         stream: &CudaStream,
         aux_stream: &CudaStream,
     ) -> Result<()> {
@@ -2952,8 +3099,15 @@ impl Gb300ModelRunner {
             },
             "tp_moe_gate_topk",
         )?;
+        let sub_out_f32_ptr = if fused_ar_norm {
+            std::ptr::null_mut()
+        } else {
+            dp.sub_out_f32.as_ptr().cast_mut()
+        };
         check_cuda(
-            // SAFETY: live device buffers; PDL + fused `sub_out_f32` zeroing active for `m in 2..=8`.
+            // SAFETY: when `fused_ar_norm`, `sub_out_f32 = null` enables zero-atomic `direct_partials`
+            // Swap-AB (`b=2..16`) and skips `moe_w2_m1_reduce` (`b=1`), writing `[b*topk, 5120]` F32
+            // directly into `self.scratch.moe_w2_partial_f32`!
             unsafe {
                 ffi::ds_moe_grouped_mxfp4_forward(
                     self.scratch.h_norm.as_ptr(),
@@ -2961,7 +3115,7 @@ impl Gb300ModelRunner {
                     dp.moe_indices.as_ptr(),
                     dp.moe_weights.as_ptr(),
                     dp.moe_act.as_ptr().cast_mut(),
-                    dp.sub_out_f32.as_ptr().cast_mut(),
+                    sub_out_f32_ptr,
                     self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                     self.scratch.moe_group_ws.as_ptr().cast_mut(),
                     std::ptr::null_mut(),
@@ -2977,22 +3131,71 @@ impl Gb300ModelRunner {
             "tp_moe_routed_mxfp4",
         )?;
 
-        // Wait for `hc_ffn_mixes_aux + shared_w13 + swiglu + shared_w2`, then 1-shot BF16 AllReduce!
+        // Wait for `hc_ffn_mixes_aux + shared_w13 + swiglu + shared_w2`, then execute AR (+ fused epilogue)!
         self.ev_join_ffn.wait_on(stream)?;
-        check_cuda(
-            // SAFETY: deterministic rank-order 1-shot (b<=6) / Ring (b=7,8) AR -> bit-identical `scratch.sub_out`!
-            unsafe {
-                ffi::ds_p2p_allreduce_add_f32_to_bf16(
-                    count_i32(self.ep_rank),
-                    dp.sub_out.as_ptr(),
-                    dp.sub_out_f32.as_ptr(),
-                    self.scratch.sub_out.as_ptr().cast_mut(),
-                    count_i32(b_global * ds41::HIDDEN_SIZE),
-                    s,
+        if fused_ar_norm {
+            let fuse_next_attn = !(is_last || self.layers[lid + 1].engram.is_some());
+            let (out_extra, next_pre_mix, norm_weight, out_norm) = if is_last {
+                (
+                    0,
+                    self.scratch.pre_mix.as_ptr(),
+                    self.final_norm.as_ptr(),
+                    dp.h_norm_global.as_ptr().cast_mut(),
                 )
-            },
-            "tp_moe_p2p_allreduce",
-        )?;
+            } else if fuse_next_attn {
+                (
+                    2,
+                    self.scratch.pre_mix.as_ptr(),
+                    self.layers[lid + 1].attn_norm.as_ptr(),
+                    self.scratch.h_norm.as_ptr().cast_mut(),
+                )
+            } else {
+                // Next layer has Engram (L0 -> L1, L13 -> L14): skip pre-attn RMSNorm (`out_extra = -1`).
+                (-1, std::ptr::null(), std::ptr::null(), std::ptr::null_mut())
+            };
+            check_cuda(
+                // SAFETY: Wave 37B fused masked TopK-Sum (`src_mode=2`) + PCIe AR + HC-Post + RMSNorm!
+                unsafe {
+                    ffi::ds_p2p_allreduce_hc_post_norm_5120_bf16(
+                        count_i32(self.ep_rank),
+                        dp.sub_out.as_ptr(),
+                        self.scratch.moe_w2_partial_f32.as_ptr(),
+                        layer.expert_ptr_table.as_ptr(),
+                        dp.moe_indices.as_ptr(),
+                        count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                        n_loaded,
+                        2,
+                        self.scratch.h_hc_alt.as_ptr(),
+                        self.scratch.post_mix.as_ptr(),
+                        self.scratch.comb_mix.as_ptr(),
+                        self.scratch.h_hc.as_ptr().cast_mut(),
+                        next_pre_mix,
+                        norm_weight,
+                        out_norm,
+                        count_i32(b_global),
+                        out_extra,
+                        ds41::RMS_NORM_EPS,
+                        s,
+                    )
+                },
+                "tp_moe_p2p_allreduce_hc_post_norm",
+            )?;
+        } else {
+            check_cuda(
+                // SAFETY: deterministic rank-order 1-shot (b<=6) / Ring (b=7,8) AR -> bit-identical `scratch.sub_out`!
+                unsafe {
+                    ffi::ds_p2p_allreduce_add_f32_to_bf16(
+                        count_i32(self.ep_rank),
+                        dp.sub_out.as_ptr(),
+                        dp.sub_out_f32.as_ptr(),
+                        self.scratch.sub_out.as_ptr().cast_mut(),
+                        count_i32(b_global * ds41::HIDDEN_SIZE),
+                        s,
+                    )
+                },
+                "tp_moe_p2p_allreduce",
+            )?;
+        }
         Ok(())
     }
 
@@ -3085,11 +3288,13 @@ impl Gb300ModelRunner {
         let allow_dspark_seed = skip_lm_head || (local_b <= 1024 && b_global <= 4096);
         let engram_raw_cap_rows = engram_use_raw_mxfp8(b_global).then_some(b_global);
         if let Some(owner_rank) = single_owner_tp {
-            // Wave 23B: `C=1` Single-Owner `TP=N` Replicated-Weight Attention + Replicated `h_hc`
-            // + 1-Shot Direct P2P AllReduce (ZERO MoE AG, ZERO Final Norm AG, 100% CUDA-Graph safe!).
+            // Wave 23B / Wave 37B: `C=1` Single-Owner `TP=N` Replicated-Weight Attention + Replicated `h_hc`
+            // + Fused PCIe AR + Masked TopK-Sum + HC-Post + RMSNorm (ZERO MoE AG, ZERO Final Norm AG, 100% CUDA-Graph safe!).
             let is_owner = self.ep_rank == owner_rank;
+            let use_fused_ar = fused_ar_norm_enabled() && b_global <= 16 && self.ep_size >= 2;
             for lid in 0..active_layers {
-                self.record_layer_attn_single_owner_tp(
+                let is_last = lid + 1 == active_layers;
+                self.record_layer_attn_single_owner_tp_ex(
                     lid,
                     b_global,
                     owner_rank,
@@ -3097,24 +3302,38 @@ impl Gb300ModelRunner {
                     eff_max_ctx,
                     stream,
                     aux_st,
+                    engram_raw_cap_rows,
                 )?;
-                self.record_layer_moe_single_owner_tp(lid, b_global, stream, aux_st)?;
-                let is_last = lid + 1 == active_layers;
-                let norm_dst = if is_last {
-                    Some(dp.h_norm_global.as_ptr().cast_mut())
-                } else {
-                    None
-                };
-                dspark_seed_inflight |= self.record_layer_post_moe_local_dp_slice_out(
+                self.record_layer_moe_single_owner_tp(
                     lid,
-                    0,
                     b_global,
-                    true,
-                    is_owner && allow_dspark_seed,
-                    norm_dst,
+                    is_last,
+                    use_fused_ar,
                     stream,
                     aux_st,
                 )?;
+                if use_fused_ar {
+                    if is_last && is_owner && allow_dspark_seed {
+                        dspark_seed_inflight |=
+                            self.record_dspark_seed_overlap_aux(b_global, stream, aux_st)?;
+                    }
+                } else {
+                    let norm_dst = if is_last {
+                        Some(dp.h_norm_global.as_ptr().cast_mut())
+                    } else {
+                        None
+                    };
+                    dspark_seed_inflight |= self.record_layer_post_moe_local_dp_slice_out(
+                        lid,
+                        0,
+                        b_global,
+                        true,
+                        is_owner && allow_dspark_seed,
+                        norm_dst,
+                        stream,
+                        aux_st,
+                    )?;
+                }
             }
         } else if use_attn_ag {
             // Wave 21A / 23A: 2-Half Full-Attention Overlap (`AG_0 || Attn_H1`) with 1.0x full-batch
@@ -5436,7 +5655,11 @@ impl Gb300ModelRunner {
             .max_global_b
             .min(DP_LM_HEAD_CHUNK);
 
-        let mut by_k: [Vec<(&DpProbVerifyStream, usize)>; MAX_K + 1] =
+        // Separate DSpark streams (with `draft_local_logits`) from point-mass (`SA-16`) streams
+        // (`draft_local_logits = nullptr`) so mixed batches never share a single `draft_local_logits` pointer.
+        let mut by_k_dspark: [Vec<(&DpProbVerifyStream, usize)>; MAX_K + 1] =
+            std::array::from_fn(|_| Vec::new());
+        let mut by_k_pm: [Vec<(&DpProbVerifyStream, usize)>; MAX_K + 1] =
             std::array::from_fn(|_| Vec::new());
         for st in verify_streams {
             ensure!(
@@ -5461,9 +5684,14 @@ impl Gb300ModelRunner {
                     st.stream_idx
                 );
             }
-            by_k[st.k_steps].push((st, base_packed));
+            if st.point_mass_draft && st.k_steps > 0 {
+                by_k_pm[st.k_steps].push((st, base_packed));
+            } else {
+                by_k_dspark[st.k_steps].push((st, base_packed));
+            }
         }
 
+        for (is_pm, by_k) in [(false, &mut by_k_dspark), (true, &mut by_k_pm)] {
         for k_steps in (0..=MAX_K).rev() {
             let grp = &mut by_k[k_steps];
             if grp.is_empty() {
@@ -5474,12 +5702,13 @@ impl Gb300ModelRunner {
             let mut off = 0usize;
             while off < grp.len() {
                 // First determine whether the remaining slice (or largest contiguous prefix) has
-                // direct zero-copy draft logits (`k_steps == 0` or `k_steps == draft_block_size` with contiguous slots).
+                // direct zero-copy draft logits (`k_steps == 0`, `is_pm`, or `k_steps == draft_block_size` with contiguous slots).
                 let max_direct = (local_logits_cap_rows / stride_t)
                     .min(super::DSPARK_MAX_DP_PROB_BATCH_STREAMS)
                     .max(1);
                 let direct_end = (off + max_direct).min(grp.len());
                 let direct_draft_ok = k_steps == 0
+                    || is_pm
                     || (k_steps == draft_block_size
                         && grp[off..direct_end]
                             .iter()
@@ -5510,7 +5739,7 @@ impl Gb300ModelRunner {
                     slice.iter().map(|&(_, tr)| tr).collect()
                 };
 
-                let draft_contig_slot = if k_steps == 0 {
+                let draft_contig_slot = if k_steps == 0 || is_pm {
                     None
                 } else if k_steps == draft_block_size
                     && slice
@@ -5522,7 +5751,7 @@ impl Gb300ModelRunner {
                 } else {
                     None
                 };
-                let draft_slots = if k_steps == 0 || draft_contig_slot.is_some() {
+                let draft_slots = if k_steps == 0 || is_pm || draft_contig_slot.is_some() {
                     Vec::new()
                 } else {
                     slice.iter().map(|&(st, _)| st.draft_slot).collect()
@@ -5540,7 +5769,7 @@ impl Gb300ModelRunner {
                 } else {
                     Vec::new()
                 };
-                let mut draft_q_meta_3f = if chunk_has_top_p && k_steps > 0 {
+                let mut draft_q_meta_3f = if chunk_has_top_p && k_steps > 0 && !is_pm {
                     Vec::with_capacity(chunk_s * k_steps * 3)
                 } else {
                     Vec::new()
@@ -5550,7 +5779,7 @@ impl Gb300ModelRunner {
                     if k_steps > 0 {
                         draft_ids.extend_from_slice(&st.draft_ids[..k_steps]);
                         draft_q_probs.extend_from_slice(&st.draft_q_probs[..k_steps]);
-                        if chunk_has_top_p {
+                        if chunk_has_top_p && !is_pm {
                             for j in 0..k_steps {
                                 draft_q_meta_3f.extend_from_slice(&st.draft_q_meta[j]);
                             }
@@ -5571,6 +5800,7 @@ impl Gb300ModelRunner {
                     target_row_offs,
                     draft_contig_slot,
                     draft_slots,
+                    point_mass_draft: is_pm,
                     draft_ids,
                     draft_q_probs,
                     has_top_p: chunk_has_top_p,
@@ -5601,6 +5831,7 @@ impl Gb300ModelRunner {
                 }
                 off += chunk_s;
             }
+        }
         }
         Ok(results)
     }
@@ -5713,9 +5944,9 @@ impl Gb300ModelRunner {
             .context("dp_scratch not allocated for sharded reject verify")?;
         let dsp = self.dspark.as_ref().context("dspark not loaded")?;
 
-        // 3. Draft local logits pointer (null if `k_steps == 0`, zero-copy if contiguous at `k_steps == draft_block`,
-        //    else D2D compact into `dp.local_logits[n_target_rows..n_target_rows + n_streams * k_steps]`).
-        let draft_logits_ptr = if k_steps == 0 {
+        // 3. Draft local logits pointer (null if `k_steps == 0` or `point_mass_draft` (`SA-16`),
+        //    zero-copy if contiguous at `k_steps == draft_block`, else D2D compact into `dp.local_logits` tail).
+        let draft_logits_ptr = if k_steps == 0 || cmd.point_mass_draft {
             std::ptr::null()
         } else {
             let draft_buf = dsp

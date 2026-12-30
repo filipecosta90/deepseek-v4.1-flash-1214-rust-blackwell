@@ -1907,9 +1907,8 @@ impl Gb300ModelRunner {
     ///   via contention-free daisy-chain `ds_p2p_gather_q_bf16` hidden behind indexer on 8 layers).
     /// - `owner_rank` runs MLA -> MXFP8 directly into `act_fp8/act_sf`, then 1-hop `ds_p2p_scatter_mla_mxfp8`
     ///   pushes only each peer's rotated `o_groups` slice (`49.5 KiB/peer` at `b=6, N=4`).
-    /// - All ranks compute `1/N` of `wo_a` + `1/N` K-slice of `wo_b` -> bit-identical 1-shot
-    ///   `ds_p2p_allreduce_bf16` -> fused `hc_post_attn + ffn_norm` (`out_extra=4` -> `act_fp8_aux/sf_aux`)
-    ///   + `hc_ffn_mixes_aux`!
+    /// - All ranks compute `1/N` of `wo_a` + `1/N` K-slice of `wo_b` -> fused PCIe AR + HC-Post +
+    ///   `ffn_norm` (`out_extra=4` -> `act_fp8_aux/sf_aux`) + `hc_ffn_mixes_aux`!
     #[expect(
         clippy::too_many_arguments,
         reason = "single-owner TP attention orchestration mirrors record_layer_attn_inner_slice"
@@ -1918,7 +1917,7 @@ impl Gb300ModelRunner {
         clippy::too_many_lines,
         reason = "linear stream-ordered CUDA sequence preserving exact cross-rank P2P synchronization"
     )]
-    pub(super) fn record_layer_attn_single_owner_tp(
+    pub(super) fn record_layer_attn_single_owner_tp_ex(
         &self,
         lid: usize,
         b: usize,
@@ -1927,6 +1926,7 @@ impl Gb300ModelRunner {
         eff_max_ctx: usize,
         stream: &CudaStream,
         aux_stream: &CudaStream,
+        engram_raw_cap_rows: Option<usize>,
     ) -> Result<()> {
         if b == 0 {
             return Ok(());
@@ -1983,52 +1983,66 @@ impl Gb300ModelRunner {
 
         // 0a. Replicated Engram gating at Layers 1 & 14 on all ranks (reads Rank 0's shared UVA rows 0..b).
         if let Some(ref eng) = layer.engram {
-            if self.has_engram_wait() {
+            if let Some(raw_cap_rows) = engram_raw_cap_rows {
+                let (a_fp8_raw, a_sf_raw) =
+                    self.engram_raw_mxfp8_ptrs_at(eng.layer_hash_idx, raw_cap_rows, 0);
+                self.record_engram_raw_mxfp8(
+                    eng,
+                    h_a,
+                    a_fp8_raw,
+                    a_sf_raw,
+                    b,
+                    false,
+                    stream,
+                )?;
+            } else {
+                if self.has_engram_wait() {
+                    check_cuda(
+                        // SAFETY: waits on Rank 0's portable pinned epoch flag cell.
+                        unsafe {
+                            ffi::ds_wait_uva_flag_u32(
+                                self.engram_ready_ptr(eng.layer_hash_idx),
+                                self.engram_expected_ptr(),
+                                s,
+                            )
+                        },
+                        "tp_engram_wait_uva_flag",
+                    )?;
+                }
                 check_cuda(
-                    // SAFETY: waits on Rank 0's portable pinned epoch flag cell.
+                    // SAFETY: `engram_emb_ptr_at(idx, 0)` holds all `b` tokens in rank-packed order.
                     unsafe {
-                        ffi::ds_wait_uva_flag_u32(
-                            self.engram_ready_ptr(eng.layer_hash_idx),
-                            self.engram_expected_ptr(),
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                            self.engram_emb_ptr_at(eng.layer_hash_idx, 0),
+                            eng.wkv.weight.as_ptr(),
+                            eng.wkv.scale_swizzled.as_ptr(),
+                            self.scratch.engram_kv_proj.as_ptr().cast_mut(),
+                            count_i32(b),
+                            count_i32(eng.wkv.n),
+                            count_i32(eng.wkv.k),
                             s,
                         )
                     },
-                    "tp_engram_wait_uva_flag",
+                    "tp_engram_wkv",
+                )?;
+                check_cuda(
+                    // SAFETY: live device buffers sized for `b`.
+                    unsafe {
+                        ffi::ds_engram_gate_bf16(
+                            h_a,
+                            self.scratch.engram_kv_proj.as_ptr(),
+                            eng.q_weight.as_ptr(),
+                            eng.k_weight.as_ptr(),
+                            count_i32(b),
+                            d,
+                            hc,
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    },
+                    "tp_engram_gate",
                 )?;
             }
-            check_cuda(
-                // SAFETY: `engram_emb_ptr_at(idx, 0)` holds all `b` tokens in rank-packed order.
-                unsafe {
-                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                        self.engram_emb_ptr_at(eng.layer_hash_idx, 0),
-                        eng.wkv.weight.as_ptr(),
-                        eng.wkv.scale_swizzled.as_ptr(),
-                        self.scratch.engram_kv_proj.as_ptr().cast_mut(),
-                        count_i32(b),
-                        count_i32(eng.wkv.n),
-                        count_i32(eng.wkv.k),
-                        s,
-                    )
-                },
-                "tp_engram_wkv",
-            )?;
-            check_cuda(
-                // SAFETY: live device buffers sized for `b`.
-                unsafe {
-                    ffi::ds_engram_gate_bf16(
-                        h_a,
-                        self.scratch.engram_kv_proj.as_ptr(),
-                        eng.q_weight.as_ptr(),
-                        eng.k_weight.as_ptr(),
-                        count_i32(b),
-                        d,
-                        hc,
-                        ds41::RMS_NORM_EPS,
-                        s,
-                    )
-                },
-                "tp_engram_gate",
-            )?;
         }
 
         // 0b. Extract DSpark target hidden on `owner_rank` ONLY (Layers 37..=39).
@@ -2783,47 +2797,78 @@ impl Gb300ModelRunner {
             "tp_wo_b_kslice",
         )?;
 
-        // 4. Bit-identical 1-shot (b<=6) / Ring (b=7,8) BF16 AllReduce of `sub_out` across all N ranks!
-        check_cuda(
-            // SAFETY: in-place safe for both 1-shot and Ring kernels; produces identical BF16 on every rank.
-            unsafe {
-                ffi::ds_p2p_allreduce_bf16(
-                    count_i32(self.ep_rank),
-                    sub_out_p,
-                    sub_out_p,
-                    count_i32(b * ds41::HIDDEN_SIZE),
-                    s,
-                )
-            },
-            "tp_attn_p2p_allreduce",
-        )?;
-
-        // 5. Join `hc_attn_mixes_aux` -> fused `hc_post_attn + ffn_norm` (`out_extra=4` -> `act_fp8_aux/sf_aux`!)
-        //    -> fork `aux_stream` for `hc_ffn_mixes_aux` (followed immediately by `shared_w13_prequant_aux`!).
-        self.ev_join_attn.wait_on(stream)?;
-        check_cuda(
-            // SAFETY: live device buffers; `out_extra=4` writes prequant MXFP8 into `aux` buffers for `shared_w13`.
-            unsafe {
-                ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
-                    sub_out_p,
-                    std::ptr::null_mut(),
-                    h_a,
-                    post_mix_p,
-                    comb_mix_p,
-                    h_b,
-                    pm_b,
-                    layer.ffn_norm.as_ptr(),
-                    h_norm_p,
-                    count_i32(b),
-                    0,
-                    0,
-                    if b >= 2 { 4 } else { 0 },
-                    ds41::RMS_NORM_EPS,
-                    s,
-                )
-            },
-            "tp_hc_post_attn_pre_ffn_norm",
-        )?;
+        // 4-5. Wave 37B: Fused PCIe P2P AllReduce + HC-Post + FFN RMSNorm (+ MXFP8 aux prequant)!
+        //      Wait `ev_join_attn` BEFORE AR so `pm_b / post_mix / comb_mix` are ready in registers.
+        if super::dp_attn::fused_ar_norm_enabled() && b <= 16 && self.ep_size >= 2 {
+            self.ev_join_attn.wait_on(stream)?;
+            check_cuda(
+                // SAFETY: live device buffers; 1-CTA (b=1) or 2-hop RHD (b=2..16) register-resident
+                // AR + HC-Post + FFN RMSNorm (`out_extra=4` writes prequant MXFP8 into `aux` buffers).
+                unsafe {
+                    ffi::ds_p2p_allreduce_hc_post_norm_5120_bf16(
+                        count_i32(self.ep_rank),
+                        sub_out_p,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                        0,
+                        0,
+                        h_a,
+                        post_mix_p,
+                        comb_mix_p,
+                        h_b,
+                        pm_b,
+                        layer.ffn_norm.as_ptr(),
+                        h_norm_p,
+                        count_i32(b),
+                        if b >= 2 { 4 } else { 0 },
+                        ds41::RMS_NORM_EPS,
+                        s,
+                    )
+                },
+                "tp_attn_p2p_allreduce_hc_post_norm",
+            )?;
+        } else {
+            // Unfused fallback (`SAGE_FUSED_AR_NORM=0`): 1-shot/Ring BF16 AR + fused HC-post/RMSNorm.
+            check_cuda(
+                // SAFETY: in-place safe for both 1-shot and Ring kernels; produces identical BF16 on every rank.
+                unsafe {
+                    ffi::ds_p2p_allreduce_bf16(
+                        count_i32(self.ep_rank),
+                        sub_out_p,
+                        sub_out_p,
+                        count_i32(b * ds41::HIDDEN_SIZE),
+                        s,
+                    )
+                },
+                "tp_attn_p2p_allreduce",
+            )?;
+            self.ev_join_attn.wait_on(stream)?;
+            check_cuda(
+                // SAFETY: live device buffers; `out_extra=4` writes prequant MXFP8 into `aux` buffers for `shared_w13`.
+                unsafe {
+                    ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                        sub_out_p,
+                        std::ptr::null_mut(),
+                        h_a,
+                        post_mix_p,
+                        comb_mix_p,
+                        h_b,
+                        pm_b,
+                        layer.ffn_norm.as_ptr(),
+                        h_norm_p,
+                        count_i32(b),
+                        0,
+                        0,
+                        if b >= 2 { 4 } else { 0 },
+                        ds41::RMS_NORM_EPS,
+                        s,
+                    )
+                },
+                "tp_hc_post_attn_pre_ffn_norm",
+            )?;
+        }
         self.ev_fork_ffn.record(stream)?;
         self.ev_fork_ffn.wait_on(aux_stream)?;
         check_cuda(
@@ -2982,101 +3027,93 @@ impl Gb300ModelRunner {
                 "dp_hc_post_ffn",
             )?;
         }
-        if is_last
-            && real_kv
-            && seed_dspark
-            && super::batch_size_overlaps_dspark_seed(b_local)
-            && let Some(ref dsp) = self.dspark
-        {
-            let aux = aux_stream.raw();
-            self.ev_fork_shared.record(stream)?;
-            self.ev_fork_shared.wait_on(aux_stream)?;
-            check_cuda(
-                unsafe {
-                    ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
-                        dsp.main_hidden.as_ptr(),
-                        dsp.main_proj.weight.as_ptr(),
-                        dsp.main_proj.scale_swizzled.as_ptr(),
-                        dsp.main_x_raw.as_ptr().cast_mut(),
-                        count_i32(b_local),
-                        count_i32(dsp.main_proj.n),
-                        count_i32(dsp.main_proj.k),
-                        aux,
-                    )
-                },
-                "dp_dspark_main_proj_aux",
-            )?;
-            check_cuda(
-                unsafe {
-                    ffi::ds_rmsnorm_bf16(
-                        dsp.main_x_raw.as_ptr(),
-                        dsp.main_norm.as_ptr(),
-                        dsp.main_x.as_ptr().cast_mut(),
-                        count_i32(b_local),
-                        d,
-                        ds41::RMS_NORM_EPS,
-                        aux,
-                    )
-                },
-                "dp_dspark_main_norm_aux",
-            )?;
-            for (m_lid, dlayer) in dsp.layers.iter().enumerate() {
-                let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * super::WIN_KV_BYTES;
-                check_cuda(
-                    unsafe {
-                        if m_lid == 0 {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
-                                dsp.main_x.as_ptr(),
-                                dlayer.wkv.weight.as_ptr(),
-                                dlayer.wkv.scale_swizzled.as_ptr(),
-                                dsp.main_kv_raw.as_ptr().cast_mut(),
-                                count_i32(b_local),
-                                count_i32(dlayer.wkv.n),
-                                count_i32(dlayer.wkv.k),
-                                aux,
-                            )
-                        } else {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-                                dlayer.wkv.weight.as_ptr(),
-                                dlayer.wkv.scale_swizzled.as_ptr(),
-                                dsp.main_kv_raw.as_ptr().cast_mut(),
-                                count_i32(b_local),
-                                count_i32(dlayer.wkv.n),
-                                count_i32(dlayer.wkv.k),
-                                aux,
-                            )
-                        }
-                    },
-                    "dp_dspark_seed_wkv_aux",
-                )?;
-                check_cuda(
-                    unsafe {
-                        ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
-                            dsp.main_kv_raw.as_ptr(),
-                            count_i32(ds41::HEAD_DIM),
-                            dlayer.kv_norm.as_ptr(),
-                            self.rope_cos_sin_sw.as_ptr(),
-                            self.scratch.d_pos_ids.as_ptr(),
-                            self.scratch.d_seq_slots.as_ptr(),
-                            dsp.window_kv.as_ptr().cast_mut().add(win_off),
-                            count_i32(WINDOW_RING_CAP),
-                            count_i32(b_local),
-                            count_i32(ds41::HEAD_DIM),
-                            count_i32(ds41::QK_ROPE_HEAD_DIM),
-                            ds41::RMS_NORM_EPS,
-                            aux,
-                        )
-                    },
-                    "dp_dspark_seed_kv_scatter_aux",
-                )?;
-            }
-            // Record completion on `aux_stream`; caller (`record_dp_full_step`) joins AFTER
-            // `dp_p2p_allgather_final_norm` + `dp_lm_head_sharded` so DSpark KV seeding overlaps
-            // 100% in parallel with LM head instead of stalling `main_stream`!
-            self.ev_join_ffn.record(aux_stream)?;
-            return Ok(true);
+        if is_last && real_kv && seed_dspark {
+            return self.record_dspark_seed_overlap_aux(b_local, stream, aux_stream);
         }
         Ok(false)
+    }
+
+    /// Wave 37B (`DeepInfer`): Merged 3-layer `DSpark` KV seeding on `aux_stream` behind Layer-39
+    /// `lm_head`: 1× `main_proj` + 1× fused `RMSNorm + main_kv_proj[1536, 5120]` + 1× multi-layer
+    /// `ds_kv_norm_rope_scatter_multi_layer_mxfp8` (3 launches total instead of 8!).
+    ///
+    /// Records `self.ev_join_ffn` on `aux_stream` when launched and returns `Ok(true)`.
+    pub(super) fn record_dspark_seed_overlap_aux(
+        &self,
+        b_local: usize,
+        stream: &CudaStream,
+        aux_stream: &CudaStream,
+    ) -> Result<bool> {
+        if !super::batch_size_overlaps_dspark_seed(b_local) {
+            return Ok(false);
+        }
+        let Some(ref dsp) = self.dspark else {
+            return Ok(false);
+        };
+        let aux = aux_stream.raw();
+        let layer_stride_bytes = self.scratch.max_batch * WINDOW_RING_CAP * super::WIN_KV_BYTES;
+        self.ev_fork_shared.record(stream)?;
+        self.ev_fork_shared.wait_on(aux_stream)?;
+        check_cuda(
+            // SAFETY: `dsp.main_hidden` and `dsp.main_x_raw` are live device buffers sized for `b_local`.
+            unsafe {
+                ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
+                    dsp.main_hidden.as_ptr(),
+                    dsp.main_proj.weight.as_ptr(),
+                    dsp.main_proj.scale_swizzled.as_ptr(),
+                    dsp.main_x_raw.as_ptr().cast_mut(),
+                    count_i32(b_local),
+                    count_i32(dsp.main_proj.n),
+                    count_i32(dsp.main_proj.k),
+                    aux,
+                )
+            },
+            "dp_dspark_main_proj_aux",
+        )?;
+        check_cuda(
+            // SAFETY: fused `RMSNorm(main_x_raw, main_norm)` + merged 3-layer `main_kv_proj[1536, 5120]` -> `main_kv_raw[b_local, 1536]`.
+            unsafe {
+                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_aux(
+                    dsp.main_x_raw.as_ptr(),
+                    dsp.main_norm.as_ptr(),
+                    dsp.main_kv_proj.weight.as_ptr(),
+                    dsp.main_kv_proj.scale_swizzled.as_ptr(),
+                    dsp.main_kv_raw.as_ptr().cast_mut(),
+                    count_i32(b_local),
+                    count_i32(dsp.main_kv_proj.n),
+                    count_i32(dsp.main_kv_proj.k),
+                    ds41::RMS_NORM_EPS,
+                    aux,
+                )
+            },
+            "dp_dspark_main_kv_proj_aux",
+        )?;
+        check_cuda(
+            // SAFETY: 1-launch 3-layer MXFP8 KV norm + RoPE + scatter across all `NUM_MTP_LAYERS`.
+            unsafe {
+                ffi::ds_kv_norm_rope_scatter_multi_layer_mxfp8(
+                    dsp.main_kv_raw.as_ptr(),
+                    dsp.main_kv_norm.as_ptr(),
+                    self.rope_cos_sin_sw.as_ptr(),
+                    self.scratch.d_pos_ids.as_ptr(),
+                    self.scratch.d_seq_slots.as_ptr(),
+                    dsp.window_kv.as_ptr().cast_mut(),
+                    layer_stride_bytes,
+                    count_i32(ds41::NUM_MTP_LAYERS),
+                    count_i32(WINDOW_RING_CAP),
+                    count_i32(b_local),
+                    count_i32(ds41::HEAD_DIM),
+                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                    ds41::RMS_NORM_EPS,
+                    aux,
+                )
+            },
+            "dp_dspark_seed_kv_scatter_multi_aux",
+        )?;
+        // Record completion on `aux_stream`; caller joins AFTER Layer-39 `lm_head` so DSpark KV
+        // seeding overlaps 100% in parallel with LM head instead of stalling `main_stream`!
+        self.ev_join_ffn.record(aux_stream)?;
+        Ok(true)
     }
 
     /// Record the post-MoE portion of layer `lid` (cross-layer fused `hc_post` + `next_attn_norm` / `final_norm`!).
@@ -3217,101 +3254,7 @@ impl Gb300ModelRunner {
             let overlap_dspark_seed =
                 real_kv && self.dspark.is_some() && super::batch_size_overlaps_dspark_seed(b);
             if overlap_dspark_seed {
-                let dsp = self.dspark.as_ref().expect("dspark checked loaded above");                let aux = self.aux_stream.raw();
-                self.ev_fork_shared.record(stream)?;
-                self.ev_fork_shared.wait_on(&self.aux_stream)?;
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
-                            dsp.main_hidden.as_ptr(),
-                            dsp.main_proj.weight.as_ptr(),
-                            dsp.main_proj.scale_swizzled.as_ptr(),
-                            dsp.main_x_raw.as_ptr().cast_mut(),
-                            count_i32(b),
-                            count_i32(dsp.main_proj.n),
-                            count_i32(dsp.main_proj.k),
-                            aux,
-                        )
-                    },
-                    "dspark_main_proj_aux",
-                )?;
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_rmsnorm_bf16(
-                            dsp.main_x_raw.as_ptr(),
-                            dsp.main_norm.as_ptr(),
-                            dsp.main_x.as_ptr().cast_mut(),
-                            count_i32(b),
-                            d,
-                            ds41::RMS_NORM_EPS,
-                            aux,
-                        )
-                    },
-                    "dspark_main_norm_aux",
-                )?;
-                for (m_lid, dlayer) in dsp.layers.iter().enumerate() {
-                    let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * super::WIN_KV_BYTES;
-                    check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "the two GEMM launchers of this pair share one argument stagere and stay in one block so their stream order is visible"
-                        )]
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            if m_lid == 0 {
-                                ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
-                                    dsp.main_x.as_ptr(),
-                                    dlayer.wkv.weight.as_ptr(),
-                                    dlayer.wkv.scale_swizzled.as_ptr(),
-                                    dsp.main_kv_raw.as_ptr().cast_mut(),
-                                    count_i32(b),
-                                    count_i32(dlayer.wkv.n),
-                                    count_i32(dlayer.wkv.k),
-                                    aux,
-                                )
-                            } else {
-                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-                                    dlayer.wkv.weight.as_ptr(),
-                                    dlayer.wkv.scale_swizzled.as_ptr(),
-                                    dsp.main_kv_raw.as_ptr().cast_mut(),
-                                    count_i32(b),
-                                    count_i32(dlayer.wkv.n),
-                                    count_i32(dlayer.wkv.k),
-                                    aux,
-                                )
-                            }
-                        },
-                        "dspark_seed_wkv_aux",
-                    )?;
-                    check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                        )]
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
-                                dsp.main_kv_raw.as_ptr(),
-                                count_i32(ds41::HEAD_DIM),
-                                dlayer.kv_norm.as_ptr(),
-                                self.rope_cos_sin_sw.as_ptr(),
-                                self.scratch.d_pos_ids.as_ptr(),
-                                self.scratch.d_seq_slots.as_ptr(),
-                                dsp.window_kv.as_ptr().cast_mut().add(win_off),
-                                count_i32(WINDOW_RING_CAP),
-                                count_i32(b),
-                                count_i32(ds41::HEAD_DIM),
-                                count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                ds41::RMS_NORM_EPS,
-                                aux,
-                            )
-                        },
-                        "dspark_seed_kv_scatter_aux",
-                    )?;
-                }
-                self.ev_join_ffn.record(&self.aux_stream)?;
+                let _ = self.record_dspark_seed_overlap_aux(b, stream, &self.aux_stream)?;
             }
             if let Some(ref head) = self.head_weight {
                 if self.ep_size > 1

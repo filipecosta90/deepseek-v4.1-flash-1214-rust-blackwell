@@ -894,15 +894,25 @@ pub struct PrefillArenaIndices {
 /// - `7`: `MoE` router (`gate_logits`)
 /// - `8`: Routed `MoE` W13+W2 partials (`moe_w2_partials`)
 /// - `9`: Post-L39 `DSpark` seeding (`comp_latent`)
+///
+/// When `per_expert_partials == true` (single-GPU `ep_size == 1` path calling
+/// `ds_moe_prefill_mxfp4_prepare_and_hbm_partials`), `moe_w2_partials` is sized to
+/// `[max_m, NUM_EXPERTS_PER_TOK, HIDDEN_SIZE]` F32 (`960 MiB` at `M=8192`).
+/// When `per_expert_partials == false` (multi-GPU `ep_size > 1` path calling
+/// `ds_moe_prefill_mxfp4_forward`), W2 accumulates directly into `[max_m, HIDDEN_SIZE]` F32
+/// (`80 MiB` at `M=4096`, `160 MiB` at `M=8192`), cutting the transient arena from `960 MiB`
+/// down to `~223 MiB` (`+737 MiB/GPU`) at `strip_m = 2048`.
 #[must_use]
 #[expect(
     clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
     reason = "declarative table of all 15 PrefillScratch transient specs"
 )]
-pub fn prefill_arena_specs(
+pub fn prefill_arena_specs_with_partials(
     max_m: usize,
     strip_m: usize,
     max_seq_len: usize,
+    per_expert_partials: bool,
 ) -> (Vec<ArenaBufferSpec>, PrefillArenaIndices) {
     let d = ds41::HIDDEN_SIZE;
     let hc = ds41::HC_MULT;
@@ -911,8 +921,8 @@ pub fn prefill_arena_specs(
     let o_dim = ds41::O_GROUPS * ds41::O_LORA_RANK;
 
     // Keep full 64 MiB (16 * 1M f32) indexer score scratch for production M >= 4096 so 518k/1M
-    // prefill stays on the 3.85x faster SM103 tcgen05 shared-K path (at zero extra HBM inside the
-    // 960 MiB / 480 MiB moe_w2_partials slab!), and scale proportionally for small test max_m.
+    // prefill stays on the 3.85x faster SM103 tcgen05 shared-K path, and scale proportionally for
+    // small test max_m.
     let idx_rows = if max_m >= 4096 {
         16usize
     } else {
@@ -921,7 +931,11 @@ pub fn prefill_arena_specs(
     let max_cand_blocks = max_seq_len.div_ceil(ds41::CANDIDATE_BLOCK_SIZE);
     let idx_score_elems = idx_rows * max_seq_len;
     let cand_block_scores_elems = idx_rows * max_cand_blocks;
-    let moe_w2_partials_elems = max_m * ds41::NUM_EXPERTS_PER_TOK * d;
+    let moe_w2_partials_elems = if per_expert_partials {
+        max_m * ds41::NUM_EXPERTS_PER_TOK * d
+    } else {
+        max_m * d
+    };
     let q_bf16_elems = (strip_m * q_dim).max(strip_m * (hc + 1) * d);
 
     let specs = vec![
@@ -1041,7 +1055,40 @@ pub fn prefill_arena_specs(
     (specs, indices)
 }
 
-/// Computes the verified colored arena plan for [`super::PrefillScratch`].
+/// Builds the static liveness specs for [`super::PrefillScratch`] with full per-expert partials.
+#[must_use]
+pub fn prefill_arena_specs(
+    max_m: usize,
+    strip_m: usize,
+    max_seq_len: usize,
+) -> (Vec<ArenaBufferSpec>, PrefillArenaIndices) {
+    prefill_arena_specs_with_partials(max_m, strip_m, max_seq_len, true)
+}
+
+/// Computes the verified colored arena plan for [`super::PrefillScratch`], sizing `moe_w2_partials`
+/// to `[max_m, 6, 5120]` when `per_expert_partials == true` (`ep_size == 1`) or `[max_m, 5120]`
+/// when `per_expert_partials == false` (`ep_size > 1`).
+///
+/// # Errors
+///
+/// Propagates any error from [`color_arena`].
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "single mode flag selecting single-GPU per-expert partials vs multi-GPU direct F32 accumulate"
+)]
+pub fn plan_prefill_arena_with_partials(
+    max_m: usize,
+    strip_m: usize,
+    max_seq_len: usize,
+    per_expert_partials: bool,
+) -> Result<(ArenaPlan, PrefillArenaIndices)> {
+    let (specs, indices) =
+        prefill_arena_specs_with_partials(max_m, strip_m, max_seq_len, per_expert_partials);
+    let plan = color_arena(&specs, &[])?;
+    Ok((plan, indices))
+}
+
+/// Computes the verified colored arena plan for [`super::PrefillScratch`] (full per-expert partials).
 ///
 /// # Errors
 ///
@@ -1051,9 +1098,7 @@ pub fn plan_prefill_arena(
     strip_m: usize,
     max_seq_len: usize,
 ) -> Result<(ArenaPlan, PrefillArenaIndices)> {
-    let (specs, indices) = prefill_arena_specs(max_m, strip_m, max_seq_len);
-    let plan = color_arena(&specs, &[])?;
-    Ok((plan, indices))
+    plan_prefill_arena_with_partials(max_m, strip_m, max_seq_len, true)
 }
 
 /// Computes `(score_stride, cand_block_stride, tile_rows)` for row-tiled decode Lightning Indexer.
@@ -1226,6 +1271,30 @@ mod tests {
             let o0 = plan.offsets[other];
             let o1 = o0 + plan.sizes[other];
             assert!(q1 <= o0 || o1 <= q0, "q overlaps {}", specs[other].name);
+        }
+    }
+
+    #[test]
+    fn prefill_arena_coloring_ep_multi_gpu_reclaims_736mib() {
+        for &max_m in &[4096usize, 8192usize] {
+            let strip_m = 2048usize;
+            let (specs, idx) = prefill_arena_specs_with_partials(
+                max_m,
+                strip_m,
+                GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+                false,
+            );
+            let plan = color_arena(&specs, &[]).expect("ep prefill arena plan");
+            verify_arena_plan(&plan, &specs, &[]).expect("verify ep prefill plan");
+            assert_eq!(idx.moe_w2_partials_elems, max_m * ds41::HIDDEN_SIZE);
+            // Phase 3 peak at strip_m=2048: q (128 MiB) + idx_score (64 MiB) + idx_q (16 MiB)
+            // + cand_block_scores (8 MiB) + qr (7 MiB) + idx_w (0.25 MiB) = 223.25 MiB!
+            // Versus 960 MiB previously -> >= 736 MiB/GPU saved!
+            assert!(
+                plan.total_bytes <= 224 * 1024 * 1024,
+                "expected <= 224 MiB EP prefill arena at M={max_m} strip_m={strip_m}, got {:.2} MiB",
+                size_f64(plan.total_bytes) / (1024.0 * 1024.0)
+            );
         }
     }
 

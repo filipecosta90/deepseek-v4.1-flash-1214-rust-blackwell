@@ -101,7 +101,8 @@ use half::bf16;
 use tracing::info;
 
 use self::arena_color::{
-    ArenaPlan, ArenaSlice, decode_indexer_row_tile_plan, plan_prefill_arena, plan_scratch_arena,
+    ArenaPlan, ArenaSlice, decode_indexer_row_tile_plan, plan_prefill_arena_with_partials,
+    plan_scratch_arena,
 };
 
 /// Global water-filling `HBM3e` routed-expert budget across all 40 hidden layers (`40 * 321 = 12,840`).
@@ -143,18 +144,17 @@ pub const DP_MAX_LOCAL_BATCH: usize = 2048;
 pub const PREFILL_MAX_M: usize = 8192;
 
 /// Sub-strip token width for attention, Engram, shared expert, and cuBLASLt GEMMs inside
-/// `forward_real_prefill_large` so strip buffers (`q_or_shared`, `act_fp8`, `HC_PARTIALS_CAP`,
-/// `sub_out`, `gate_logits`) run at 1024 tokens (8 strips per M=8192 chunk -> higher cuBLASLt
-/// MFU & 2x fewer launches) while routed `MXFP4` `MoE` executes across the full `M <= 8192` chunk!
-pub const PREFILL_ATTN_STRIP_M: usize = 8192;
-/// Trailing token cap for `DSpark` KV seeding on large prefill chunks (covers `WINDOW_RING_CAP=256`).
+/// `forward_real_prefill_large` (`2048` saturates Blackwell Tensor Cores at full MFU while cutting
+/// the colored transient prefill arena from `960 MiB` -> `223 MiB` on multi-GPU `EP=N`!).
+pub const PREFILL_ATTN_STRIP_M: usize = 2048;
+/// Trailing token cap for `DSpark` KV seeding on large prefill chunks (covers `WINDOW_RING_CAP`).
 const PREFILL_DSPARK_TAIL_M: usize = 512;
 
-/// Compact rolling per-layer prefill sliding-window ring capacity: `8448` is at least
-/// `SLIDING_WINDOW` (`128`) plus `PREFILL_ATTN_STRIP_M` (`8192`) = `8320`, and an exact
-/// of both `128` (`PREFIX_WIN_BLOCK`) and `256` (`WINDOW_RING_CAP`). Inline `WindowBlock`
-/// `D2H` capture saves 128-token blocks cleanly with `prefill_win_kv` at only 4.25 MiB!
-const PREFILL_WIN_RING: usize = 8448;
+/// Compact rolling per-layer prefill sliding-window ring capacity: `2304` is at least
+/// `SLIDING_WINDOW` (`128`) plus `PREFILL_ATTN_STRIP_M` (`2048`) = `2176`, and an exact
+/// multiple of `128` (`PREFIX_WIN_BLOCK`, 18 blocks). Inline `WindowBlock` `D2H` capture
+/// saves 128-token blocks cleanly with `prefill_win_kv` at only `1.16 MiB` (`-3.09 MiB` vs `8448`)!
+const PREFILL_WIN_RING: usize = 2304;
 
 /// Number of CED encoder layers (`0..=20`, covering all 4 MLA compressed KV sources `[2, 8, 14, 20]`).
 /// Only these 21 layers are stored in per-128-token `WindowBlock` prefix snapshots (~1.42 MiB/block);
@@ -591,12 +591,15 @@ pub(crate) fn batch_chunk_tile_range(
     range
 }
 
-/// Sliding-window KV ring capacity (`256 >= SLIDING_WINDOW (128) + MAX_RUNNER_TOKENS (64)`).
-/// Prevents ring-slot overwrite collisions during causal multi-token prefill/verify chunks!
-pub const WINDOW_RING_CAP: usize = 256;
+/// Sliding-window KV ring capacity (`192 >= SLIDING_WINDOW (128) - 1 + MAX_RUNNER_TOKENS (64)`).
+/// Prevents ring-slot overwrite collisions during causal multi-token prefill/verify chunks
+/// (Sarathi `<= 64`, 2-Wave YOCO `half <= 64`, `Copy-Draft k = 31`, `DSpark K = 7`) while
+/// saving `+1,387 MiB/GPU` vs `256` at `local_max_batch = 1024`!
+pub const WINDOW_RING_CAP: usize = 192;
 
 /// Even-pair compressor state ring capacity (`32` even pairs = `64` consecutive tokens).
-/// Enables race-free causal multi-token compressor pooling and zero-cost `DSpark` rollback!
+/// Kept at `32` (power-of-2 bitmask matching `ds_norm_rope.cu`) so odd-start `Copy-Draft k = 31`
+/// (`vlen = 32`, touching 17 distinct pairs in one launch) stays 100% race-free!
 pub const COMP_STATE_RING: usize = 32;
 
 /// Full native DeepSeek-V4.1-Flash-1214 per-request context window (`1,048,576` tokens = 1M).
@@ -1836,10 +1839,6 @@ impl PrefillScratch {
         self.q.as_ptr().cast_mut()
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
-    )]
     /// Allocates the prefill scratch: strip activations, the double-buffered input staging, the
     /// cold-expert `DMA` stage banks and their event pairs.
     ///
@@ -1848,12 +1847,44 @@ impl PrefillScratch {
     /// Fails when `max_m` leaves `1..=PREFILL_MAX_M`, and propagates the `HBM3e` allocator error of
     /// any buffer that cannot be sized.
     pub fn alloc(max_m: usize, stream: &CudaStream) -> Result<Self> {
-        Self::alloc_with_cold(max_m, true, stream)
+        Self::alloc_with_ep(max_m, true, 1, stream)
     }
 
     /// Allocates prefill scratch; when `has_cold_experts == false` (100% GDDR7 EP=N), skips
     /// `cold_stage_slab` and `group_slots` completely so 100% of remaining GDDR7 feeds KV cache!
+    ///
+    /// # Errors
+    ///
+    /// Fails when `max_m` leaves `1..=PREFILL_MAX_M` or on CUDA allocation failure.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "boolean flag selects whether cold-expert DMA staging slabs are allocated"
+    )]
     pub fn alloc_with_cold(max_m: usize, has_cold_experts: bool, stream: &CudaStream) -> Result<Self> {
+        Self::alloc_with_ep(max_m, has_cold_experts, 1, stream)
+    }
+
+    /// Allocates prefill scratch sized for `ep_size`:
+    /// - On multi-GPU `ep_size > 1`, `ds_moe_prefill_mxfp4_forward` accumulates W2 directly into
+    ///   `[max_m, 5120]` F32 (`per_expert_partials = false`), shrinking the colored transient arena
+    ///   from `960 MiB` -> `223.25 MiB` (`+737 MiB/GPU`) at `PREFILL_ATTN_STRIP_M = 2048`!
+    /// - On single-GPU `ep_size == 1`, `ds_moe_prefill_mxfp4_prepare_and_hbm_partials` writes
+    ///   `[max_m, 6, 5120]` F32 (`per_expert_partials = true`).
+    ///
+    /// # Errors
+    ///
+    /// Fails when `max_m` leaves `1..=PREFILL_MAX_M` or on CUDA allocation failure.
+    #[expect(
+        clippy::too_many_lines,
+        clippy::fn_params_excessive_bools,
+        reason = "single linear allocator sequence keeping stream order and sizing invariants together"
+    )]
+    pub fn alloc_with_ep(
+        max_m: usize,
+        has_cold_experts: bool,
+        ep_size: usize,
+        stream: &CudaStream,
+    ) -> Result<Self> {
         ensure!(
             max_m > 0 && max_m <= PREFILL_MAX_M,
             "PrefillScratch::alloc max_m ({max_m}) must be in 1..={PREFILL_MAX_M}"
@@ -1863,9 +1894,14 @@ impl PrefillScratch {
         let hc = ds41::HC_MULT;
         let inter = ds41::MOE_INTERMEDIATE_SIZE;
         let o_dim = ds41::O_GROUPS * ds41::O_LORA_RANK;
+        let per_expert_partials = ep_size <= 1;
 
-        let (arena_plan, pidx) =
-            plan_prefill_arena(max_m, strip_m, GB300_ACTUAL_MAX_CONTEXT_TOKENS)?;
+        let (arena_plan, pidx) = plan_prefill_arena_with_partials(
+            max_m,
+            strip_m,
+            GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+            per_expert_partials,
+        )?;
 
         // Verify non-overlapping alias capacities at allocation time.
         let hc_elems = max_m * hc * d;
@@ -2742,6 +2778,11 @@ pub struct DsparkState {
     pub main_proj: Fp8Weight,
     /// `[5120]` `BF16`
     pub main_norm: DeviceBuf<u16>,
+    /// Stacked `[1536, 5120]` `FP8` = `[mtp.0.attn.wkv; mtp.1.attn.wkv; mtp.2.attn.wkv]` for
+    /// 1-GEMM `DSpark` main-KV seeding (inspired by `DeepSeek DeepInfer` `di_dflash.py`).
+    pub main_kv_proj: Fp8Weight,
+    /// Stacked `[3, 512]` `BF16` = `[mtp.0.attn.kv_norm; mtp.1.attn.kv_norm; mtp.2.attn.kv_norm]`.
+    pub main_kv_norm: DeviceBuf<u16>,
     /// `[5120]` `BF16`
     pub final_norm: DeviceBuf<u16>,
     /// `[129280, 256]` `BF16` (replicated on all ranks for arbitrary global `prev_tok` lookups).
@@ -2781,7 +2822,7 @@ pub struct DsparkState {
     pub main_x_raw: DeviceBuf<u16>,
     /// [`max_batch`, 5120] `BF16`
     pub main_x: DeviceBuf<u16>,
-    /// [`max_batch`, 512] `BF16`
+    /// [`max_batch`, 3 * 512] `BF16` (holds stacked 3-layer `main_kv_proj` output; legacy callers use `[0..b*512]`)
     pub main_kv_raw: DeviceBuf<u16>,
     /// [3, `max_batch`, 256, 528] `MXFP8`
     pub window_kv: DeviceBuf<u8>,
@@ -2891,7 +2932,7 @@ pub struct DsparkState {
 /// One 128-token block of sliding-window KV (40 backbone + 3 MTP layers) stored in plain Grace RAM.
 /// `Arc`-shared across derived `PrefixSnapshot`s so multi-turn conversations never duplicate history,
 /// and populated from a pre-allocated 2-bank pinned bounce pool (ZERO per-block `cudaHostAlloc`!).
-const PREFIX_WIN_BLOCK: usize = 128; // matches SLIDING_WINDOW (half of WINDOW_RING_CAP = 256)
+const PREFIX_WIN_BLOCK: usize = 128; // matches SLIDING_WINDOW (<= WINDOW_RING_CAP = 192)
 const MAX_PREFIX_WIN_BLOCKS_PER_SNAP: usize = 1024; // up to 131,072 tokens of partial-prefix reuse (0 HBM, Grace LRU cap)
 const MAX_WIN_BOUNCE_SLOTS: usize = PREFILL_MAX_M / PREFIX_WIN_BLOCK; // 64 blocks per M<=8192 chunk
 const MAX_MTP_BOUNCE_SLOTS: usize = PREFILL_DSPARK_TAIL_M / PREFIX_WIN_BLOCK; // 4 blocks in trailing 512
@@ -3616,6 +3657,79 @@ fn pack_expert_into_slot(store: &SafetensorsStore, ep: &str, dst: &mut [u8]) -> 
     Ok(())
 }
 
+/// Loads and concatenates 3 FP8 block-32 weights `[N0, K]`, `[N1, K]`, `[N2, K]` along rows into
+/// one `[N0 + N1 + N2, K]` [`Fp8Weight`] with one Blackwell 128x4 swizzled scale buffer
+/// (used for 1-GEMM `DSpark` `main_kv_proj` `[1536, 5120]`, inspired by `DeepSeek DeepInfer` `di_dflash.py`).
+fn load_stacked3_fp8_hbm(
+    store: &SafetensorsStore,
+    p0: &str,
+    p1: &str,
+    p2: &str,
+    stream: &CudaStream,
+) -> Result<Fp8Weight> {
+    let w0_b = store.tensor_bytes(&format!("{p0}.weight"))?;
+    let s0_b = store.tensor_bytes(&format!("{p0}.scale"))?;
+    let w1_b = store.tensor_bytes(&format!("{p1}.weight"))?;
+    let s1_b = store.tensor_bytes(&format!("{p1}.scale"))?;
+    let w2_b = store.tensor_bytes(&format!("{p2}.weight"))?;
+    let s2_b = store.tensor_bytes(&format!("{p2}.scale"))?;
+    let m0 = store.get_meta(&format!("{p0}.weight")).context("stacked3 fp8 p0")?;
+    let m1 = store.get_meta(&format!("{p1}.weight")).context("stacked3 fp8 p1")?;
+    let m2 = store.get_meta(&format!("{p2}.weight")).context("stacked3 fp8 p2")?;
+    ensure!(
+        m0.shape[1] == m1.shape[1] && m0.shape[1] == m2.shape[1],
+        "stacked3 fp8 K mismatch: {}, {}, {}",
+        m0.shape[1],
+        m1.shape[1],
+        m2.shape[1]
+    );
+    ensure!(
+        m0.shape[0].is_multiple_of(32)
+            && m1.shape[0].is_multiple_of(32)
+            && m2.shape[0].is_multiple_of(32),
+        "stacked3 fp8 N must be block-32 aligned: {}, {}, {}",
+        m0.shape[0],
+        m1.shape[0],
+        m2.shape[0]
+    );
+    let n = m0.shape[0] + m1.shape[0] + m2.shape[0];
+    let k = m0.shape[1];
+    let mut w_all = Vec::with_capacity(w0_b.len() + w1_b.len() + w2_b.len());
+    w_all.extend_from_slice(w0_b);
+    w_all.extend_from_slice(w1_b);
+    w_all.extend_from_slice(w2_b);
+    let mut s_all = Vec::with_capacity(s0_b.len() + s1_b.len() + s2_b.len());
+    s_all.extend_from_slice(s0_b);
+    s_all.extend_from_slice(s1_b);
+    s_all.extend_from_slice(s2_b);
+
+    let weight = DeviceBuf::from_slice(&w_all, stream)?;
+    let scale = DeviceBuf::from_slice(&s_all, stream)?;
+    // SAFETY: live device buffers sized for `(n, k)` on `stream`.
+    let sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(count_i32(n), count_i32(k)) };
+    let mut scale_swizzled = DeviceBuf::<u8>::alloc(sw_bytes)?;
+    check_cuda(
+        // SAFETY: live device buffers sized for `(n, k)` on `stream`.
+        unsafe {
+            ffi::ds_swizzle_fp8_blk32_scales(
+                scale.as_ptr(),
+                scale_swizzled.as_mut_ptr(),
+                count_i32(n),
+                count_i32(k),
+                stream.raw(),
+            )
+        },
+        "swizzle_stacked3_fp8_scales",
+    )?;
+    Ok(Fp8Weight {
+        weight,
+        scale,
+        scale_swizzled,
+        n,
+        k,
+    })
+}
+
 fn load_stacked_fp8_w13_hbm(
     store: &SafetensorsStore,
     p1: &str,
@@ -4273,6 +4387,23 @@ impl DsparkState {
     ) -> Result<Self> {
         let main_proj = load_fp8_hbm(store, "mtp.0.main_proj", stream)?;
         let main_norm = load_u16_hbm(store, "mtp.0.main_norm.weight", stream)?;
+        // Stacked [1536, 5120] main-KV projection + [3, 512] BF16 kv_norm for fused 1-GEMM
+        // DSpark KV seeding (inspired by DeepSeek DeepInfer `di_dflash.py`).
+        let main_kv_proj = load_stacked3_fp8_hbm(
+            store,
+            "mtp.0.attn.wkv",
+            "mtp.1.attn.wkv",
+            "mtp.2.attn.wkv",
+            stream,
+        )?;
+        let mut main_kv_norm_host = Vec::with_capacity(ds41::NUM_MTP_LAYERS * ds41::HEAD_DIM);
+        for m_lid in 0..ds41::NUM_MTP_LAYERS {
+            let name = format!("mtp.{m_lid}.attn.kv_norm.weight");
+            let bytes = store.tensor_bytes(&name)?;
+            let sl: &[u16] = alined_slice(bytes).with_context(|| format!("BF16 tensor {name}"))?;
+            main_kv_norm_host.extend_from_slice(sl);
+        }
+        let main_kv_norm = DeviceBuf::from_slice(&main_kv_norm_host, stream)?;
         let final_norm = load_u16_hbm(store, "mtp.2.norm.weight", stream)?;
         let markov_embed = load_u16_hbm(store, "mtp.2.markov_head.embed.weight", stream)?;
         // Keep full `markov_head` [129280, 256] in GDDR7 on Rank 0 so stochastic (temp > 0)
@@ -4521,6 +4652,8 @@ impl DsparkState {
         Ok(Self {
             main_proj,
             main_norm,
+            main_kv_proj,
+            main_kv_norm,
             final_norm,
             markov_embed,
             markov_head,
@@ -4540,7 +4673,7 @@ impl DsparkState {
             main_hidden: DeviceBuf::alloc(max_batch * 3 * ds41::HIDDEN_SIZE)?,
             main_x_raw: DeviceBuf::alloc(max_batch * ds41::HIDDEN_SIZE)?,
             main_x: DeviceBuf::alloc(max_batch * ds41::HIDDEN_SIZE)?,
-            main_kv_raw: DeviceBuf::alloc(max_batch * ds41::HEAD_DIM)?,
+            main_kv_raw: DeviceBuf::alloc(max_batch * ds41::NUM_MTP_LAYERS * ds41::HEAD_DIM)?,
             window_kv,
             self_kv: DeviceBuf::alloc(batch_scratch_tokens * COMP_KV_BYTES)?,
             d_seed_pos: UvaPinnedBuf::alloc(max_batch)?,
@@ -5290,16 +5423,37 @@ impl Gb300ModelRunner {
                         stream.sync()?;
 
                         // Allocate PrefillScratch FIRST so live free GDDR7 cleanly sizes pure-GDDR7 KV!
+                        // On < 110 GiB GPUs (e.g. 96 GiB RTX PRO 6000), default `max_m = 4096`
+                        // (+443 MiB/GPU for KV cache, overrideable via `SAGE_PREFILL_MAX_M`).
                         let has_cold = uva_total > 0;
+                        let env_prefill_max_m = std::env::var("SAGE_PREFILL_MAX_M")
+                            .ok()
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .filter(|&m| m >= 512)
+                            .map(|m| m.min(PREFILL_MAX_M));
+                        let target_prefill_m = env_prefill_max_m.unwrap_or_else(|| {
+                            if has_cold || per_gpu_total_gib < 110.0 {
+                                4096
+                            } else {
+                                PREFILL_MAX_M
+                            }
+                        });
                         let prefill_scratch = {
                             let mut chosen = None;
-                            let candidates: &[usize] = if has_cold {
-                                &[4096usize, 2048usize, 512usize]
-                            } else {
-                                &[PREFILL_MAX_M, 4096usize, 2048usize, 512usize]
-                            };
-                            for &try_m in candidates {
-                                match PrefillScratch::alloc_with_cold(try_m, has_cold, &stream) {
+                            let mut candidates = Vec::with_capacity(5);
+                            if !matches!(target_prefill_m, PREFILL_MAX_M | 4096 | 2048 | 512) {
+                                candidates.push(target_prefill_m);
+                            }
+                            for &c in &[PREFILL_MAX_M, 4096usize, 2048usize, 512usize] {
+                                if c <= target_prefill_m {
+                                    candidates.push(c);
+                                }
+                            }
+                            if candidates.is_empty() {
+                                candidates.push(512);
+                            }
+                            for try_m in candidates {
+                                match PrefillScratch::alloc_with_ep(try_m, has_cold, ep_size, &stream) {
                                     Ok(ps) => {
                                         if ep_rank == 0 {
                                             info!(
@@ -5323,15 +5477,19 @@ impl Gb300ModelRunner {
                         stream.sync()?;
 
                         // Barrier 1: compute minimum free GDDR7 across all N GPUs so every rank gets the
-                        // EXACT same pure-GDDR7 paged KV capacity while keeping >= 3.5 GiB headroom for
-                        // decode scratch + CUDA Graphs + cuBLASLt workspaces!
+                        // EXACT same pure-GDDR7 paged KV capacity while keeping CUDA Graph / cuBLASLt headroom!
                         let (free_pre_kv, _) = device.mem_info()?;
                         min_kv_ref.fetch_min(free_pre_kv, Ordering::AcqRel);
                         kv_bar.wait();
 
                         let cluster_min_free = min_kv_ref.load(Ordering::Acquire);
-                        // Size reserve dynamically for exact `ScratchBuffers` + `DpScratch` + ~1.5 GiB
-                        // CUDA Graph / cuBLASLt headroom so `C=256..8192` maximizes pure-GDDR7 KV cleanly!
+                        // Size reserve dynamically for exact `ScratchBuffers` + `DpScratch` + fixed
+                        // CUDA Graph / cuBLASLt pad (`896 MiB` default, overrideable via `SAGE_VRAM_RESERVE_MIB`)
+                        // so `C=256..8192` maximizes pure-GDDR7 KV cleanly!
+                        let vram_reserve_pad_mib = std::env::var("SAGE_VRAM_RESERVE_MIB")
+                            .ok()
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(896);
                         let win_kv_bytes = ds41::NUM_HIDDEN_LAYERS * max_batch * WINDOW_RING_CAP * WIN_KV_BYTES;
                         let comp_st_bytes = 6 * max_batch * COMP_STATE_RING * ds41::HEAD_DIM * 4;
                         let local_misc_bytes = max_batch * (208 * 1024) + 144 * 1024 * 1024;
@@ -5348,8 +5506,11 @@ impl Gb300ModelRunner {
                         } else {
                             0
                         };
-                        let scratch_and_graph_reserve: usize =
-                            win_kv_bytes + comp_st_bytes + local_misc_bytes + dp_bytes + 1_536 * 1024 * 1024;
+                        let scratch_and_graph_reserve: usize = win_kv_bytes
+                            + comp_st_bytes
+                            + local_misc_bytes
+                            + dp_bytes
+                            + vram_reserve_pad_mib * 1024 * 1024;
                         let kv_budget = cluster_min_free.saturating_sub(scratch_and_graph_reserve);
                         let bytes_per_unit_page = 5 * (paged_kv::COMP_KV_PAGE_BYTES + paged_kv::INDEX_K_PAGE_BYTES);
                         let kv_unit_pages = (kv_budget / bytes_per_unit_page).max(256);

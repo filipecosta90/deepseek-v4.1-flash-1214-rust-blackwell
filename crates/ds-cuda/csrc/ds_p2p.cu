@@ -58,6 +58,8 @@ struct DsP2pVerifyScratch {
 };
 
 extern "C" void ds_cublaslt_get_main_act_ptrs(uint8_t** out_fp8, uint8_t** out_sf);
+extern "C" void ds_cublaslt_get_aux_act_ptrs(uint8_t** out_fp8, uint8_t** out_sf);
+extern "C" const int32_t* ds_moe_get_group_ws_ptr(void);
 
 struct DsP2pState {
     int n_gpus = 0;
@@ -85,7 +87,12 @@ struct DsP2pState {
     //   [12..15]: sharded argmax (epoch, done_ctas, ready_epoch, spare)
     //   [16..19]: C=1 TP MLA scatter (epoch, done_ctas, ready_epoch, spare)
     //   [20..23]: C=1 TP wq_b gather (epoch, done_ctas, ready_epoch, spare)
-    uint32_t* local_ctrl[DS_MAX_GPUS] = {};      // [24] u32 on `rank`
+    //   [24..31]: Wave 37B W2->RS tiled per-slice completion counters (up to 8 slices)
+    //   [32..39]: Wave 37B W2->RS per-slice monotonic target generation counters (up to 8 slices)
+    uint32_t* local_ctrl[DS_MAX_GPUS] = {};      // [40] u32 on `rank`
+    // Preallocated fallback scratch [n_tokens, 5120] BF16 for non-pow2 / n_tokens > 16 AR+HC+Norm
+    uint16_t* ar_hc_tmp[DS_MAX_GPUS] = {};
+    size_t ar_hc_tmp_cap[DS_MAX_GPUS] = {};
     // Registered Rank-0 destination buffers for vocab-sharded LM head P2P gather (0=scratch.logits, 1=draft_logits, 2=draft_logits_batch).
     float* rank0_logits_dst[P2P_LOGITS_SLOTS] = {};
     // Small P2P reduction buffer for sharded argmax collectives: [DS_MAX_GPUS, P2P_MAX_ARGMAX_M] of {float val, uint32_t idx}
@@ -797,6 +804,546 @@ __global__ void p2p_argmax_reduce_kernel(
     }
 }
 
+// =============================================================================
+// Wave 37A: Fused PCIe AllReduce + Masked TopK-Sum + HC-Post + HC-Pre + RMSNorm + MXFP8 Quant
+// =============================================================================
+
+__device__ __forceinline__ float2 p2p_ar_hc_fma_f32x2(float2 a, float2 b, float2 c) {
+    uint64_t da = *reinterpret_cast<const uint64_t*>(&a);
+    uint64_t db = *reinterpret_cast<const uint64_t*>(&b);
+    uint64_t dc = *reinterpret_cast<const uint64_t*>(&c);
+    uint64_t dd;
+    asm("fma.rn.f32x2 %0, %1, %2, %3;" : "=l"(dd) : "l"(da), "l"(db), "l"(dc));
+    return *reinterpret_cast<const float2*>(&dd);
+}
+
+__device__ __forceinline__ float2 p2p_ar_hc_mul_f32x2(float2 a, float2 b) {
+    uint64_t da = *reinterpret_cast<const uint64_t*>(&a);
+    uint64_t db = *reinterpret_cast<const uint64_t*>(&b);
+    uint64_t dd;
+    asm("mul.rn.f32x2 %0, %1, %2;" : "=l"(dd) : "l"(da), "l"(db));
+    return *reinterpret_cast<const float2*>(&dd);
+}
+
+__device__ __forceinline__ size_t p2p_ar_hc_swizzle_sf_idx(int r, int c, int padded_cols) {
+    int rb = r >> 7;
+    int cb = c >> 2;
+    int r_in = r & 127;
+    int c_in = c & 3;
+    int r32 = r_in & 31;
+    int r4 = r_in >> 5;
+    size_t tile_idx = static_cast<size_t>(rb) * (padded_cols >> 2) + cb;
+    return tile_idx * 512 + r32 * 16 + r4 * 4 + c_in;
+}
+
+__device__ __forceinline__ void p2p_ar_hc_emit_mxfp8_quad_8(
+    const __nv_bfloat162* ob2,
+    uint8_t* out_fp8,
+    uint8_t* out_sf,
+    int tok,
+    int tid) {
+    float2 qf[4];
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        qf[j] = __bfloat1622float2(ob2[j]);
+        amax = fmaxf(amax, fmaxf(fabsf(qf[j].x), fabsf(qf[j].y)));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, 1e-4f);
+    float scaled = amax * (1.0f / 448.0f);
+    uint32_t bits = __float_as_uint(scaled);
+    int exp_unbiased = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+    if ((bits & 0x7FFFFFu) != 0) exp_unbiased += 1;
+    int ue8m0_i = exp_unbiased + 127;
+    if (ue8m0_i < 1) ue8m0_i = 1;
+    if (ue8m0_i > 254) ue8m0_i = 254;
+    uint8_t ue8m0 = static_cast<uint8_t>(ue8m0_i);
+    float inv_scale = __uint_as_float(static_cast<uint32_t>(254 - ue8m0) << 23);
+
+    uint2 packed;
+    uint16_t* ph = reinterpret_cast<uint16_t*>(&packed);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float vx = qf[j].x * inv_scale;
+        float vy = qf[j].y * inv_scale;
+        uint16_t h;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(h) : "f"(vy), "f"(vx));
+        ph[j] = h;
+    }
+    reinterpret_cast<uint2*>(out_fp8 + static_cast<size_t>(tok) * 5120)[tid] = packed;
+    if ((tid & 3) == 0) {
+        out_sf[p2p_ar_hc_swizzle_sf_idx(tok, tid >> 2, 160)] = ue8m0;
+    }
+}
+
+__device__ __forceinline__ uint4 p2p_ar_hc_pack_f32x8_to_bf16(const float2 c[4]) {
+    __nv_bfloat162 r0 = __floats2bfloat162_rn(c[0].x, c[0].y);
+    __nv_bfloat162 r1 = __floats2bfloat162_rn(c[1].x, c[1].y);
+    __nv_bfloat162 r2 = __floats2bfloat162_rn(c[2].x, c[2].y);
+    __nv_bfloat162 r3 = __floats2bfloat162_rn(c[3].x, c[3].y);
+    return make_uint4(
+        *reinterpret_cast<const uint32_t*>(&r0),
+        *reinterpret_cast<const uint32_t*>(&r1),
+        *reinterpret_cast<const uint32_t*>(&r2),
+        *reinterpret_cast<const uint32_t*>(&r3));
+}
+
+// Helper for fallback path when src_mode == 2 (non-pow2 or n_tokens > 16): packs
+// local BF16 + masked owned TopK F32 partials -> BF16 [n_tokens, 5120].
+__global__ void __launch_bounds__(640, 1) p2p_masked_topk_pack_5120_bf16_kernel(
+    const uint16_t* __restrict__ src_bf16,
+    const float* __restrict__ src_f32,
+    const DsMxfp4ExpertPtrs* __restrict__ experts,
+    const int32_t* __restrict__ moe_indices,
+    int topk,
+    int n_loaded_experts,
+    uint16_t* __restrict__ dst_bf16) {
+    constexpr int DIM = 5120;
+    const int tok = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    __shared__ uint8_t s_own[16];
+    if (tid < topk && tid < 16) {
+        bool own = true;
+        if (experts != nullptr && moe_indices != nullptr && n_loaded_experts > 0) {
+            int raw_e = moe_indices[static_cast<size_t>(tok) * topk + tid];
+            int e = (n_loaded_experts == 384 && raw_e >= 0 && raw_e < 384)
+                ? raw_e
+                : ((raw_e >= 0 ? raw_e : 0) % n_loaded_experts);
+            DsMxfp4ExpertPtrs ep = experts[e];
+            own = (ep.w2 != nullptr && ds_replica_owns_tok(ep.is_hbm, tok));
+        }
+        s_own[tid] = own ? 1u : 0u;
+    }
+    __syncthreads();
+
+    uint4 bv = (src_bf16 != nullptr)
+        ? __ldg(reinterpret_cast<const uint4*>(src_bf16 + static_cast<size_t>(tok) * DIM) + tid)
+        : make_uint4(0u, 0u, 0u, 0u);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+    float2 c[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) c[j] = __bfloat1622float2(b2[j]);
+
+    if (src_f32 != nullptr && topk > 0) {
+        float4 fa0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 fa1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const size_t base_t = static_cast<size_t>(tok) * topk * DIM;
+        for (int s = 0; s < topk; ++s) {
+            bool own = true;
+            if (s < 16) {
+                own = (s_own[s] != 0u);
+            } else if (experts != nullptr && moe_indices != nullptr && n_loaded_experts > 0) {
+                int raw_e = moe_indices[static_cast<size_t>(tok) * topk + s];
+                int e = (n_loaded_experts == 384 && raw_e >= 0 && raw_e < 384)
+                    ? raw_e
+                    : ((raw_e >= 0 ? raw_e : 0) % n_loaded_experts);
+                DsMxfp4ExpertPtrs ep = experts[e];
+                own = (ep.w2 != nullptr && ds_replica_owns_tok(ep.is_hbm, tok));
+            }
+            if (!own) continue;
+            const float4* pf4 = reinterpret_cast<const float4*>(
+                src_f32 + base_t + static_cast<size_t>(s) * DIM);
+            float4 p0 = __ldg(pf4 + tid * 2);
+            float4 p1 = __ldg(pf4 + tid * 2 + 1);
+            fa0.x += p0.x; fa0.y += p0.y; fa0.z += p0.z; fa0.w += p0.w;
+            fa1.x += p1.x; fa1.y += p1.y; fa1.z += p1.z; fa1.w += p1.w;
+        }
+        c[0].x += fa0.x; c[0].y += fa0.y;
+        c[1].x += fa0.z; c[1].y += fa0.w;
+        c[2].x += fa1.x; c[2].y += fa1.y;
+        c[3].x += fa1.z; c[3].y += fa1.w;
+    }
+
+    reinterpret_cast<uint4*>(dst_bf16 + static_cast<size_t>(tok) * DIM)[tid] =
+        p2p_ar_hc_pack_f32x8_to_bf16(c);
+}
+
+// Fused PCIe AllReduce + Masked TopK-Sum + HC-Post + HC-Pre + RMSNorm + MXFP8 Quant megakernel.
+// Grid = (n_tokens), Block = (640) = 20 warps, 1 uint4 (8 BF16) / thread = 5120.
+//   SRC_MODE: 0=BF16 only, 1=BF16+F32, 2=BF16+masked TopK F32 partials
+//   P2P_MODE: 0=single-GPU/epilogue-only, 1=1-shot 1-CTA (n_tokens==1), 2=2-hop RHD (2..=16, pow2 N)
+//   DO_NORM:  false (out_extra==-1), true (out_extra in {0, 2, 4})
+//   WRITE_MXFP8: false (out_extra in {-1, 0}), true (out_extra in {2, 4})
+template <int SRC_MODE, int P2P_MODE, bool DO_NORM, bool WRITE_MXFP8>
+__global__ void __launch_bounds__(640, 1) p2p_allreduce_hc_post_norm_5120_kernel(
+    const uint16_t* __restrict__ src_bf16,
+    const float* __restrict__ src_f32,
+    const DsMxfp4ExpertPtrs* __restrict__ experts,
+    const int32_t* __restrict__ moe_indices,
+    int topk,
+    int n_loaded_experts,
+    const uint16_t* __restrict__ residual,
+    const float* __restrict__ post_mix,
+    const float* __restrict__ comb_mix,
+    uint16_t* __restrict__ out_hc,
+    const float* __restrict__ next_pre_mix,
+    const uint16_t* __restrict__ norm_weight,
+    uint16_t* __restrict__ out_norm,
+    uint8_t* __restrict__ out_fp8,
+    uint8_t* __restrict__ out_sf,
+    float eps,
+    DsP2pKernelArgs args) {
+    constexpr int DIM = 5120;
+    constexpr int DIM8 = 640;
+    const int tok = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n_blks = static_cast<int>(gridDim.x);
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+
+    ds_pdl_wait();
+
+    __shared__ uint32_t s_epoch;
+    __shared__ uint32_t s_bar_gen;
+    __shared__ uint8_t s_own[16];
+    __shared__ float s_warp[20];
+
+    if constexpr (SRC_MODE == 2) {
+        if (tid < topk && tid < 16) {
+            bool own = true;
+            if (experts != nullptr && moe_indices != nullptr && n_loaded_experts > 0) {
+                int raw_e = moe_indices[static_cast<size_t>(tok) * topk + tid];
+                int e = (n_loaded_experts == 384 && raw_e >= 0 && raw_e < 384)
+                    ? raw_e
+                    : ((raw_e >= 0 ? raw_e : 0) % n_loaded_experts);
+                DsMxfp4ExpertPtrs ep = experts[e];
+                own = (ep.w2 != nullptr && ds_replica_owns_tok(ep.is_hbm, tok));
+            }
+            s_own[tid] = own ? 1u : 0u;
+        }
+    }
+    if constexpr (P2P_MODE == 1 || P2P_MODE == 2) {
+        if (tid == 0) {
+            s_epoch = ld_acquire_gpu_u32(&args.my_ctrl[0]) + 1u;
+            if constexpr (P2P_MODE == 2) {
+                s_bar_gen = ld_acquire_gpu_u32(&args.my_ctrl[3]);
+            }
+        }
+    }
+    if constexpr (SRC_MODE == 2 || P2P_MODE == 1 || P2P_MODE == 2) {
+        __syncthreads();
+    }
+
+    // 1. Load local sub_out (+ optional F32 or masked owned TopK F32 partials).
+    uint4 v = (src_bf16 != nullptr)
+        ? __ldg(reinterpret_cast<const uint4*>(src_bf16 + static_cast<size_t>(tok) * DIM) + tid)
+        : make_uint4(0u, 0u, 0u, 0u);
+    float2 sv[4];
+    if constexpr (SRC_MODE == 0) {
+        if constexpr (P2P_MODE == 0) {
+            const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) sv[j] = __bfloat1622float2(sb[j]);
+        }
+    } else if constexpr (SRC_MODE == 1) {
+        const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&v);
+        const float4* f4 = reinterpret_cast<const float4*>(src_f32 + static_cast<size_t>(tok) * DIM);
+        const float4 f0 = __ldg(f4 + tid * 2);
+        const float4 f1 = __ldg(f4 + tid * 2 + 1);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sv[j] = __bfloat1622float2(sb[j]);
+        sv[0].x += f0.x; sv[0].y += f0.y;
+        sv[1].x += f0.z; sv[1].y += f0.w;
+        sv[2].x += f1.x; sv[2].y += f1.y;
+        sv[3].x += f1.z; sv[3].y += f1.w;
+        if constexpr (P2P_MODE != 0) {
+            v = p2p_ar_hc_pack_f32x8_to_bf16(sv);
+        }
+    } else {
+        const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sv[j] = __bfloat1622float2(sb[j]);
+        if (src_f32 != nullptr && topk > 0) {
+            float4 fa0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 fa1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const size_t base_t = static_cast<size_t>(tok) * topk * DIM;
+            for (int s = 0; s < topk; ++s) {
+                bool own = true;
+                if (s < 16) {
+                    own = (s_own[s] != 0u);
+                } else if (experts != nullptr && moe_indices != nullptr && n_loaded_experts > 0) {
+                    int raw_e = moe_indices[static_cast<size_t>(tok) * topk + s];
+                    int e = (n_loaded_experts == 384 && raw_e >= 0 && raw_e < 384)
+                        ? raw_e
+                        : ((raw_e >= 0 ? raw_e : 0) % n_loaded_experts);
+                    DsMxfp4ExpertPtrs ep = experts[e];
+                    own = (ep.w2 != nullptr && ds_replica_owns_tok(ep.is_hbm, tok));
+                }
+                if (!own) continue;
+                const float4* pf4 = reinterpret_cast<const float4*>(
+                    src_f32 + base_t + static_cast<size_t>(s) * DIM);
+                float4 p0 = __ldg(pf4 + tid * 2);
+                float4 p1 = __ldg(pf4 + tid * 2 + 1);
+                fa0.x += p0.x; fa0.y += p0.y; fa0.z += p0.z; fa0.w += p0.w;
+                fa1.x += p1.x; fa1.y += p1.y; fa1.z += p1.z; fa1.w += p1.w;
+            }
+            sv[0].x += fa0.x; sv[0].y += fa0.y;
+            sv[1].x += fa0.z; sv[1].y += fa0.w;
+            sv[2].x += fa1.x; sv[2].y += fa1.y;
+            sv[3].x += fa1.z; sv[3].y += fa1.w;
+        }
+        if constexpr (P2P_MODE != 0) {
+            v = p2p_ar_hc_pack_f32x8_to_bf16(sv);
+        }
+    }
+
+    // 2. Register-resident PCIe P2P AllReduce (0 scratch.sub_out traffic!).
+    if constexpr (P2P_MODE == 1) {
+        // 1-shot 1-CTA (n_tokens == 1): 0 inter-CTA atomics, deterministic rank order 0..N-1.
+        const uint32_t epoch = s_epoch;
+        const uint32_t slot = epoch & 1u;
+        for (int step = 1; step < n_gpus; ++step) {
+            int p = rank + step;
+            if (p >= n_gpus) p -= n_gpus;
+            uint4* peer_dst = reinterpret_cast<uint4*>(
+                args.peer_recv[p][slot] + static_cast<size_t>(rank) * args.peer_stride_bytes);
+            peer_dst[tid] = v;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence_system();
+            st_release_gpu_u32(&args.my_ctrl[0], epoch);
+            for (int step = 1; step < n_gpus; ++step) {
+                int p = rank + step;
+                if (p >= n_gpus) p -= n_gpus;
+                st_release_sys_u32(&args.peer_flags[p][rank], epoch);
+            }
+        }
+        if (tid < n_gpus && tid != rank) {
+            const uint32_t* my_flag = &args.peer_flags[rank][tid];
+            while (ld_acquire_sys_u32(my_flag) < epoch) {}
+        }
+        __syncthreads();
+
+        float2 a[4] = {
+            make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f),
+            make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f)
+        };
+        for (int p = 0; p < n_gpus; ++p) {
+            uint4 pv = (p == rank)
+                ? v
+                : reinterpret_cast<const uint4*>(
+                      args.peer_recv[rank][slot] + static_cast<size_t>(p) * args.peer_stride_bytes)[tid];
+            const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&pv);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 fj = __bfloat1622float2(p2[j]);
+                a[j].x += fj.x;
+                a[j].y += fj.y;
+            }
+        }
+        // Round to BF16 and unpack back to FP32 so output matches unfused AR + hc_post bit-for-bit!
+        v = p2p_ar_hc_pack_f32x8_to_bf16(a);
+        const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sv[j] = __bfloat1622float2(sb[j]);
+    } else if constexpr (P2P_MODE == 2) {
+        // 2-hop strictly 1-to-1 Pairwise Recursive-Doubling (RHD), register-resident across hops.
+        const uint32_t epoch = s_epoch;
+        const uint32_t slot = epoch & 1u;
+        uint32_t bar_gen = s_bar_gen;
+        const int elem_u4 = tok * DIM8 + tid;
+        int n_steps = 0;
+        for (int t = n_gpus; t > 1; t >>= 1) ++n_steps;
+
+        for (int s = 0; s < n_steps; ++s) {
+            const int partner = rank ^ (1 << s);
+            uint4* peer_dst = reinterpret_cast<uint4*>(
+                args.peer_recv[partner][slot] + static_cast<size_t>(rank) * args.peer_stride_bytes);
+            peer_dst[elem_u4] = v;
+
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence_system();
+                uint32_t next_gen = bar_gen + 1u;
+                uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[1], 1u) + 1u;
+                if (done == static_cast<uint32_t>(n_blks)) {
+                    args.my_ctrl[1] = 0u;
+                    if (s == n_steps - 1) {
+                        st_release_gpu_u32(&args.my_ctrl[0], epoch);
+                    }
+                    st_release_sys_u32(&args.peer_flags[partner][rank], epoch);
+                    while (ld_acquire_sys_u32(&args.peer_flags[rank][partner]) < epoch) {}
+                    st_release_gpu_u32(&args.my_ctrl[3], next_gen);
+                } else {
+                    while (ld_acquire_gpu_u32(&args.my_ctrl[3]) < next_gen) {}
+                }
+                bar_gen = next_gen;
+            }
+            __syncthreads();
+
+            const uint4 pv = reinterpret_cast<const uint4*>(
+                args.peer_recv[rank][slot] + static_cast<size_t>(partner) * args.peer_stride_bytes)[elem_u4];
+            const bool lo_first = (rank < partner);
+            const uint4 v_first = lo_first ? v : pv;
+            const uint4 v_second = lo_first ? pv : v;
+            const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&v_first);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v_second);
+            float2 acc[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 af = __bfloat1622float2(a2[j]);
+                float2 bf = __bfloat1622float2(b2[j]);
+                acc[j] = make_float2(af.x + bf.x, af.y + bf.y);
+            }
+            v = p2p_ar_hc_pack_f32x8_to_bf16(acc);
+        }
+        const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sv[j] = __bfloat1622float2(sb[j]);
+    }
+
+    // 3. Fused HC-Post (+ optional HC-Pre + RMSNorm + swizzled MXFP8 quant),
+    //    bit-exact with hc_post_pre_rmsnorm_5120_kernel in ds_norm_rope.cu!
+    const uint4* rt4 = reinterpret_cast<const uint4*>(residual + static_cast<size_t>(tok) * 4 * DIM);
+    const float* post = post_mix + static_cast<size_t>(tok) * 4;
+    const float* comb = comb_mix + static_cast<size_t>(tok) * 16;
+    uint4* dst4 = reinterpret_cast<uint4*>(out_hc + static_cast<size_t>(tok) * 4 * DIM);
+
+    const uint4 r0 = __ldg(rt4 + tid);
+    const uint4 r1 = __ldg(rt4 + DIM8 + tid);
+    const uint4 r2 = __ldg(rt4 + 2 * DIM8 + tid);
+    const uint4 r3 = __ldg(rt4 + 3 * DIM8 + tid);
+    const __nv_bfloat162* rb0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
+    const __nv_bfloat162* rb1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
+    const __nv_bfloat162* rb2 = reinterpret_cast<const __nv_bfloat162*>(&r2);
+    const __nv_bfloat162* rb3 = reinterpret_cast<const __nv_bfloat162*>(&r3);
+
+    float2 v0[4], v1[4], v2[4], v3[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v0[j] = __bfloat1622float2(rb0[j]);
+        v1[j] = __bfloat1622float2(rb1[j]);
+        v2[j] = __bfloat1622float2(rb2[j]);
+        v3[j] = __bfloat1622float2(rb3[j]);
+    }
+
+    const float* pm = DO_NORM ? (next_pre_mix + static_cast<size_t>(tok) * 4) : nullptr;
+    float2 vals[4] = {
+        make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f),
+        make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f)
+    };
+
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float2 pk = make_float2(__ldg(post + k), __ldg(post + k));
+        float2 c0 = make_float2(__ldg(comb + 0 * 4 + k), __ldg(comb + 0 * 4 + k));
+        float2 c1 = make_float2(__ldg(comb + 1 * 4 + k), __ldg(comb + 1 * 4 + k));
+        float2 c2 = make_float2(__ldg(comb + 2 * 4 + k), __ldg(comb + 2 * 4 + k));
+        float2 c3 = make_float2(__ldg(comb + 3 * 4 + k), __ldg(comb + 3 * 4 + k));
+        float2 pmk = DO_NORM ? make_float2(__ldg(pm + k), __ldg(pm + k)) : make_float2(0.0f, 0.0f);
+        uint4 ov;
+        __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 res = p2p_ar_hc_fma_f32x2(
+                c3, v3[j],
+                p2p_ar_hc_fma_f32x2(
+                    c2, v2[j],
+                    p2p_ar_hc_fma_f32x2(
+                        c1, v1[j],
+                        p2p_ar_hc_fma_f32x2(c0, v0[j], p2p_ar_hc_mul_f32x2(pk, sv[j])))));
+            __nv_bfloat162 b_out = __floats2bfloat162_rn(res.x, res.y);
+            ob[j] = b_out;
+            if constexpr (DO_NORM) {
+                vals[j] = p2p_ar_hc_fma_f32x2(pmk, __bfloat1622float2(b_out), vals[j]);
+            }
+        }
+        dst4[k * DIM8 + tid] = ov;
+    }
+
+    if constexpr (DO_NORM) {
+        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_weight) + tid);
+        float2 sq2 = make_float2(0.0f, 0.0f);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sq2 = p2p_ar_hc_fma_f32x2(vals[j], vals[j], sq2);
+        float sum_sq = sq2.x + sq2.y;
+
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        sum_sq = warp_reduce_sum(sum_sq);
+        if (lane == 0) s_warp[warp] = sum_sq;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = (lane < 20) ? s_warp[lane] : 0.0f;
+            tot = warp_reduce_sum(tot);
+            if (lane == 0) s_warp[0] = rsqrtf(tot * (1.0f / 5120.0f) + eps);
+        }
+        __syncthreads();
+
+        const float inv_rms = s_warp[0];
+        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        uint4 ob;
+        __nv_bfloat162* ob2 = reinterpret_cast<__nv_bfloat162*>(&ob);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 wf = __bfloat1622float2(wb[j]);
+            float ox = vals[j].x * inv_rms * wf.x;
+            float oy = vals[j].y * inv_rms * wf.y;
+            ob2[j] = __floats2bfloat162_rn(ox, oy);
+        }
+        reinterpret_cast<uint4*>(out_norm + static_cast<size_t>(tok) * DIM)[tid] = ob;
+        if constexpr (WRITE_MXFP8) {
+            p2p_ar_hc_emit_mxfp8_quad_8(ob2, out_fp8, out_sf, tok, tid);
+        }
+    }
+
+    ds_pdl_trigger();
+}
+
+template <int SRC_MODE, int P2P_MODE>
+static inline cudaError_t p2p_launch_ar_hc_post_norm_5120_extra(
+    int out_extra,
+    int n_tokens,
+    cudaStream_t st,
+    const uint16_t* src_bf16,
+    const float* src_f32,
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    int topk,
+    int n_loaded_experts,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
+    const float* next_pre_mix,
+    const uint16_t* norm_weight,
+    uint16_t* out_norm,
+    uint8_t* out_fp8,
+    uint8_t* out_sf,
+    float eps,
+    DsP2pKernelArgs args) {
+    if (out_extra == -1) {
+        return ds_launch_pdl(
+            p2p_allreduce_hc_post_norm_5120_kernel<SRC_MODE, P2P_MODE, false, false>,
+            n_tokens, 640, 0, st,
+            src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
+            residual, post_mix, comb_mix, out_hc,
+            next_pre_mix, norm_weight, out_norm,
+            static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr), eps, args);
+    } else if (out_extra == 0) {
+        return ds_launch_pdl(
+            p2p_allreduce_hc_post_norm_5120_kernel<SRC_MODE, P2P_MODE, true, false>,
+            n_tokens, 640, 0, st,
+            src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
+            residual, post_mix, comb_mix, out_hc,
+            next_pre_mix, norm_weight, out_norm,
+            static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr), eps, args);
+    } else if (out_extra == 2 || out_extra == 4) {
+        return ds_launch_pdl(
+            p2p_allreduce_hc_post_norm_5120_kernel<SRC_MODE, P2P_MODE, true, true>,
+            n_tokens, 640, 0, st,
+            src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
+            residual, post_mix, comb_mix, out_hc,
+            next_pre_mix, norm_weight, out_norm,
+            out_fp8, out_sf, eps, args);
+    }
+    return cudaErrorInvalidValue;
+}
+
 extern "C" {
 
 int ds_cuda_discover_sm120_gpus(int* out_gpu_ids, int max_gpus, int* out_n_gpus) {
@@ -904,9 +1451,15 @@ int ds_p2p_init_mesh(const int* dev_ids, int n_gpus, size_t max_bytes_per_peer) 
         cudaMemset(g_p2p.peer_flags[r], 0, P2P_PEER_FLAGS_LEN * sizeof(uint32_t));
 
         if (g_p2p.local_ctrl[r]) cudaFree(g_p2p.local_ctrl[r]);
-        err = cudaMalloc(&g_p2p.local_ctrl[r], 24 * sizeof(uint32_t));
+        err = cudaMalloc(&g_p2p.local_ctrl[r], 40 * sizeof(uint32_t));
         if (err != cudaSuccess) { cudaSetDevice(prev_dev); return static_cast<int>(err); }
-        cudaMemset(g_p2p.local_ctrl[r], 0, 24 * sizeof(uint32_t));
+        cudaMemset(g_p2p.local_ctrl[r], 0, 40 * sizeof(uint32_t));
+
+        if (g_p2p.ar_hc_tmp[r]) cudaFree(g_p2p.ar_hc_tmp[r]);
+        const size_t init_ar_hc_bytes = static_cast<size_t>(64) * 5120 * sizeof(uint16_t);
+        err = cudaMalloc(&g_p2p.ar_hc_tmp[r], init_ar_hc_bytes);
+        if (err != cudaSuccess) { cudaSetDevice(prev_dev); return static_cast<int>(err); }
+        g_p2p.ar_hc_tmp_cap[r] = init_ar_hc_bytes;
 
         if (g_p2p.markov_part_buf[r]) cudaFree(g_p2p.markov_part_buf[r]);
         err = cudaMalloc(
@@ -1076,6 +1629,155 @@ int ds_p2p_allreduce_add_f32_to_bf16(
         if (err != cudaSuccess) return static_cast<int>(err);
     }
     return 0;
+}
+
+uint32_t* ds_p2p_get_w2_ctrl_ptr(int rank) {
+    if (rank < 0 || rank >= DS_MAX_GPUS) return nullptr;
+    return g_p2p.local_ctrl[rank];
+}
+
+int ds_p2p_allreduce_hc_post_norm_5120_bf16(
+    int rank,
+    const uint16_t* src_bf16,
+    const float* src_f32,
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    int topk,
+    int n_loaded_experts,
+    int src_mode,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
+    const float* next_pre_mix,
+    const uint16_t* norm_weight,
+    uint16_t* out_norm,
+    int n_tokens,
+    int out_extra,
+    float eps,
+    ds_stream_t stream) {
+    if (n_tokens <= 0) return 0;
+    if (src_mode < 0 || src_mode > 2) return static_cast<int>(cudaErrorInvalidValue);
+    if (out_extra != -1 && out_extra != 0 && out_extra != 2 && out_extra != 4) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (residual == nullptr || post_mix == nullptr || comb_mix == nullptr || out_hc == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (out_extra != -1 && (next_pre_mix == nullptr || norm_weight == nullptr || out_norm == nullptr)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (src_mode == 1 && src_f32 == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    auto st = static_cast<cudaStream_t>(stream);
+    uint8_t* dst_fp8 = nullptr;
+    uint8_t* dst_sf = nullptr;
+    if (out_extra == 2) ds_cublaslt_get_main_act_ptrs(&dst_fp8, &dst_sf);
+    if (out_extra == 4) ds_cublaslt_get_aux_act_ptrs(&dst_fp8, &dst_sf);
+
+    if (g_p2p.n_gpus <= 1) {
+        DsP2pKernelArgs args{};
+        args.rank = 0;
+        args.n_gpus = 1;
+        if (src_mode == 0) {
+            return static_cast<int>(p2p_launch_ar_hc_post_norm_5120_extra<0, 0>(
+                out_extra, n_tokens, st, src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
+                residual, post_mix, comb_mix, out_hc, next_pre_mix, norm_weight, out_norm,
+                dst_fp8, dst_sf, eps, args));
+        } else if (src_mode == 1) {
+            return static_cast<int>(p2p_launch_ar_hc_post_norm_5120_extra<1, 0>(
+                out_extra, n_tokens, st, src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
+                residual, post_mix, comb_mix, out_hc, next_pre_mix, norm_weight, out_norm,
+                dst_fp8, dst_sf, eps, args));
+        } else {
+            return static_cast<int>(p2p_launch_ar_hc_post_norm_5120_extra<2, 0>(
+                out_extra, n_tokens, st, src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
+                residual, post_mix, comb_mix, out_hc, next_pre_mix, norm_weight, out_norm,
+                dst_fp8, dst_sf, eps, args));
+        }
+    }
+
+    if (rank < 0 || rank >= g_p2p.n_gpus) return static_cast<int>(cudaErrorInvalidValue);
+    DsP2pKernelArgs args = make_p2p_args(rank);
+    const size_t msg_bytes = static_cast<size_t>(n_tokens) * 5120 * sizeof(uint16_t);
+    const bool pow2_gpus = (g_p2p.n_gpus >= 2) && ((g_p2p.n_gpus & (g_p2p.n_gpus - 1)) == 0);
+
+    // Fast Path 1: n_tokens == 1 -> 1-shot 1-CTA register-resident P2P AR + HC + Norm + MXFP8
+    if (n_tokens == 1 && msg_bytes <= g_p2p.max_bytes_per_peer) {
+        if (src_mode == 0) {
+            return static_cast<int>(p2p_launch_ar_hc_post_norm_5120_extra<0, 1>(
+                out_extra, 1, st, src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
+                residual, post_mix, comb_mix, out_hc, next_pre_mix, norm_weight, out_norm,
+                dst_fp8, dst_sf, eps, args));
+        } else if (src_mode == 1) {
+            return static_cast<int>(p2p_launch_ar_hc_post_norm_5120_extra<1, 1>(
+                out_extra, 1, st, src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
+                residual, post_mix, comb_mix, out_hc, next_pre_mix, norm_weight, out_norm,
+                dst_fp8, dst_sf, eps, args));
+        } else {
+            return static_cast<int>(p2p_launch_ar_hc_post_norm_5120_extra<2, 1>(
+                out_extra, 1, st, src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
+                residual, post_mix, comb_mix, out_hc, next_pre_mix, norm_weight, out_norm,
+                dst_fp8, dst_sf, eps, args));
+        }
+    }
+
+    // Fast Path 2: 2 <= n_tokens <= 16 & pow2 n_gpus -> 2-hop RHD register-resident AR + HC + Norm + MXFP8
+    if (n_tokens >= 2 && n_tokens <= 16 && pow2_gpus && msg_bytes <= g_p2p.max_bytes_per_peer) {
+        if (src_mode == 0) {
+            return static_cast<int>(p2p_launch_ar_hc_post_norm_5120_extra<0, 2>(
+                out_extra, n_tokens, st, src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
+                residual, post_mix, comb_mix, out_hc, next_pre_mix, norm_weight, out_norm,
+                dst_fp8, dst_sf, eps, args));
+        } else if (src_mode == 1) {
+            return static_cast<int>(p2p_launch_ar_hc_post_norm_5120_extra<1, 2>(
+                out_extra, n_tokens, st, src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
+                residual, post_mix, comb_mix, out_hc, next_pre_mix, norm_weight, out_norm,
+                dst_fp8, dst_sf, eps, args));
+        } else {
+            return static_cast<int>(p2p_launch_ar_hc_post_norm_5120_extra<2, 2>(
+                out_extra, n_tokens, st, src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
+                residual, post_mix, comb_mix, out_hc, next_pre_mix, norm_weight, out_norm,
+                dst_fp8, dst_sf, eps, args));
+        }
+    }
+
+    // Fallback Path: non-pow2 n_gpus (n_tokens >= 2) or n_tokens > 16 -> unfused AR + fused epilogue.
+    if (g_p2p.ar_hc_tmp[rank] == nullptr || g_p2p.ar_hc_tmp_cap[rank] < msg_bytes) {
+        if (g_p2p.ar_hc_tmp[rank]) cudaFree(g_p2p.ar_hc_tmp[rank]);
+        cudaError_t alloc_err = cudaMalloc(&g_p2p.ar_hc_tmp[rank], msg_bytes);
+        if (alloc_err != cudaSuccess) {
+            g_p2p.ar_hc_tmp[rank] = nullptr;
+            g_p2p.ar_hc_tmp_cap[rank] = 0;
+            return static_cast<int>(alloc_err);
+        }
+        g_p2p.ar_hc_tmp_cap[rank] = msg_bytes;
+    }
+    uint16_t* tmp_bf16 = g_p2p.ar_hc_tmp[rank];
+    const int n_elems = n_tokens * 5120;
+    int ar_rc = 0;
+    if (src_mode == 2) {
+        p2p_masked_topk_pack_5120_bf16_kernel<<<n_tokens, 640, 0, st>>>(
+            src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts, tmp_bf16);
+        cudaError_t pack_err = cudaGetLastError();
+        if (pack_err != cudaSuccess) return static_cast<int>(pack_err);
+        ar_rc = ds_p2p_allreduce_bf16(rank, tmp_bf16, tmp_bf16, n_elems, stream);
+    } else if (src_mode == 1) {
+        ar_rc = ds_p2p_allreduce_add_f32_to_bf16(rank, src_bf16, src_f32, tmp_bf16, n_elems, stream);
+    } else {
+        ar_rc = ds_p2p_allreduce_bf16(rank, src_bf16, tmp_bf16, n_elems, stream);
+    }
+    if (ar_rc != 0) return ar_rc;
+
+    DsP2pKernelArgs ep_args{};
+    ep_args.rank = 0;
+    ep_args.n_gpus = 1;
+    return static_cast<int>(p2p_launch_ar_hc_post_norm_5120_extra<0, 0>(
+        out_extra, n_tokens, st, tmp_bf16, nullptr, nullptr, nullptr, 0, 0,
+        residual, post_mix, comb_mix, out_hc, next_pre_mix, norm_weight, out_norm,
+        dst_fp8, dst_sf, eps, ep_args));
 }
 
 int ds_p2p_allreduce_f32_inplace(
@@ -3168,6 +3870,569 @@ __global__ void __launch_bounds__(256, 2) p2p_reducescatter_var_ring_colslice_q8
     }
 }
 
+// =============================================================================
+// Wave 37B: Tile-Signaled Single-Batch Overlap Ring Reduce-Scatter (SGLang PR #9660)
+// =============================================================================
+// Runs concurrently with W2 using <= 16 CTAs (<= 8.5% of 188 SMs so W2 always retains >= 172 SMs!).
+// Per column slice `sl in 0..n_slices-1`, waits on local GPU-scope acquire:
+//   ld_acquire_gpu_u32(&my_ctrl[24 + sl]) >= target_gen
+// where `target_gen = my_ctrl[32] + expected_signals(group_ws[0], signals_per_tile)`,
+// then reduces/scatters columns `[sl * slice_cols .. (sl + 1) * slice_cols)` across the ring
+// and advances `my_ctrl[32] = target_gen` after the final slice!
+
+template <bool ZERO_SRC_F32 = false>
+__global__ void __launch_bounds__(256, 2) p2p_single_gpu_tiled_add_f32_to_bf16_kernel(
+    uint16_t* __restrict__ work_bf16,
+    float* __restrict__ src_f32,
+    uint16_t* __restrict__ local_dst,
+    const int32_t* __restrict__ group_ws,
+    int n_rows,
+    int row_n8,
+    int slice_n8,
+    int n_slices,
+    int signals_per_tile,
+    uint32_t* __restrict__ my_ctrl) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bid = static_cast<int>(blockIdx.x);
+    const int n_blks = static_cast<int>(gridDim.x);
+    const bool use_ctrl = (my_ctrl != nullptr && group_ws != nullptr);
+
+    __shared__ uint32_t s_target_gen[8];
+    __shared__ uint32_t s_bar_gen;
+    if (tid == 0) {
+        if (use_ctrl) {
+            int nt = static_cast<int>(ld_acquire_gpu_u32(reinterpret_cast<const uint32_t*>(group_ws)));
+            uint32_t exp_sig = 0u;
+            if (nt > 0) {
+                exp_sig = (signals_per_tile > 0)
+                    ? (static_cast<uint32_t>(nt) * static_cast<uint32_t>(signals_per_tile))
+                    : 1u;
+            }
+            for (int sl = 0; sl < n_slices; ++sl) {
+                s_target_gen[sl] = ld_acquire_gpu_u32(&my_ctrl[32 + sl]) + exp_sig;
+            }
+            s_bar_gen = ld_acquire_gpu_u32(&my_ctrl[6]);
+        }
+    }
+    __syncthreads();
+
+    uint4* w4 = reinterpret_cast<uint4*>(work_bf16);
+    uint4* d4 = (local_dst != nullptr) ? reinterpret_cast<uint4*>(local_dst) : w4;
+    const int total = n_rows * slice_n8;
+
+    for (int sl = 0; sl < n_slices; ++sl) {
+        if (use_ctrl) {
+            const uint32_t tgt = s_target_gen[sl];
+            if (tid == 0) {
+                while (ld_acquire_gpu_u32(&my_ctrl[24 + sl]) < tgt) {}
+            }
+            __syncthreads();
+        }
+        const int col_off_n8 = sl * slice_n8;
+        for (int i = bid * blockDim.x + tid; i < total; i += n_blks * blockDim.x) {
+            int r = i / slice_n8;
+            int c = i - r * slice_n8;
+            int idx = r * row_n8 + col_off_n8 + c;
+            uint4 bv = w4[idx];
+            if (src_f32 != nullptr) {
+                d4[idx] = bf16_add_f32_u4<ZERO_SRC_F32>(bv, src_f32, idx);
+            } else if (d4 != w4) {
+                d4[idx] = bv;
+            }
+        }
+    }
+
+    if (use_ctrl) {
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            if (n_blks == 1) {
+                for (int sl = 0; sl < n_slices; ++sl) {
+                    st_release_gpu_u32(&my_ctrl[32 + sl], s_target_gen[sl]);
+                }
+            } else {
+                uint32_t next_gen = s_bar_gen + 1u;
+                uint32_t done = atom_add_acq_rel_gpu_u32(&my_ctrl[5], 1u) + 1u;
+                if (done == static_cast<uint32_t>(n_blks)) {
+                    my_ctrl[5] = 0u;
+                    for (int sl = 0; sl < n_slices; ++sl) {
+                        st_release_gpu_u32(&my_ctrl[32 + sl], s_target_gen[sl]);
+                    }
+                    st_release_gpu_u32(&my_ctrl[6], next_gen);
+                } else {
+                    while (ld_acquire_gpu_u32(&my_ctrl[6]) < next_gen) {}
+                }
+            }
+        }
+    }
+}
+
+template <bool ZERO_SRC_F32 = false>
+__global__ void __launch_bounds__(256, 2) p2p_reducescatter_var_ring_tiled_bf16_kernel(
+    uint16_t* __restrict__ work_bf16,
+    float* __restrict__ src_f32,
+    uint16_t* __restrict__ local_dst,
+    const int32_t* __restrict__ group_ws,
+    int row_n8,
+    int slice_n8,
+    int n_slices,
+    int signals_per_tile,
+    DsP2pVarSlices tok_sl,
+    DsP2pKernelArgs args) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bid = static_cast<int>(blockIdx.x);
+    const int n_blks = static_cast<int>(gridDim.x);
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const int next = (rank + 1 == n_gpus) ? 0 : (rank + 1);
+    const int prev = (rank == 0) ? (n_gpus - 1) : (rank - 1);
+
+    __shared__ uint32_t s_base_epoch;
+    __shared__ uint32_t s_bar_gen;
+    __shared__ uint32_t s_target_gen[8];
+    if (tid == 0) {
+        s_base_epoch = ld_acquire_gpu_u32(&args.my_ctrl[4]);
+        s_bar_gen = ld_acquire_gpu_u32(&args.my_ctrl[6]);
+        int nt = (group_ws != nullptr)
+            ? static_cast<int>(ld_acquire_gpu_u32(reinterpret_cast<const uint32_t*>(group_ws)))
+            : 0;
+        uint32_t exp_sig = 0u;
+        if (nt > 0) {
+            exp_sig = (signals_per_tile > 0)
+                ? (static_cast<uint32_t>(nt) * static_cast<uint32_t>(signals_per_tile))
+                : 1u;
+        }
+        for (int sl = 0; sl < n_slices; ++sl) {
+            s_target_gen[sl] = ld_acquire_gpu_u32(&args.my_ctrl[32 + sl]) + exp_sig;
+        }
+    }
+    __syncthreads();
+    const uint32_t base_epoch = s_base_epoch;
+    uint32_t bar_gen = s_bar_gen;
+
+    uint4* work4 = reinterpret_cast<uint4*>(work_bf16);
+    const int total_steps = n_gpus - 1;
+
+    for (int sl = 0; sl < n_slices; ++sl) {
+        const uint32_t tgt = s_target_gen[sl];
+        if (tid == 0) {
+            while (ld_acquire_gpu_u32(&args.my_ctrl[24 + sl]) < tgt) {}
+        }
+        __syncthreads();
+
+        const int col_off_n8 = sl * slice_n8;
+        for (int s = 0; s < total_steps; ++s) {
+            const int send_owner = (rank - 1 - s + 2 * n_gpus) % n_gpus;
+            const int recv_owner = (rank - 2 - s + 2 * n_gpus) % n_gpus;
+            const int send_tok_off = tok_sl.offsets[send_owner];
+            const int send_len = tok_sl.lens[send_owner] * slice_n8;
+            const int recv_tok_off = tok_sl.offsets[recv_owner];
+            const int recv_len = tok_sl.lens[recv_owner] * slice_n8;
+
+            const uint32_t step_epoch = base_epoch + static_cast<uint32_t>(sl * total_steps + s + 1);
+            const uint32_t slot = step_epoch & 1u;
+
+            if (send_len > 0) {
+                uint4* next_dst = reinterpret_cast<uint4*>(args.peer_recv[next][slot]);
+                const int chunk = (send_len + n_blks - 1) / n_blks;
+                const int c_start = bid * chunk;
+                const int c_end = min(send_len, c_start + chunk);
+                if (s == 0 && src_f32 != nullptr) {
+                    int i = c_start + tid;
+                    for (; i + 768 < c_end; i += 1024) {
+                        int r0 = i / slice_n8, c0 = i - r0 * slice_n8;
+                        int r1 = (i + 256) / slice_n8, c1 = (i + 256) - r1 * slice_n8;
+                        int r2 = (i + 512) / slice_n8, c2 = (i + 512) - r2 * slice_n8;
+                        int r3 = (i + 768) / slice_n8, c3 = (i + 768) - r3 * slice_n8;
+                        int idx0 = (send_tok_off + r0) * row_n8 + col_off_n8 + c0;
+                        int idx1 = (send_tok_off + r1) * row_n8 + col_off_n8 + c1;
+                        int idx2 = (send_tok_off + r2) * row_n8 + col_off_n8 + c2;
+                        int idx3 = (send_tok_off + r3) * row_n8 + col_off_n8 + c3;
+                        uint4 v0 = bf16_add_f32_u4<ZERO_SRC_F32>(work4[idx0], src_f32, idx0);
+                        uint4 v1 = bf16_add_f32_u4<ZERO_SRC_F32>(work4[idx1], src_f32, idx1);
+                        uint4 v2 = bf16_add_f32_u4<ZERO_SRC_F32>(work4[idx2], src_f32, idx2);
+                        uint4 v3 = bf16_add_f32_u4<ZERO_SRC_F32>(work4[idx3], src_f32, idx3);
+                        next_dst[i] = v0;
+                        next_dst[i + 256] = v1;
+                        next_dst[i + 512] = v2;
+                        next_dst[i + 768] = v3;
+                    }
+                    for (; i < c_end; i += 256) {
+                        int r = i / slice_n8, c = i - r * slice_n8;
+                        int idx = (send_tok_off + r) * row_n8 + col_off_n8 + c;
+                        next_dst[i] = bf16_add_f32_u4<ZERO_SRC_F32>(work4[idx], src_f32, idx);
+                    }
+                } else {
+                    int i = c_start + tid;
+                    for (; i + 768 < c_end; i += 1024) {
+                        int r0 = i / slice_n8, c0 = i - r0 * slice_n8;
+                        int r1 = (i + 256) / slice_n8, c1 = (i + 256) - r1 * slice_n8;
+                        int r2 = (i + 512) / slice_n8, c2 = (i + 512) - r2 * slice_n8;
+                        int r3 = (i + 768) / slice_n8, c3 = (i + 768) - r3 * slice_n8;
+                        uint4 v0 = work4[(send_tok_off + r0) * row_n8 + col_off_n8 + c0];
+                        uint4 v1 = work4[(send_tok_off + r1) * row_n8 + col_off_n8 + c1];
+                        uint4 v2 = work4[(send_tok_off + r2) * row_n8 + col_off_n8 + c2];
+                        uint4 v3 = work4[(send_tok_off + r3) * row_n8 + col_off_n8 + c3];
+                        next_dst[i] = v0;
+                        next_dst[i + 256] = v1;
+                        next_dst[i + 512] = v2;
+                        next_dst[i + 768] = v3;
+                    }
+                    for (; i < c_end; i += 256) {
+                        int r = i / slice_n8, c = i - r * slice_n8;
+                        next_dst[i] = work4[(send_tok_off + r) * row_n8 + col_off_n8 + c];
+                    }
+                }
+            }
+
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence_system();
+                uint32_t next_gen = bar_gen + 1u;
+                uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[5], 1u) + 1u;
+                if (done == static_cast<uint32_t>(n_blks)) {
+                    args.my_ctrl[5] = 0u;
+                    st_release_sys_u32(&args.peer_flags[next][DS_MAX_GPUS], step_epoch);
+                    while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS]) < step_epoch) {}
+                    st_release_gpu_u32(&args.my_ctrl[6], next_gen);
+                } else {
+                    while (ld_acquire_gpu_u32(&args.my_ctrl[6]) < next_gen) {}
+                }
+                bar_gen = next_gen;
+            }
+            __syncthreads();
+
+            if (recv_len > 0) {
+                const uint4* my_recv = reinterpret_cast<const uint4*>(args.peer_recv[rank][slot]);
+                const bool is_final_step = (s + 1 == total_steps);
+                uint4* out4 = (is_final_step && local_dst != nullptr)
+                    ? reinterpret_cast<uint4*>(local_dst)
+                    : work4;
+                const int dst_tok_base = (is_final_step && local_dst != nullptr) ? 0 : recv_tok_off;
+                const int chunk = (recv_len + n_blks - 1) / n_blks;
+                const int c_start = bid * chunk;
+                const int c_end = min(recv_len, c_start + chunk);
+                int i = c_start + tid;
+                for (; i + 768 < c_end; i += 1024) {
+                    int r0 = i / slice_n8, c0 = i - r0 * slice_n8;
+                    int r1 = (i + 256) / slice_n8, c1 = (i + 256) - r1 * slice_n8;
+                    int r2 = (i + 512) / slice_n8, c2 = (i + 512) - r2 * slice_n8;
+                    int r3 = (i + 768) / slice_n8, c3 = (i + 768) - r3 * slice_n8;
+                    int idx0 = (recv_tok_off + r0) * row_n8 + col_off_n8 + c0;
+                    int idx1 = (recv_tok_off + r1) * row_n8 + col_off_n8 + c1;
+                    int idx2 = (recv_tok_off + r2) * row_n8 + col_off_n8 + c2;
+                    int idx3 = (recv_tok_off + r3) * row_n8 + col_off_n8 + c3;
+                    uint4 o0 = bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(work4[idx0], my_recv[i], src_f32, idx0);
+                    uint4 o1 = bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(work4[idx1], my_recv[i + 256], src_f32, idx1);
+                    uint4 o2 = bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(work4[idx2], my_recv[i + 512], src_f32, idx2);
+                    uint4 o3 = bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(work4[idx3], my_recv[i + 768], src_f32, idx3);
+                    out4[(dst_tok_base + r0) * row_n8 + col_off_n8 + c0] = o0;
+                    out4[(dst_tok_base + r1) * row_n8 + col_off_n8 + c1] = o1;
+                    out4[(dst_tok_base + r2) * row_n8 + col_off_n8 + c2] = o2;
+                    out4[(dst_tok_base + r3) * row_n8 + col_off_n8 + c3] = o3;
+                }
+                for (; i < c_end; i += 256) {
+                    int r = i / slice_n8, c = i - r * slice_n8;
+                    int idx = (recv_tok_off + r) * row_n8 + col_off_n8 + c;
+                    out4[(dst_tok_base + r) * row_n8 + col_off_n8 + c] =
+                        bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(work4[idx], my_recv[i], src_f32, idx);
+                }
+            }
+
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence();
+                uint32_t next_gen = bar_gen + 1u;
+                uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[5], 1u) + 1u;
+                if (done == static_cast<uint32_t>(n_blks)) {
+                    args.my_ctrl[5] = 0u;
+                    st_release_sys_u32(&args.peer_flags[prev][DS_MAX_GPUS + 1], step_epoch);
+                    const bool is_very_last = (sl + 1 == n_slices) && (s + 1 == total_steps);
+                    if (!is_very_last) {
+                        while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS + 1]) + 2u < step_epoch + 1u) {}
+                    } else {
+                        while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS + 1]) < step_epoch) {}
+                        st_release_gpu_u32(&args.my_ctrl[4], step_epoch);
+                        for (int s_upd = 0; s_upd < n_slices; ++s_upd) {
+                            st_release_gpu_u32(&args.my_ctrl[32 + s_upd], s_target_gen[s_upd]);
+                        }
+                    }
+                    st_release_gpu_u32(&args.my_ctrl[6], next_gen);
+                } else {
+                    while (ld_acquire_gpu_u32(&args.my_ctrl[6]) < next_gen) {}
+                }
+                bar_gen = next_gen;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <bool ZERO_SRC_F32 = false>
+__global__ void __launch_bounds__(256, 2) p2p_reducescatter_var_ring_tiled_q8_kernel(
+    uint16_t* __restrict__ work_bf16,
+    float* __restrict__ src_f32,
+    uint16_t* __restrict__ local_dst,
+    const int32_t* __restrict__ group_ws,
+    int hidden_dim,
+    int slice_cols,
+    int n_slices,
+    int signals_per_tile,
+    DsP2pVarSlices tok_sl,
+    DsP2pKernelArgs args) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bid = static_cast<int>(blockIdx.x);
+    const int n_blks = static_cast<int>(gridDim.x);
+    const int sw = tid >> 2;
+    const int slane = tid & 3;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const int next = (rank + 1 == n_gpus) ? 0 : (rank + 1);
+    const int prev = (rank == 0) ? (n_gpus - 1) : (rank - 1);
+    const int row_n8 = hidden_dim >> 3;
+    const int blks_per_row = slice_cols >> 5;
+
+    __shared__ uint32_t s_base_epoch;
+    __shared__ uint32_t s_bar_gen;
+    __shared__ uint32_t s_target_gen[8];
+    __shared__ uint4 s_pkt[2][Q8_PKT_U4];
+    if (tid == 0) {
+        s_base_epoch = ld_acquire_gpu_u32(&args.my_ctrl[4]);
+        s_bar_gen = ld_acquire_gpu_u32(&args.my_ctrl[6]);
+        int nt = (group_ws != nullptr)
+            ? static_cast<int>(ld_acquire_gpu_u32(reinterpret_cast<const uint32_t*>(group_ws)))
+            : 0;
+        uint32_t exp_sig = 0u;
+        if (nt > 0) {
+            exp_sig = (signals_per_tile > 0)
+                ? (static_cast<uint32_t>(nt) * static_cast<uint32_t>(signals_per_tile))
+                : 1u;
+        }
+        for (int sl = 0; sl < n_slices; ++sl) {
+            s_target_gen[sl] = ld_acquire_gpu_u32(&args.my_ctrl[32 + sl]) + exp_sig;
+        }
+    }
+    __syncthreads();
+    const uint32_t base_epoch = s_base_epoch;
+    uint32_t bar_gen = s_bar_gen;
+
+    uint4* work4 = reinterpret_cast<uint4*>(work_bf16);
+    const int total_steps = n_gpus - 1;
+    const int r_step = 64 / blks_per_row;
+    const int cb_step = 64 - r_step * blks_per_row;
+
+    for (int sl = 0; sl < n_slices; ++sl) {
+        const uint32_t tgt = s_target_gen[sl];
+        if (tid == 0) {
+            while (ld_acquire_gpu_u32(&args.my_ctrl[24 + sl]) < tgt) {}
+        }
+        __syncthreads();
+
+        const int col_off_n8 = (sl * slice_cols) >> 3;
+        for (int s = 0; s < total_steps; ++s) {
+            const int send_owner = (rank - 1 - s + 2 * n_gpus) % n_gpus;
+            const int recv_owner = (rank - 2 - s + 2 * n_gpus) % n_gpus;
+            const int send_tok_off = tok_sl.offsets[send_owner];
+            const int send_blks = tok_sl.lens[send_owner] * blks_per_row;
+            const int recv_tok_off = tok_sl.offsets[recv_owner];
+            const int recv_blks = tok_sl.lens[recv_owner] * blks_per_row;
+
+            const uint32_t step_epoch = base_epoch + static_cast<uint32_t>(sl * total_steps + s + 1);
+            const uint32_t slot = step_epoch & 1u;
+
+            if (send_blks > 0) {
+                uint4* next_pkt4 = reinterpret_cast<uint4*>(args.peer_recv[next][slot]);
+                const int n_pkts = (send_blks + Q8_PKT_BLKS - 1) / Q8_PKT_BLKS;
+                const int p_start = (n_pkts * bid) / n_blks;
+                const int p_end   = (n_pkts * (bid + 1)) / n_blks;
+                const bool add_f32 = (s == 0 && src_f32 != nullptr);
+
+                for (int p = p_start; p < p_end; ++p) {
+                    const int cur_buf = (p - p_start) & 1;
+                    uint2* s_q2 = reinterpret_cast<uint2*>(s_pkt[cur_buf]);
+                    uint16_t* s_sc_bf16 = reinterpret_cast<uint16_t*>(s_pkt[cur_buf] + 512);
+                    const int b0 = p * Q8_PKT_BLKS;
+                    const int cnt = min(Q8_PKT_BLKS, send_blks - b0);
+                    int b_init = b0 + sw;
+                    int r_cur = b_init / blks_per_row;
+                    int cb_cur = b_init - r_cur * blks_per_row;
+
+#pragma unroll
+                    for (int sub = 0; sub < 4; ++sub) {
+                        const int lb = (sub << 6) + sw;
+                        if (lb < cnt) {
+                            int idx_u4 = (send_tok_off + r_cur) * row_n8 + col_off_n8 + (cb_cur << 2) + slane;
+                            uint4 bv = work4[idx_u4];
+                            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+                            float2 c0 = __bfloat1622float2(b2[0]);
+                            float2 c1 = __bfloat1622float2(b2[1]);
+                            float2 c2 = __bfloat1622float2(b2[2]);
+                            float2 c3 = __bfloat1622float2(b2[3]);
+                            if (add_f32) {
+                                float4* f4 = reinterpret_cast<float4*>(src_f32);
+                                float4 f0 = f4[idx_u4 * 2];
+                                float4 f1 = f4[idx_u4 * 2 + 1];
+                                if constexpr (ZERO_SRC_F32) {
+                                    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                    f4[idx_u4 * 2] = z4;
+                                    f4[idx_u4 * 2 + 1] = z4;
+                                }
+                                c0.x += f0.x; c0.y += f0.y; c1.x += f0.z; c1.y += f0.w;
+                                c2.x += f1.x; c2.y += f1.y; c3.x += f1.z; c3.y += f1.w;
+                            }
+                            float amax = fmaxf(
+                                fmaxf(fmaxf(fabsf(c0.x), fabsf(c0.y)), fmaxf(fabsf(c1.x), fabsf(c1.y))),
+                                fmaxf(fmaxf(fabsf(c2.x), fabsf(c2.y)), fmaxf(fabsf(c3.x), fabsf(c3.y))));
+                            unsigned mask = __activemask();
+                            amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+                            amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2));
+
+                            float scale = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+                            uint16_t sc_bf = f32_to_bf16(scale);
+                            float sc_exact = bf16_to_f32(sc_bf);
+                            float inv_s = (sc_exact > 0.0f) ? (1.0f / sc_exact) : 0.0f;
+                            uint2 q2;
+                            q2.x = pack_i8x4(c0.x, c0.y, c1.x, c1.y, inv_s);
+                            q2.y = pack_i8x4(c2.x, c2.y, c3.x, c3.y, inv_s);
+                            s_q2[(lb << 2) + slane] = q2;
+                            if (slane == 0) s_sc_bf16[lb] = sc_bf;
+
+                            r_cur += r_step;
+                            cb_cur += cb_step;
+                            if (cb_cur >= blks_per_row) { cb_cur -= blks_per_row; ++r_cur; }
+                        }
+                    }
+                    __syncthreads();
+                    uint4* dst_p = next_pkt4 + static_cast<size_t>(p) * Q8_PKT_U4;
+                    dst_p[tid]       = s_pkt[cur_buf][tid];
+                    dst_p[tid + 256] = s_pkt[cur_buf][tid + 256];
+                    if (tid < 32) dst_p[512 + tid] = s_pkt[cur_buf][512 + tid];
+                }
+            }
+
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence_system();
+                uint32_t next_gen = bar_gen + 1u;
+                uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[5], 1u) + 1u;
+                if (done == static_cast<uint32_t>(n_blks)) {
+                    args.my_ctrl[5] = 0u;
+                    st_release_sys_u32(&args.peer_flags[next][DS_MAX_GPUS], step_epoch);
+                    while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS]) < step_epoch) {}
+                    st_release_gpu_u32(&args.my_ctrl[6], next_gen);
+                } else {
+                    while (ld_acquire_gpu_u32(&args.my_ctrl[6]) < next_gen) {}
+                }
+                bar_gen = next_gen;
+            }
+            __syncthreads();
+
+            if (recv_blks > 0) {
+                const uint4* recv_pkt4 = reinterpret_cast<const uint4*>(args.peer_recv[rank][slot]);
+                const bool is_final_step = (s + 1 == total_steps);
+                uint4* out4 = (is_final_step && local_dst != nullptr)
+                    ? reinterpret_cast<uint4*>(local_dst)
+                    : work4;
+                const int dst_tok_base = (is_final_step && local_dst != nullptr) ? 0 : recv_tok_off;
+                const int n_pkts = (recv_blks + Q8_PKT_BLKS - 1) / Q8_PKT_BLKS;
+                const int p_start = (n_pkts * bid) / n_blks;
+                const int p_end   = (n_pkts * (bid + 1)) / n_blks;
+
+                for (int p = p_start; p < p_end; ++p) {
+                    const uint4* pkt = recv_pkt4 + static_cast<size_t>(p) * Q8_PKT_U4;
+                    const uint2* pkt_q2 = reinterpret_cast<const uint2*>(pkt);
+                    const uint16_t* pkt_sc = reinterpret_cast<const uint16_t*>(pkt + 512);
+                    const int b0 = p * Q8_PKT_BLKS;
+                    const int cnt = min(Q8_PKT_BLKS, recv_blks - b0);
+                    int b_init = b0 + sw;
+                    int r_cur = b_init / blks_per_row;
+                    int cb_cur = b_init - r_cur * blks_per_row;
+
+#pragma unroll
+                    for (int sub = 0; sub < 4; ++sub) {
+                        const int lb = (sub << 6) + sw;
+                        if (lb < cnt) {
+                            int src_u4 = (recv_tok_off + r_cur) * row_n8 + col_off_n8 + (cb_cur << 2) + slane;
+                            int dst_u4 = (dst_tok_base + r_cur) * row_n8 + col_off_n8 + (cb_cur << 2) + slane;
+
+                            uint2 q2 = pkt_q2[(lb << 2) + slane];
+                            float sc = bf16_to_f32(__ldg(&pkt_sc[lb]));
+                            float q0 = static_cast<float>(static_cast<int8_t>(q2.x & 0xFFu)) * sc;
+                            float q1 = static_cast<float>(static_cast<int8_t>((q2.x >> 8) & 0xFFu)) * sc;
+                            float q2v = static_cast<float>(static_cast<int8_t>((q2.x >> 16) & 0xFFu)) * sc;
+                            float q3 = static_cast<float>(static_cast<int8_t>((q2.x >> 24) & 0xFFu)) * sc;
+                            float q4 = static_cast<float>(static_cast<int8_t>(q2.y & 0xFFu)) * sc;
+                            float q5 = static_cast<float>(static_cast<int8_t>((q2.y >> 8) & 0xFFu)) * sc;
+                            float q6 = static_cast<float>(static_cast<int8_t>((q2.y >> 16) & 0xFFu)) * sc;
+                            float q7 = static_cast<float>(static_cast<int8_t>((q2.y >> 24) & 0xFFu)) * sc;
+
+                            uint4 lv = work4[src_u4];
+                            const __nv_bfloat162* l2 = reinterpret_cast<const __nv_bfloat162*>(&lv);
+                            float2 a0 = __bfloat1622float2(l2[0]);
+                            float2 a1 = __bfloat1622float2(l2[1]);
+                            float2 a2 = __bfloat1622float2(l2[2]);
+                            float2 a3 = __bfloat1622float2(l2[3]);
+                            a0.x += q0; a0.y += q1; a1.x += q2v; a1.y += q3;
+                            a2.x += q4; a2.y += q5; a3.x += q6; a3.y += q7;
+                            if (src_f32 != nullptr) {
+                                float4* f4 = reinterpret_cast<float4*>(src_f32);
+                                float4 f0 = f4[src_u4 * 2];
+                                float4 f1 = f4[src_u4 * 2 + 1];
+                                if constexpr (ZERO_SRC_F32) {
+                                    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                    f4[src_u4 * 2] = z4;
+                                    f4[src_u4 * 2 + 1] = z4;
+                                }
+                                a0.x += f0.x; a0.y += f0.y; a1.x += f0.z; a1.y += f0.w;
+                                a2.x += f1.x; a2.y += f1.y; a3.x += f1.z; a3.y += f1.w;
+                            }
+                            __nv_bfloat162 o0 = __floats2bfloat162_rn(a0.x, a0.y);
+                            __nv_bfloat162 o1 = __floats2bfloat162_rn(a1.x, a1.y);
+                            __nv_bfloat162 o2 = __floats2bfloat162_rn(a2.x, a2.y);
+                            __nv_bfloat162 o3 = __floats2bfloat162_rn(a3.x, a3.y);
+                            out4[dst_u4] = make_uint4(
+                                *reinterpret_cast<const uint32_t*>(&o0),
+                                *reinterpret_cast<const uint32_t*>(&o1),
+                                *reinterpret_cast<const uint32_t*>(&o2),
+                                *reinterpret_cast<const uint32_t*>(&o3));
+
+                            r_cur += r_step;
+                            cb_cur += cb_step;
+                            if (cb_cur >= blks_per_row) { cb_cur -= blks_per_row; ++r_cur; }
+                        }
+                    }
+                }
+            }
+
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence();
+                uint32_t next_gen = bar_gen + 1u;
+                uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[5], 1u) + 1u;
+                if (done == static_cast<uint32_t>(n_blks)) {
+                    args.my_ctrl[5] = 0u;
+                    st_release_sys_u32(&args.peer_flags[prev][DS_MAX_GPUS + 1], step_epoch);
+                    const bool is_very_last = (sl + 1 == n_slices) && (s + 1 == total_steps);
+                    if (!is_very_last) {
+                        while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS + 1]) + 2u < step_epoch + 1u) {}
+                    } else {
+                        while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS + 1]) < step_epoch) {}
+                        st_release_gpu_u32(&args.my_ctrl[4], step_epoch);
+                        for (int s_upd = 0; s_upd < n_slices; ++s_upd) {
+                            st_release_gpu_u32(&args.my_ctrl[32 + s_upd], s_target_gen[s_upd]);
+                        }
+                    }
+                    st_release_gpu_u32(&args.my_ctrl[6], next_gen);
+                } else {
+                    while (ld_acquire_gpu_u32(&args.my_ctrl[6]) < next_gen) {}
+                }
+                bar_gen = next_gen;
+            }
+            __syncthreads();
+        }
+    }
+}
+
 extern "C" {
 
 static inline int p2p_reducescatter_var_colslice_impl(
@@ -3387,6 +4652,103 @@ int ds_p2p_reducescatter_var_bf16_zero_f32(
     return p2p_reducescatter_var_full_impl(
         rank, work_bf16, src_f32, local_dst,
         rank_counts, hidden_dim, false, zero_src_f32, stream);
+}
+
+int ds_p2p_reducescatter_var_ring_tiled_add_f32_to_bf16(
+    int rank,
+    uint16_t* work_bf16,
+    float* src_f32,
+    uint16_t* local_dst,
+    const int32_t* rank_token_counts,
+    const int32_t* group_ws,
+    int hidden_dim,
+    int n_slices,
+    int signals_per_tile,
+    int zero_src_f32,
+    ds_stream_t stream) {
+    if (n_slices < 1 || n_slices > 8 || hidden_dim <= 0 || (hidden_dim % n_slices) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int slice_cols = hidden_dim / n_slices;
+    if ((hidden_dim & 7) != 0 || (slice_cols & 7) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int eff_sig_per_tile = (signals_per_tile == 0)
+        ? max(1, slice_cols / 128)
+        : signals_per_tile;
+    if (group_ws == nullptr) {
+        group_ws = ds_moe_get_group_ws_ptr();
+    }
+    const bool do_zero = (zero_src_f32 != 0 && src_f32 != nullptr);
+    auto st = static_cast<cudaStream_t>(stream);
+
+    if (g_p2p.n_gpus <= 1) {
+        int cnt = (rank_token_counts != nullptr) ? rank_token_counts[0] : 0;
+        if (cnt <= 0) return 0;
+        const int row_n8 = hidden_dim >> 3;
+        const int slice_n8 = slice_cols >> 3;
+        const int total_u4 = cnt * slice_n8;
+        // Deadlock invariant: gridDim.x <= 16 CTAs so W2 always retains >= 172 SMs.
+        const int blks = max(1, min(16, (total_u4 + 255) / 256));
+        uint32_t* my_ctrl = (rank >= 0 && rank < DS_MAX_GPUS) ? g_p2p.local_ctrl[rank] : nullptr;
+        if (do_zero) {
+            p2p_single_gpu_tiled_add_f32_to_bf16_kernel<true><<<blks, 256, 0, st>>>(
+                work_bf16, src_f32, local_dst, group_ws,
+                cnt, row_n8, slice_n8, n_slices, eff_sig_per_tile, my_ctrl);
+        } else {
+            p2p_single_gpu_tiled_add_f32_to_bf16_kernel<false><<<blks, 256, 0, st>>>(
+                work_bf16, src_f32, local_dst, group_ws,
+                cnt, row_n8, slice_n8, n_slices, eff_sig_per_tile, my_ctrl);
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
+
+    if (rank < 0 || rank >= g_p2p.n_gpus || rank_token_counts == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    DsP2pVarSlices tok_sl{};
+    int cur_tok = 0;
+    int max_tok = 0;
+    for (int r = 0; r < g_p2p.n_gpus; ++r) {
+        tok_sl.offsets[r] = cur_tok;
+        tok_sl.lens[r] = rank_token_counts[r];
+        cur_tok += rank_token_counts[r];
+        if (rank_token_counts[r] > max_tok) max_tok = rank_token_counts[r];
+    }
+    if (cur_tok <= 0) return 0;
+
+    DsP2pKernelArgs args = make_p2p_args(rank);
+    // CRITICAL DEADLOCK INVARIANT: gridDim.x <= 16 CTAs (<= 8.5% of 188 SMs) for both Q8 and BF16!
+    if (use_q8_reducescatter() && cur_tok >= 64 && (hidden_dim & 31) == 0 && (slice_cols & 31) == 0) {
+        const int max_blks32 = max_tok * (slice_cols >> 5);
+        const int n_pkts = (max_blks32 + Q8_PKT_BLKS - 1) / Q8_PKT_BLKS;
+        const int blks = max(1, min(16, n_pkts));
+        if (do_zero) {
+            p2p_reducescatter_var_ring_tiled_q8_kernel<true><<<blks, 256, 0, st>>>(
+                work_bf16, src_f32, local_dst, group_ws,
+                hidden_dim, slice_cols, n_slices, eff_sig_per_tile, tok_sl, args);
+        } else {
+            p2p_reducescatter_var_ring_tiled_q8_kernel<false><<<blks, 256, 0, st>>>(
+                work_bf16, src_f32, local_dst, group_ws,
+                hidden_dim, slice_cols, n_slices, eff_sig_per_tile, tok_sl, args);
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
+
+    const int row_n8 = hidden_dim >> 3;
+    const int slice_n8 = slice_cols >> 3;
+    const int max_u4 = max_tok * slice_n8;
+    const int blks = max(1, min(16, (max_u4 + 255) / 256));
+    if (do_zero) {
+        p2p_reducescatter_var_ring_tiled_bf16_kernel<true><<<blks, 256, 0, st>>>(
+            work_bf16, src_f32, local_dst, group_ws,
+            row_n8, slice_n8, n_slices, eff_sig_per_tile, tok_sl, args);
+    } else {
+        p2p_reducescatter_var_ring_tiled_bf16_kernel<false><<<blks, 256, 0, st>>>(
+            work_bf16, src_f32, local_dst, group_ws,
+            row_n8, slice_n8, n_slices, eff_sig_per_tile, tok_sl, args);
+    }
+    return static_cast<int>(cudaGetLastError());
 }
 
 struct DsP2pTpSlices {
@@ -6459,14 +7821,17 @@ __global__ void p2p_sharded_reject_step2_eval_kernel(
 }
 
 // Reject-Verify Step 3a:
-// - If stochastic & `n_accept == k_steps` (or `draft_local_logits == nullptr`): exact nucleus-masked
-//   bonus draw from target `p` via Gumbel-Max!
+// - If stochastic & `n_accept == k_steps`: exact nucleus-masked bonus draw from target `p` via Gumbel-Max!
+// - If stochastic & `n_accept < k_steps` & `draft_local_logits == nullptr` (point-mass q(d_j) = 1.0,
+//   e.g. SA-16 / Copy Drafts): exact zero-bias Leviathan/Chen residual draw from `p` with ONLY
+//   the rejected draft token `d_j = draft_ids[r * k_steps + n_acc]` masked out (`p_res(d_j) = 0`)!
 // - If stochastic & `n_accept < k_steps` & `draft_local_logits != nullptr`:
 //     * If `draft_q_meta_3f != nullptr`: O(1) direct load of `(q_max, q_tau, q_z_nuc)` (zero draft scan!).
 //     * Else: exact `(global_max_q, global_Z_q, global_argmax_q)` of rejected draft row!
 __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_kernel(
     const float* __restrict__ target_local_logits,
     const float* __restrict__ draft_local_logits,
+    const uint32_t* __restrict__ draft_ids,
     const float* __restrict__ draft_q_meta_3f,
     const float* __restrict__ temperatures,
     const uint64_t* __restrict__ rng_seeds,
@@ -6516,7 +7881,11 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_k
         const float tau_p = sc->p_tau[p_row];
         const float z_p = sc->p_z_nuc[p_row];
         const uint32_t am_p = sc->p_argmax[p_row];
-        if (tau_p >= m_p && z_p <= 1.0f && am_p != DS_INVALID_TOKEN_ID) {
+        const uint32_t mask_rej_tok =
+            (draft_local_logits == nullptr && n_acc < k_steps && draft_ids != nullptr)
+                ? draft_ids[static_cast<size_t>(r) * k_steps + n_acc]
+                : DS_INVALID_TOKEN_ID;
+        if (tau_p >= m_p && z_p <= 1.0f && am_p != DS_INVALID_TOKEN_ID && am_p != mask_rej_tok) {
             if (tid == 0) {
                 final_v0 = 0.0f;
                 final_idx = am_p;
@@ -6530,6 +7899,7 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_k
             float bg = -3.402823466e+38f;
             uint32_t bi = DS_INVALID_TOKEN_ID;
             auto visit_bonus = [&](float lv, uint32_t gv) {
+                if (gv == mask_rej_tok) return;
                 float sv = lv * inv_t;
                 if (ds_in_nucleus(sv, m_p, tau_p, z_p, gv, am_p)) {
                     float gs = ds_p2p_gumbel_score_scaled(sv, bseed, gv);
@@ -6662,7 +8032,10 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_k
     if (tid == 0) {
         if (n_gpus <= 1) {
             if (do_bonus && out_tokens != nullptr) {
-                out_tokens[static_cast<size_t>(r) * stride_t + n_acc] = final_idx;
+                uint32_t out_tok = (final_idx != DS_INVALID_TOKEN_ID)
+                    ? final_idx
+                    : sc->p_argmax[r * stride_t + n_acc];
+                out_tokens[static_cast<size_t>(r) * stride_t + n_acc] = out_tok;
             } else if (do_q && draft_q_meta_3f == nullptr) {
                 sc->q_max[r] = final_v0;
                 sc->q_z[r] = final_v1;
@@ -6721,6 +8094,9 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_k
                     if (ds_argmax_better(cg, ci, bg, bi)) { bg = cg; bi = ci; }
                 }
                 if (out_tokens != nullptr) {
+                    if (bi == DS_INVALID_TOKEN_ID) {
+                        bi = sc->p_argmax[rr * stride_t + r_acc];
+                    }
                     out_tokens[static_cast<size_t>(rr) * stride_t + r_acc] = bi;
                 }
             } else if (draft_q_meta_3f == nullptr) {
@@ -8630,7 +10006,7 @@ int ds_p2p_sharded_reject_verify_top_p_f32(
             did_ptr, dq_ptr, temp_ptr, seed_ptr, sc, out_t_ptr, out_c_ptr, cur_s, k_steps);
 
         p2p_sharded_reject_step3a_bonus_or_q_kernel<<<cur_s, 256, 0, st>>>(
-            t_ptr, d_ptr, dq_meta_ptr, temp_ptr, seed_ptr, sc, out_t_ptr,
+            t_ptr, d_ptr, did_ptr, dq_meta_ptr, temp_ptr, seed_ptr, sc, out_t_ptr,
             cur_s, k_steps, vocab_off, local_vocab, args);
 
         if (top_p_ptr != nullptr && dq_meta_ptr == nullptr && d_ptr != nullptr && k_steps > 0) {

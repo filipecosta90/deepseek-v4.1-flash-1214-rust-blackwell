@@ -865,6 +865,8 @@ impl DsparkController {
             return med;
         }
         // Anchor fallback relative to measured k=5 or k=0 if available.
+        // Wave 37C (`R38 Sieve` tune): reflect true OOD `k=7` 2x extra Markov draft + B=8 verify cost
+        // (`~+15%` over `k=5`) so `K=7` never fires prematurely on low-acceptance `T=1.0` prose!
         if let Some(c5) = self.costs_us[5].median() {
             return match k_clamped {
                 0 => (c5 * 0.78).max(1.0),
@@ -873,8 +875,8 @@ impl DsparkController {
                 3 => (c5 * 0.96).max(1.0),
                 4 => (c5 * 0.98).max(1.0),
                 5 => c5,
-                6 => (c5 * 1.04).max(1.0),
-                _ => (c5 * 1.07).max(1.0),
+                6 => (c5 * 1.08).max(1.0),
+                _ => (c5 * 1.15).max(1.0),
             };
         }
         if let Some(c0) = self.costs_us[0].median() {
@@ -885,8 +887,8 @@ impl DsparkController {
                 3 => c0 * 1.23,
                 4 => c0 * 1.26,
                 5 => c0 * 1.28,
-                6 => c0 * 1.33,
-                _ => c0 * 1.37,
+                6 => c0 * 1.38,
+                _ => c0 * 1.47,
             };
         }
         match k_clamped {
@@ -896,8 +898,8 @@ impl DsparkController {
             3 => 10_100.0,
             4 => 10_300.0,
             5 => 10_500.0,
-            6 => 10_900.0,
-            _ => 11_250.0,
+            6 => 11_350.0,
+            _ => 12_100.0,
         }
     }
 
@@ -1159,10 +1161,14 @@ impl DsparkController {
                 .max()
                 .unwrap_or(0);
         }
+        // Wave 37C (`R38 Sieve` tune): gate OOD `k > 5` on stochastic streams unless native `E[5]`
+        // acceptance is high (`>= 3.6` committed tokens) so low-acceptance `T=1.0` reasoning prose
+        // (`~2.5-2.9` tok/step) never wastes extra draft + B=8 verify latency on `K=7`.
+        let allow_ood_k7 = !is_stoch || self.expected_committed_tokens_for(COPY_LADDER_BASE_K, true) >= 3.6;
         let mut best_k = 0usize;
         let mut best_tps = -1.0f64;
         for &k in candidates {
-            if k > eff_max {
+            if k > eff_max || (k > COPY_LADDER_BASE_K && !allow_ood_k7) {
                 continue;
             }
             let tps = self.expected_committed_tokens_for(k, is_stoch)
@@ -1174,12 +1180,20 @@ impl DsparkController {
         }
 
         // Exploration (1% look budget): if we narrowed below the widest legal candidate,
-        // periodically probe the widest legal candidate so recovery from a low-acceptance
-        // `<think>` stretch happens automatically without getting permanently stuck.
+        // periodically probe wider so recovery from a low-acceptance `<think>` stretch happens
+        // automatically. Probe `k = 5` first when `best_k < 5`, and only probe OOD `k = 7` when
+        // `best_k >= 5` AND native `E[5]` acceptance is strong (`>= 4.0` committed tokens).
+        let probe_cap = if best_k >= COPY_LADDER_BASE_K
+            && self.expected_committed_tokens_for(COPY_LADDER_BASE_K, is_stoch) >= 4.0
+        {
+            eff_max
+        } else {
+            eff_max.min(COPY_LADDER_BASE_K)
+        };
         let max_legal = candidates
             .iter()
             .copied()
-            .filter(|&k| k <= eff_max)
+            .filter(|&k| k <= probe_cap)
             .max()
             .unwrap_or(0);
         if best_k < max_legal {
@@ -1246,8 +1260,12 @@ impl DsparkController {
             }
         }
 
-        // Compete CPU PLD on greedy streams when a suffix match is available.
-        if mode == DsparkSamplingMode::Greedy
+        // Compete CPU PLD (greedy) or zero-bias SA-16 point-mass suffix draft (stochastic when
+        // `sa16_enabled()`, verified with exact Leviathan/Chen point-mass residual masking!)
+        // when a suffix match is available.
+        let allow_pld = mode == DsparkSamplingMode::Greedy
+            || (mode == DsparkSamplingMode::Stochastic && crate::suffix_draft::sa16_enabled());
+        if allow_pld
             && let Some(hint) = pld_match
             && hint.draft_len > 0
         {
@@ -1314,10 +1332,26 @@ impl DsparkController {
             return B1DraftChoice::Plain;
         }
         if mode != DsparkSamplingMode::Greedy {
+            // Wave 37C: Wide greedy-only Copy-Draft (`k=15/31`) stays disabled on stochastic streams,
+            // while zero-bias `SA-16` (`k <= DSPARK_MAX_K = 7`) competes when `sa16_enabled()` and
+            // is verified via exact point-mass Leviathan/Chen rejection sampling (`draft_q_probs=1.0`,
+            // `draft_local_logits=None`).
+            let stoch_pld = if crate::suffix_draft::sa16_enabled() {
+                pld_match.or_else(|| {
+                    copy_hint.and_then(|c| {
+                        (c.draft_len > 0).then_some(PldMatchHint {
+                            ngram_len: c.ngram_len,
+                            draft_len: c.draft_len.min(DSPARK_MAX_K),
+                        })
+                    })
+                })
+            } else {
+                None
+            };
             return self.choose_b1_strategy(
                 mode,
                 max_extra.min(DSPARK_MAX_K),
-                None,
+                stoch_pld,
                 dspark,
             );
         }
@@ -1908,16 +1942,37 @@ mod tests {
             "high-acceptance 4-gram PLD must beat DSpark and Plain AR on E[tokens]/step_us"
         );
 
-        // On a stochastic stream, PLD MUST NEVER be chosen (preserves exact target distribution!).
+        // On a stochastic stream with Wave 37C zero-bias SA-16 enabled, a high-acceptance 4-gram
+        // suffix match can compete and win via point-mass Leviathan/Chen rejection verify!
+        // When no suffix match is provided (`None`), it still falls back cleanly to DSpark.
+        let stoch_choice = ctrl.choose_b1_strategy(
+            DsparkSamplingMode::Stochastic,
+            5,
+            Some(hint4),
+            DsparkAvailability::Ready,
+        );
+        if crate::suffix_draft::sa16_enabled() {
+            assert_eq!(
+                stoch_choice,
+                B1DraftChoice::Pld { k: 5 },
+                "with zero-bias SA-16 enabled, high-acceptance 4-gram match wins on stochastic streams"
+            );
+        } else {
+            assert_eq!(
+                stoch_choice,
+                B1DraftChoice::Dspark { k: 2 },
+                "with SA-16 disabled, stochastic streams must never use PLD"
+            );
+        }
         assert_eq!(
             ctrl.choose_b1_strategy(
                 DsparkSamplingMode::Stochastic,
                 5,
-                Some(hint4),
+                None,
                 DsparkAvailability::Ready,
             ),
             B1DraftChoice::Dspark { k: 2 },
-            "stochastic streams must never use PLD"
+            "stochastic stream without suffix match must pick DSpark"
         );
 
         // When no suffix match exists, fall back cleanly to DSpark (choosing optimal k=2 for the
@@ -2246,20 +2301,39 @@ mod tests {
             cursor_locked: true,
         };
 
-        // Stochastic stream (temperature > 1e-4) MUST NEVER use PLD or wide Copy-Draft.
+        // Stochastic stream (temperature > 1e-4) MUST NEVER escalate to wide greedy-only Copy-Draft
+        // (`k = 15 / 31`). With zero-bias SA-16 enabled it caps to `k <= DSPARK_MAX_K` when a
+        // suffix match beats DSpark, and chooses `Dspark { k: 5 }` when no suffix match exists.
+        let stoch_with_copy = ctrl.choose_b1_strategy_with_copy(
+            DsparkSamplingMode::Stochastic,
+            64,
+            Some(PldMatchHint {
+                ngram_len: 4,
+                draft_len: 5,
+            }),
+            Some(locked_pred),
+            DsparkAvailability::Ready,
+        );
+        match stoch_with_copy {
+            B1DraftChoice::Pld { k } => {
+                assert!(
+                    crate::suffix_draft::sa16_enabled() && k <= DSPARK_MAX_K,
+                    "stochastic SA-16 must never exceed DSPARK_MAX_K={DSPARK_MAX_K}, got k={k}"
+                );
+            }
+            B1DraftChoice::Dspark { k } => assert_eq!(k, 5),
+            B1DraftChoice::Plain => panic!("unexpected Plain choice on high-acceptance stream"),
+        }
         assert_eq!(
             ctrl.choose_b1_strategy_with_copy(
                 DsparkSamplingMode::Stochastic,
                 64,
-                Some(PldMatchHint {
-                    ngram_len: 4,
-                    draft_len: 5,
-                }),
-                Some(locked_pred),
+                None,
+                None,
                 DsparkAvailability::Ready,
             ),
             B1DraftChoice::Dspark { k: 5 },
-            "stochastic streams must completely ignore copy_hint and use DSpark"
+            "stochastic stream without suffix match must choose DSpark"
         );
 
         // Non-copy greedy stream (copy_hint = None) matches standard DSpark width selection.
@@ -2425,5 +2499,36 @@ mod tests {
             5,
             "low acceptance (<50%) must snap CopyDraft ladder back to 5"
         );
+    }
+
+    #[test]
+    fn r38_sieve_low_acceptance_stochastic_prose_never_picks_or_probes_k7() {
+        let mut ctrl = DsparkController::new();
+        // Simulate R38 Sieve T=1.0 reasoning prose: ~2.6 committed tokens (~1.6 accepted drafts).
+        for _ in 0..12 {
+            ctrl.observe_dspark_step_mode(
+                DsparkSamplingMode::Stochastic,
+                5,
+                2,
+                [0.7, 0.5, 0.3, 0.2, 0.1, 0.1, 0.1],
+                10_500,
+            );
+            ctrl.observe_dspark_step_mode(
+                DsparkSamplingMode::Stochastic,
+                5,
+                1,
+                [0.6, 0.3, 0.2, 0.1, 0.1, 0.1, 0.1],
+                10_500,
+            );
+        }
+        // Even with ample look budget, low-acceptance stochastic prose must NEVER select or probe K=7.
+        ctrl.look_budget_us = 100_000.0;
+        for _ in 0..20 {
+            let k = ctrl.choose_b1_width(DsparkSamplingMode::Stochastic, DSPARK_MAX_K);
+            assert!(
+                k <= COPY_LADDER_BASE_K,
+                "low-acceptance stochastic prose must stay <= K=5 (never waste OOD K=7), got k={k}"
+            );
+        }
     }
 }

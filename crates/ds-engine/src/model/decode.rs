@@ -1703,15 +1703,16 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
-    /// Record `DSpark` KV seeding (`main_proj + main_norm + 3x (wkv + kv_norm_rope_scatter)`).
+    /// Record `DSpark` KV seeding (`main_proj` + fused `RMSNorm + main_kv_proj[1536, 5120]`
+    /// + 1-launch 3-layer `ds_kv_norm_rope_scatter_multi_layer_mxfp8`).
     pub(super) fn record_dspark_seed(&self, n_tokens: usize, stream: &CudaStream) -> Result<()> {
         let Some(ref dsp) = self.dspark else {
             return Ok(());
         };
         let s = stream.raw();
-        let d = count_i32(ds41::HIDDEN_SIZE);
+        let layer_stride_bytes = self.scratch.max_batch * WINDOW_RING_CAP * super::WIN_KV_BYTES;
         check_cuda(
-            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+            // SAFETY: live device buffers sized for `n_tokens`.
             unsafe {
                 ffi::ds_cublaslt_mxfp8_gemm_bf16(
                     dsp.main_hidden.as_ptr(),
@@ -1727,80 +1728,45 @@ impl Gb300ModelRunner {
             "dspark_main_proj",
         )?;
         check_cuda(
-            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+            // SAFETY: fused `RMSNorm(main_x_raw, main_norm)` + merged 3-layer `main_kv_proj[1536, 5120]`.
             unsafe {
-                ffi::ds_rmsnorm_bf16(
+                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16(
                     dsp.main_x_raw.as_ptr(),
                     dsp.main_norm.as_ptr(),
-                    dsp.main_x.as_ptr().cast_mut(),
+                    dsp.main_kv_proj.weight.as_ptr(),
+                    dsp.main_kv_proj.scale_swizzled.as_ptr(),
+                    dsp.main_kv_raw.as_ptr().cast_mut(),
                     count_i32(n_tokens),
-                    d,
+                    count_i32(dsp.main_kv_proj.n),
+                    count_i32(dsp.main_kv_proj.k),
                     ds41::RMS_NORM_EPS,
                     s,
                 )
             },
-            "dspark_main_norm",
+            "dspark_main_kv_proj",
         )?;
-        for (m_lid, layer) in dsp.layers.iter().enumerate() {
-            let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * super::WIN_KV_BYTES;
-            check_cuda(
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "the GEMM launcher computes its slab offsets in the argument list, and those offsets and the lauch are one devic step on the same stream"
-                )]
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    if m_lid == 0 {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                            dsp.main_x.as_ptr(),
-                            layer.wkv.weight.as_ptr(),
-                            layer.wkv.scale_swizzled.as_ptr(),
-                            dsp.main_kv_raw.as_ptr().cast_mut(),
-                            count_i32(n_tokens),
-                            count_i32(layer.wkv.n),
-                            count_i32(layer.wkv.k),
-                            s,
-                        )
-                    } else {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
-                            layer.wkv.weight.as_ptr(),
-                            layer.wkv.scale_swizzled.as_ptr(),
-                            dsp.main_kv_raw.as_ptr().cast_mut(),
-                            count_i32(n_tokens),
-                            count_i32(layer.wkv.n),
-                            count_i32(layer.wkv.k),
-                            s,
-                        )
-                    }
-                },
-                "dspark_seed_wkv",
-            )?;
-            check_cuda(
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                )]
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
-                        dsp.main_kv_raw.as_ptr(),
-                        count_i32(ds41::HEAD_DIM),
-                        layer.kv_norm.as_ptr(),
-                        self.rope_cos_sin_sw.as_ptr(),
-                        dsp.d_seed_pos.as_ptr(),
-                        dsp.d_seed_slots.as_ptr(),
-                        dsp.window_kv.as_ptr().cast_mut().add(win_off),
-                        count_i32(WINDOW_RING_CAP),
-                        count_i32(n_tokens),
-                        count_i32(ds41::HEAD_DIM),
-                        count_i32(ds41::QK_ROPE_HEAD_DIM),
-                        ds41::RMS_NORM_EPS,
-                        s,
-                    )
-                },
-                "dspark_seed_kv_scatter",
-            )?;
-        }
+        check_cuda(
+            // SAFETY: 1-launch 3-layer MXFP8 KV norm + RoPE + scatter across all `NUM_MTP_LAYERS`.
+            unsafe {
+                ffi::ds_kv_norm_rope_scatter_multi_layer_mxfp8(
+                    dsp.main_kv_raw.as_ptr(),
+                    dsp.main_kv_norm.as_ptr(),
+                    self.rope_cos_sin_sw.as_ptr(),
+                    dsp.d_seed_pos.as_ptr(),
+                    dsp.d_seed_slots.as_ptr(),
+                    dsp.window_kv.as_ptr().cast_mut(),
+                    layer_stride_bytes,
+                    count_i32(ds41::NUM_MTP_LAYERS),
+                    count_i32(WINDOW_RING_CAP),
+                    count_i32(n_tokens),
+                    count_i32(ds41::HEAD_DIM),
+                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                    ds41::RMS_NORM_EPS,
+                    s,
+                )
+            },
+            "dspark_seed_kv_scatter_multi",
+        )?;
         Ok(())
     }
 
