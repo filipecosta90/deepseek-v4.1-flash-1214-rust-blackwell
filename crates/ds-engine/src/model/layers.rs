@@ -3370,27 +3370,28 @@ impl Gb300ModelRunner {
                             "lm_head_p2p_gather",
                         )?;
                         if self.ep_rank == 0 {
-                            if lm_head_mode == LmHeadMode::DsparkRejectB6 {
+                            if let LmHeadMode::DsparkRejectReuse { k_drafts } = lm_head_mode {
                                 if let Some(ref dsp) = self.dspark {
                                     check_cuda(
                                         #[expect(
                                             clippy::multiple_unsafe_ops_per_block,
                                             reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
                                         )]
-                                        // SAFETY: Rank 0's gathered `scratch.logits` holds full `[b, VOCAB_SIZE]`.
+                                        // SAFETY: Rank 0's gathered `scratch.logits` holds full `[b, VOCAB_SIZE]` (`b == k_drafts + 1`).
                                         unsafe {
-                                            ffi::ds_dspark_reject_sample_b6_reuse_f32(
+                                            ffi::ds_dspark_reject_sample_reuse_k_f32(
                                                 self.scratch.logits.as_ptr(),
                                                 dsp.draft_logits.as_ptr(),
                                                 dsp.d_out_ids.as_ptr().add(1),
                                                 dsp.d_reject_params.as_ptr(),
                                                 dsp.d_reject_tokens.as_ptr().cast_mut(),
                                                 dsp.d_reject_count.as_ptr().cast_mut(),
+                                                count_i32(k_drafts),
                                                 count_i32(ds41::VOCAB_SIZE),
                                                 s,
                                             )
                                         },
-                                        "ds_dspark_reject_sample_b6_reuse_fused",
+                                        "ds_dspark_reject_sample_reuse_k_fused",
                                     )?;
                                 }
                             } else {
@@ -3458,27 +3459,28 @@ impl Gb300ModelRunner {
                         },
                         "lm_head",
                     )?;
-                    if lm_head_mode == LmHeadMode::DsparkRejectB6 {
+                    if let LmHeadMode::DsparkRejectReuse { k_drafts } = lm_head_mode {
                         if let Some(ref dsp) = self.dspark {
                             check_cuda(
                                 #[expect(
                                     clippy::multiple_unsafe_ops_per_block,
                                     reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
                                 )]
-                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above (`b == k_drafts + 1`), which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                                 unsafe {
-                                    ffi::ds_dspark_reject_sample_b6_reuse_f32(
+                                    ffi::ds_dspark_reject_sample_reuse_k_f32(
                                         self.scratch.logits.as_ptr(),
                                         dsp.draft_logits.as_ptr(),
                                         dsp.d_out_ids.as_ptr().add(1),
                                         dsp.d_reject_params.as_ptr(),
                                         dsp.d_reject_tokens.as_ptr().cast_mut(),
                                         dsp.d_reject_count.as_ptr().cast_mut(),
+                                        count_i32(k_drafts),
                                         count_i32(ds41::VOCAB_SIZE),
                                         s,
                                     )
                                 },
-                                "ds_dspark_reject_sample_b6_reuse_fused",
+                                "ds_dspark_reject_sample_reuse_k_fused",
                             )?;
                         }
                     } else {

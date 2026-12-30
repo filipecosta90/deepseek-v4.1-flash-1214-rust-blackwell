@@ -821,8 +821,8 @@ mod tests {
         assert_eq!(m.ngram_len, 4, "4-gram match must take priority over 3-gram");
         assert_eq!(m.len, 5, "should propose 5 continuation tokens");
         assert_eq!(
-            m.draft,
-            [300, 301, 302, 303, 304],
+            &m.draft[..5],
+            &[300, 301, 302, 303, 304],
             "most recent 4-gram occurrence must win"
         );
     }
@@ -867,8 +867,8 @@ mod tests {
         let m = sd.lookup(5).expect("fresh post-wraparound needle must match");
         assert_eq!(m.ngram_len, 4, "fresh match should be a 4-gram");
         assert_eq!(
-            m.draft,
-            [888, 889, 890, 891, 892],
+            &m.draft[..5],
+            &[888, 889, 890, 891, 892],
             "fresh continuation tokens must be returned after wraparound"
         );
     }
@@ -914,8 +914,8 @@ mod tests {
         let first = sd.lookup(5).expect("expected repeated code/JSON edit match");
         assert_eq!(first.ngram_len, 4, "expected 4-gram match on repeated JSON span");
         assert_eq!(
-            first.draft,
-            [305, 401, 402, 403, 404],
+            &first.draft[..5],
+            &[305, 401, 402, 403, 404],
             "expected exact continuation of repeated code/JSON span"
         );
 

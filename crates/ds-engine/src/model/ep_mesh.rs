@@ -200,6 +200,26 @@ pub(crate) enum EpCommand {
         dec_k: usize,
         is_final: bool,
     },
+    /// Wave 36A: `TP=N` head-parallel & token-split-indexer lockstep cold prefill on all ranks.
+    DpTpPrefillLarge {
+        owner_rank: usize,
+        global_slot: usize,
+        dp_local_slot: usize,
+        start_pos: usize,
+        tokens: Vec<u32>,
+        is_final: bool,
+        prompt_len: usize,
+        shared_target: Option<usize>,
+        engram_ptrs: [usize; 2],
+        /// Address of Rank 0's `[AtomicBool; 2]` ready flags (valid for the duration of the call).
+        engram_ready_ptr: usize,
+        in_warmup: bool,
+        is_probe_mode: bool,
+        enc_min_win_pos: usize,
+        dec_min_win_pos: usize,
+        /// Optional encoded image spans (`Arc`-backed portable pinned `UvaPinnedBuf`, zero copy!).
+        encoded_images: Vec<crate::vision::EncodedImage>,
+    },
     /// DP-Attention owner-only prefix snapshot save on worker rank.
     DpSavePrefixSnapshot {
         seq_slot: usize,
@@ -646,6 +666,43 @@ impl Gb300ModelRunner {
                 dec_k,
                 is_final,
             } => self.dp_prefill_large_moe_helper(owner_rank, k, active_layers, dec_off, dec_k, is_final),
+            EpCommand::DpTpPrefillLarge {
+                owner_rank,
+                global_slot,
+                dp_local_slot,
+                start_pos,
+                tokens,
+                is_final,
+                prompt_len,
+                shared_target,
+                engram_ptrs,
+                engram_ready_ptr,
+                in_warmup,
+                is_probe_mode,
+                enc_min_win_pos,
+                dec_min_win_pos,
+                encoded_images,
+            } => {
+                self.in_warmup = in_warmup;
+                self.is_probe_mode = is_probe_mode;
+                self.forward_tp_prefill_large_body(
+                    owner_rank,
+                    global_slot,
+                    dp_local_slot,
+                    start_pos,
+                    &tokens,
+                    is_final,
+                    prompt_len,
+                    shared_target,
+                    engram_ptrs,
+                    engram_ready_ptr,
+                    enc_min_win_pos,
+                    dec_min_win_pos,
+                    &encoded_images,
+                    None,
+                )
+                .map(|_| ())
+            }
             EpCommand::DpSavePrefixSnapshot {
                 seq_slot,
                 prefix_tokens,

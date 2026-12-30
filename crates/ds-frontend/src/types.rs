@@ -1348,6 +1348,9 @@ pub struct ChatStreamOptions {
     #[serde(default)]
     /// Optional include usage.
     pub include_usage: Option<bool>,
+    #[serde(default)]
+    /// Optional per-chunk cumulative usage stats (vLLM/OpenAI compatible, used by `bmx.py` exact token timing).
+    pub continuous_usage_stats: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

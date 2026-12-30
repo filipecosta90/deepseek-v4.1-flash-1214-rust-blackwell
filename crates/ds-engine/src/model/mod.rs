@@ -290,8 +290,8 @@ pub const fn is_progressive_lm_head_eligible(
 pub(super) enum LmHeadMode {
     /// Full native BF16 `lm_head` -> `scratch.logits` + `ds_argmax_f32`.
     FullLogitsArgmax,
-    /// Full native BF16 `lm_head` -> `scratch.logits` + fused B=6 `DSpark` rejection sampling.
-    DsparkRejectB6,
+    /// Full native BF16 `lm_head` -> `scratch.logits` + fused `DSpark` rejection sampling (`k_drafts` in `1..=7`).
+    DsparkRejectReuse { k_drafts: usize },
     /// Certified-exact Blackwell tcgen05 MXFP8 coarse + exact BF16 refine -> `scratch.out_ids`
     /// (greedy unmasked `M = 1..=16`; falls back to `FullLogitsArgmax` if not allocated).
     ProgressiveMxfp8Greedy,
@@ -2602,9 +2602,9 @@ pub struct DsparkBatchItem {
 ///   each sequence's `max_extra_per_seq[s]` cap.
 /// - Returns `verify_lens[s] = 1 + extra[s]` (`1..=6`), summing to `<= total_q`.
 #[must_use]
-pub(crate) fn schedule_dspark_varlen_by_confidence(
+pub(crate) fn schedule_dspark_varlen_by_confidence<const K: usize>(
     total_q: usize,
-    conf_rates: &[[f32; 5]],
+    conf_rates: &[[f32; K]],
     max_extra_per_seq: &[usize],
 ) -> Vec<usize> {
     let nb = conf_rates.len();
@@ -2613,9 +2613,9 @@ pub(crate) fn schedule_dspark_varlen_by_confidence(
     if nb == 0 || extra_budget == 0 {
         return lens;
     }
-    let mut cands: Vec<(f32, usize, usize)> = Vec::with_capacity(nb * 5);
+    let mut cands: Vec<(f32, usize, usize)> = Vec::with_capacity(nb * K);
     for (s, rates) in conf_rates.iter().enumerate() {
-        let cap = max_extra_per_seq.get(s).copied().unwrap_or(5).min(5);
+        let cap = max_extra_per_seq.get(s).copied().unwrap_or(K).min(K);
         let mut cum = 1.0f32;
         for (j, &raw_p) in rates.iter().enumerate().take(cap) {
             let p = if raw_p.is_finite() {
@@ -2624,7 +2624,7 @@ pub(crate) fn schedule_dspark_varlen_by_confidence(
                 0.0
             };
             cum *= p;
-            cands.push((cum, s * 5 + j, s));
+            cands.push((cum, s * K + j, s));
         }
     }
     cands.sort_by(|a, b| {
@@ -2636,16 +2636,17 @@ pub(crate) fn schedule_dspark_varlen_by_confidence(
     lens
 }
 
-/// Maximum concurrent streams drafted together in one batched `DSpark`-5 decode step (`DP=N`).
+/// Maximum concurrent streams drafted together in one batched `DSpark` decode step (`DP=N`).
 pub const DSPARK_MAX_BATCH_STREAMS: usize = 1024;
-/// Maximum parallel draft tokens across `DSPARK_MAX_BATCH_STREAMS` (`1024 * 5 = 5120`).
-pub const DSPARK_MAX_BATCH_TOKENS: usize = DSPARK_MAX_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE;
-/// Maximum concurrent streams for legacy full-vocab stochastic (`temp > 0`) `draft_logits_batch` staging (`8 * 5 = 40`).
+/// Maximum parallel draft tokens across `DSPARK_MAX_BATCH_STREAMS` (`1024 * 7 = 7168`).
+pub const DSPARK_MAX_BATCH_TOKENS: usize =
+    DSPARK_MAX_BATCH_STREAMS * crate::dspark_control::DSPARK_MAX_K;
+/// Maximum concurrent streams for legacy full-vocab stochastic (`temp > 0`) `draft_logits_batch` staging (`8 * 7 = 56`).
 pub const DSPARK_MAX_PROB_BATCH_STREAMS: usize = 8;
-/// Maximum concurrent streams for zero-gather DP-Attention sharded stochastic batched `DSpark`-5 (`256 * 5 = 1280`).
+/// Maximum concurrent streams for zero-gather DP-Attention sharded stochastic batched `DSpark` (`256 * 7 = 1792`).
 pub const DSPARK_MAX_DP_PROB_BATCH_STREAMS: usize = 256;
-/// Maximum per-rank local draft tokens in `DsparkBatchScratch` under `DP=N` (`64 * 5 = 320` -> 73 MiB).
-pub const DSPARK_MAX_LOCAL_BATCH_TOKENS: usize = 64 * ds41::DSPARK_BLOCK_SIZE;
+/// Maximum per-rank local draft tokens in `DsparkBatchScratch` under `DP=N` (`64 * 7 = 448` -> ~102 MiB).
+pub const DSPARK_MAX_LOCAL_BATCH_TOKENS: usize = 64 * crate::dspark_control::DSPARK_MAX_K;
 
 /// Env toggle for Wave 34.5 zero-gather DP-Attention sharded stochastic batched `DSpark`-5 (`SAGE_DP_PROB_DSPARK`, default ON).
 #[inline]
@@ -2838,45 +2839,51 @@ pub struct DsparkState {
     pub d_reject_count: UvaPinnedBuf<u32>,
     /// Wave 34.5: Maximum concurrent streams allocated for zero-gather DP-Attention sharded stochastic DSpark-5 (`0`, `64`, `128`, or `256`).
     pub dp_prob_max_streams: usize,
-    /// Wave 34.5: Per-rank vocab-sharded Markov-augmented draft logits `[dp_prob_max_streams * 5, head_local_vocab]` (`f32`).
+    /// Wave 34.5/36B: Per-rank vocab-sharded Markov-augmented draft logits `[dp_prob_max_streams * DSPARK_MAX_K, head_local_vocab]` (`f32`).
     pub dp_prob_draft_local_logits: Option<DeviceBuf<f32>>,
     /// Wave 34.5: Per-stream temperatures `[DSPARK_MAX_DP_PROB_BATCH_STREAMS]` (host UVA, 0 VRAM).
     pub d_dp_prob_temps: UvaPinnedBuf<f32>,
-    /// Wave 34.5: Per-(step, stream) SplitMix64 RNG seeds `[DSPARK_MAX_DP_PROB_BATCH_STREAMS * 5]` (host UVA, 0 VRAM).
+    /// Wave 36B: Per-stream nucleus `top_p` cutoffs `[DSPARK_MAX_DP_PROB_BATCH_STREAMS]` (host UVA, 0 VRAM).
+    pub d_dp_prob_top_ps: UvaPinnedBuf<f32>,
+    /// Wave 34.5: Per-(step, stream) SplitMix64 RNG seeds `[DSPARK_MAX_DP_PROB_BATCH_STREAMS * DSPARK_MAX_K]` (host UVA, 0 VRAM).
     pub d_dp_prob_seeds: UvaPinnedBuf<u64>,
     /// Wave 34.5: Per-(step, stream) exact draft probabilities `q(d_j)` written by draft on Rank 0 (host UVA, 0 VRAM).
     pub d_dp_prob_step_q: UvaPinnedBuf<f32>,
+    /// Wave 36B: Per-(step, stream) exact draft nucleus metadata `(q_max, q_tau, q_z_nuc)` written by draft on Rank 0 (host UVA, 0 VRAM).
+    pub d_dp_prob_step_q_meta: UvaPinnedBuf<f32>,
     /// Wave 34.5: Stream-major `[n_streams, k_steps]` draft token IDs for sharded reject-verify (host UVA, 0 VRAM).
     pub d_dp_prob_verify_draft_ids: UvaPinnedBuf<u32>,
     /// Wave 34.5: Stream-major `[n_streams, k_steps]` exact `q(d_j)` probs for sharded reject-verify (host UVA, 0 VRAM).
     pub d_dp_prob_verify_q_probs: UvaPinnedBuf<f32>,
+    /// Wave 36B: Stream-major `[n_streams, k_steps, 3]` exact `(q_max, q_tau, q_z_nuc)` for sharded top-p reject-verify (host UVA, 0 VRAM).
+    pub d_dp_prob_verify_q_meta: UvaPinnedBuf<f32>,
     /// Wave 34.5: Stream-major `[n_streams, k_steps + 1]` verified output tokens written on Rank 0 (host UVA, 0 VRAM).
     pub d_dp_prob_out_toks: UvaPinnedBuf<u32>,
     /// Wave 34.5: Per-stream verified token counts `[n_streams]` written on Rank 0 (host UVA, 0 VRAM).
     pub d_dp_prob_out_counts: UvaPinnedBuf<u32>,
     /// Wave 34.5: Rank-0 map `orig_stream_idx -> draft_slot` inside `dp_prob_draft_local_logits` from the most recent sharded stochastic draft.
     pub dp_prob_last_draft_slots: Vec<usize>,
-    /// Wave 34.5: Rank-0 exact `q(d_j)` probabilities `[orig_stream_idx][0..5]` from the most recent sharded stochastic draft.
-    pub dp_prob_last_q_probs: Vec<[f32; 5]>,
+    /// Wave 34.5/36C: Rank-0 exact `q(d_j)` probabilities `[orig_stream_idx][0..DSPARK_MAX_K]` from the most recent sharded stochastic draft.
+    pub dp_prob_last_q_probs: Vec<[f32; crate::dspark_control::DSPARK_MAX_K]>,
+    /// Wave 36B: Rank-0 exact `(q_max, q_tau, q_z_nuc)` per-step metadata `[orig_stream_idx][0..DSPARK_MAX_K]` when `dp_prob_last_has_top_p`.
+    pub dp_prob_last_q_meta: Vec<[[f32; 3]; crate::dspark_control::DSPARK_MAX_K]>,
+    /// Wave 36C: Draft block stride (`5` or `7`) used in `dp_prob_draft_local_logits` on the most recent sharded draft.
+    pub dp_prob_last_block: usize,
+    /// Wave 36B: True iff the most recent sharded stochastic draft included any `top_p < 0.9999` stream.
+    pub dp_prob_last_has_top_p: bool,
     /// Wave 34.5: True iff `dp_prob_draft_local_logits` holds live Markov-augmented logits for the current decode batch.
     pub dp_prob_last_valid: bool,
-    /// Greedy draft graph, lauched to propose the normal-path token.
-    pub draft_graph: Option<CudaGraphExec>,
-    /// Exact non-greedy draft graph, lauched to propose one token.
-    pub draft_prob_graph: Option<CudaGraphExec>,
-    /// Exact non-greedy draft graph for `k = 3` candidated tokens.
-    pub draft_prob_graph_k3: Option<CudaGraphExec>,
-    /// Exact non-greedy draft graph for `k = 2` candidated tokens.
-    pub draft_prob_graph_k2: Option<CudaGraphExec>,
-    /// Exact non-greedy draft graph for `k = 1` candidated token.
-    pub draft_prob_graph_k1: Option<CudaGraphExec>,
+    /// Single-stream greedy draft graphs keyed by `draft_k` (`5` or `7`).
+    pub draft_graphs: HashMap<usize, CudaGraphExec>,
+    /// Single-stream exact probabilistic draft graphs keyed by `k_steps` (`1`, `2`, `3`, `5`, `7`).
+    pub draft_prob_graphs: HashMap<usize, CudaGraphExec>,
     /// Batched greedy multi-stream draft graphs keyed by `nb` (`2..=8`).
     pub draft_batch_greedy_graphs: HashMap<usize, CudaGraphExec>,
     /// Batched probabilistic/mixed multi-stream draft graphs keyed by `(nb, k_steps)`.
     pub draft_batch_prob_graphs: HashMap<(usize, usize), CudaGraphExec>,
-    /// Dedicated B=6 stochastic verify CUDA Graph: L0..L39 + `lm_head` + fused `ds_dspark_reject_sample_f32`
-    /// overlapped with `aux_stream` `DSpark` KV seeding (skips dead `argmax` + eliminates 1 CPU sync + 9 ungraphed launches!).
-    pub verify_prob_graph_b6: Option<CudaGraphExec>,
+    /// Dedicated stochastic verify CUDA Graphs keyed by `b = k_steps + 1` (`2..=8`):
+    /// L0..L39 + `lm_head` + fused `ds_dspark_reject_sample_reuse_k_f32` overlapped with `aux_stream` `DSpark` KV seeding.
+    pub verify_prob_graphs: HashMap<usize, CudaGraphExec>,
     /// Per-batch-size seed graph that resets the step state before each lauch.
     pub seed_graphs: HashMap<usize, CudaGraphExec>,
 }
@@ -3454,6 +3461,13 @@ pub struct Gb300ModelRunner {
     pub(super) ep_barrier: Option<Arc<std::sync::Barrier>>,
     /// Set of `(is_owner, strip_m)` shapes already warmed in cuBLASLt for `forward_real_prefill_large`.
     pub(super) warmed_prefill_m: std::collections::HashSet<(bool, usize)>,
+    /// Wave 36A: Active `(global_slot, next_pos)` of the non-owner TP prefill KV replica (`tp_slot = max_batch - 1`).
+    pub(super) tp_replica_state: Option<(usize, usize)>,
+    /// Wave 36A: Set of `strip_m` shapes already warmed in cuBLASLt for `forward_tp_prefill_large_body`.
+    pub(super) warmed_tp_prefill_m: std::collections::HashSet<usize>,
+    /// Tracks whether the most recent DP-Attention step actually overlapped `dspark_seed_kv` on `aux_stream`
+    /// (never `true` if DBO or `encoder_only` skipped seeding!).
+    pub(super) last_dp_step_seeded_dspark: bool,
     /// On Rank 0 when `ep_size > 1`: lockstep pool of `N - 1` dedicated SM120 GPU worker threads.
     pub(super) ep_pool: Option<ep_mesh::EpWorkerPool>,
 }
@@ -4287,7 +4301,7 @@ impl DsparkState {
         } else {
             None
         };
-        let mut d_confidence = UvaPinnedBuf::<f32>::alloc(ds41::DSPARK_BLOCK_SIZE)?;
+        let mut d_confidence = UvaPinnedBuf::<f32>::alloc(crate::dspark_control::DSPARK_MAX_K)?;
         d_confidence.as_mut_slice().fill(1.0);
         let mut d_batch_confidence = UvaPinnedBuf::<f32>::alloc(DSPARK_MAX_BATCH_TOKENS)?;
         d_batch_confidence.as_mut_slice().fill(1.0);
@@ -4497,10 +4511,11 @@ impl DsparkState {
         )?;
         window_kv.zero_async(stream)?;
 
+        let max_k = crate::dspark_control::DSPARK_MAX_K;
         let batch_scratch_tokens = if ep_size > 1 {
             DSPARK_MAX_LOCAL_BATCH_TOKENS
         } else {
-            DSPARK_MAX_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE
+            DSPARK_MAX_PROB_BATCH_STREAMS * max_k
         };
         let batch_scratch = DsparkBatchScratch::alloc(stream, batch_scratch_tokens)?;
         Ok(Self {
@@ -4530,67 +4545,66 @@ impl DsparkState {
             self_kv: DeviceBuf::alloc(batch_scratch_tokens * COMP_KV_BYTES)?,
             d_seed_pos: UvaPinnedBuf::alloc(max_batch)?,
             d_seed_slots: UvaPinnedBuf::alloc(max_batch)?,
-            d_draft_tids: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
-            d_draft_pos: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
-            d_draft_slots: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
+            d_draft_tids: UvaPinnedBuf::alloc(max_k)?,
+            d_draft_pos: UvaPinnedBuf::alloc(max_k)?,
+            d_draft_slots: UvaPinnedBuf::alloc(max_k)?,
             d_start_pos: UvaPinnedBuf::alloc(1)?,
             d_topk_idxs: DeviceBuf::alloc(
-                batch_scratch_tokens * (ds41::SLIDING_WINDOW + ds41::DSPARK_BLOCK_SIZE),
+                batch_scratch_tokens * (ds41::SLIDING_WINDOW + max_k),
             )?,
-            d_out_ids: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE + 1)?,
+            d_out_ids: UvaPinnedBuf::alloc(max_k + 1)?,
             d_batch_draft_tids: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
             d_batch_draft_pos: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
             d_batch_draft_slots: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
             d_batch_start_pos: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS)?,
-            d_batch_out_ids: UvaPinnedBuf::alloc(
-                DSPARK_MAX_BATCH_STREAMS * (ds41::DSPARK_BLOCK_SIZE + 1),
-            )?,
+            d_batch_out_ids: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS * (max_k + 1))?,
             d_batch_prob_temp: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS)?,
             d_batch_prob_top_p: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS)?,
             d_batch_prob_rng_u: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
-            draft_logits: DeviceBuf::alloc(ds41::DSPARK_BLOCK_SIZE * ds41::VOCAB_SIZE)?,
+            draft_logits: DeviceBuf::alloc(max_k * ds41::VOCAB_SIZE)?,
             draft_logits_batch: DeviceBuf::alloc(
-                DSPARK_MAX_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE * ds41::VOCAB_SIZE,
+                DSPARK_MAX_PROB_BATCH_STREAMS * max_k * ds41::VOCAB_SIZE,
             )?,
             d_batch_draft_ids: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
             d_prob_temp: UvaPinnedBuf::alloc(1)?,
             d_prob_top_p: UvaPinnedBuf::alloc(1)?,
-            d_prob_rng_u: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
-            d_reject_params: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS * 8)?,
-            d_reject_tokens: UvaPinnedBuf::alloc(
-                DSPARK_MAX_BATCH_STREAMS * (ds41::DSPARK_BLOCK_SIZE + 1),
-            )?,
+            d_prob_rng_u: UvaPinnedBuf::alloc(max_k)?,
+            d_reject_params: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS * 10)?,
+            d_reject_tokens: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS * (max_k + 1))?,
             d_reject_count: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS)?,
             dp_prob_max_streams: 0,
             dp_prob_draft_local_logits: None,
             d_dp_prob_temps: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS)?,
-            d_dp_prob_seeds: UvaPinnedBuf::alloc(
-                DSPARK_MAX_DP_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE,
-            )?,
-            d_dp_prob_step_q: UvaPinnedBuf::alloc(
-                DSPARK_MAX_DP_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE,
+            d_dp_prob_top_ps: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS)?,
+            d_dp_prob_seeds: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k)?,
+            d_dp_prob_step_q: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k)?,
+            d_dp_prob_step_q_meta: UvaPinnedBuf::alloc(
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k * 3,
             )?,
             d_dp_prob_verify_draft_ids: UvaPinnedBuf::alloc(
-                DSPARK_MAX_DP_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE,
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k,
             )?,
             d_dp_prob_verify_q_probs: UvaPinnedBuf::alloc(
-                DSPARK_MAX_DP_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE,
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k,
+            )?,
+            d_dp_prob_verify_q_meta: UvaPinnedBuf::alloc(
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k * 3,
             )?,
             d_dp_prob_out_toks: UvaPinnedBuf::alloc(
-                DSPARK_MAX_DP_PROB_BATCH_STREAMS * (ds41::DSPARK_BLOCK_SIZE + 1),
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * (max_k + 1),
             )?,
             d_dp_prob_out_counts: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS)?,
             dp_prob_last_draft_slots: Vec::new(),
             dp_prob_last_q_probs: Vec::new(),
+            dp_prob_last_q_meta: Vec::new(),
+            dp_prob_last_block: ds41::DSPARK_BLOCK_SIZE,
+            dp_prob_last_has_top_p: false,
             dp_prob_last_valid: false,
-            draft_graph: None,
-            draft_prob_graph: None,
-            draft_prob_graph_k3: None,
-            draft_prob_graph_k2: None,
-            draft_prob_graph_k1: None,
+            draft_graphs: HashMap::new(),
+            draft_prob_graphs: HashMap::new(),
             draft_batch_greedy_graphs: HashMap::new(),
             draft_batch_prob_graphs: HashMap::new(),
-            verify_prob_graph_b6: None,
+            verify_prob_graphs: HashMap::new(),
             seed_graphs: HashMap::new(),
         })
     }
@@ -4758,6 +4772,9 @@ impl Gb300ModelRunner {
             dp_slot_engram_hist: Vec::new(),
             ep_barrier: None,
             warmed_prefill_m: std::collections::HashSet::new(),
+            tp_replica_state: None,
+            warmed_tp_prefill_m: std::collections::HashSet::new(),
+            last_dp_step_seeded_dspark: false,
             ep_pool: None,
         })
     }
@@ -5077,7 +5094,10 @@ impl Gb300ModelRunner {
                         let head_local_logits = if ep_size > 1 {
                             let rows = max_batch
                                 .min(64)
-                                .max(DSPARK_MAX_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE);
+                                .max(
+                                    DSPARK_MAX_PROB_BATCH_STREAMS
+                                        * crate::dspark_control::DSPARK_MAX_K,
+                                );
                             Some(DeviceBuf::<f32>::alloc(rows * head_local_vocab)?)
                         } else {
                             None
@@ -5539,14 +5559,15 @@ impl Gb300ModelRunner {
                                         continue;
                                     }
                                     let cluster_needed = streams
-                                        * ds41::DSPARK_BLOCK_SIZE
+                                        * crate::dspark_control::DSPARK_MAX_K
                                         * max_local_vocab
                                         * std::mem::size_of::<f32>();
                                     if remaining_cluster_free
                                         >= cluster_needed.saturating_add(reserve_b)
                                     {
-                                        let elems =
-                                            streams * ds41::DSPARK_BLOCK_SIZE * head_local_vocab;
+                                        let elems = streams
+                                            * crate::dspark_control::DSPARK_MAX_K
+                                            * head_local_vocab;
                                         dsp.dp_prob_draft_local_logits =
                                             Some(DeviceBuf::<f32>::alloc(elems)?);
                                         dsp.dp_prob_max_streams = streams;
@@ -5710,6 +5731,9 @@ impl Gb300ModelRunner {
                             },
                             ep_barrier: ep_bar_ref.clone(),
                             warmed_prefill_m: std::collections::HashSet::new(),
+                            tp_replica_state: None,
+                            warmed_tp_prefill_m: std::collections::HashSet::new(),
+                            last_dp_step_seeded_dspark: false,
                             ep_pool: None,
                         }))
                     })();
@@ -6103,6 +6127,7 @@ mod layers;
 mod paged_kv;
 mod prefill;
 mod prefix_cache;
+mod tp_prefill;
 #[cfg(test)]
 mod tests;
 

@@ -3453,12 +3453,13 @@ impl Gb300ModelRunner {
             .map_or(2, |h| h.pad_compressed_id());
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         let max_b = self.scratch.max_batch.min(16);
+        let dspark_max_k = crate::dspark_control::dspark_max_k_env();
         self.in_warmup = true;
         let warmup_res: Result<()> = (|| {
             if self.dp_attn_enabled {
-                // Pre-capture B=1, DSpark-5 draft (greedy + prob), and B={2,3,4,5,6} verify CUDA
-                // graphs across EVERY DP rank (`slot = 0..ep_size`) so the first C=1 requests
-                // never pay a ~350 ms cold capture or poison `DsparkController::costs_us`!
+                // Pre-capture B=1, DSpark draft (greedy + prob), and B={2,3,4,5,6} (+ B=8 when K=7)
+                // verify CUDA graphs across EVERY DP rank (`slot = 0..ep_size`) so the first C=1
+                // requests never pay a ~350 ms cold capture or poison `DsparkController::costs_us`!
                 for owner in 0..self.ep_size {
                     let slot = count_i32(owner);
                     let _ = self.forward_real_step(
@@ -3499,6 +3500,38 @@ impl Gb300ModelRunner {
                                 &hists[..b_w],
                                 &temps[..b_w],
                                 &top_ps[..b_w],
+                                &mut rng,
+                            )?;
+                        }
+                        if dspark_max_k >= 7 && max_b >= 8 {
+                            let _ = self.dspark_draft_k(slot, 0, ds41::BOS_TOKEN_ID, 7)?;
+                            let _ = self.dspark_draft_k_prob(
+                                slot,
+                                0,
+                                ds41::BOS_TOKEN_ID,
+                                0.6,
+                                0.95,
+                                &mut rng,
+                                7,
+                                None,
+                            )?;
+                            let _ = self.forward_real_verify_prob_k(
+                                7,
+                                &[ds41::BOS_TOKEN_ID; 8],
+                                &[1, 2, 3, 4, 5, 6, 7, 8],
+                                &[slot; 8],
+                                &[[pad, pad, pad]; 8],
+                                1.0,
+                                1.0,
+                                &mut rng,
+                            )?;
+                            let _ = self.forward_real_step(
+                                &[ds41::BOS_TOKEN_ID; 8],
+                                &[1, 2, 3, 4, 5, 6, 7, 8],
+                                &[slot; 8],
+                                &[[pad, pad, pad]; 8],
+                                &[0.0; 8],
+                                &[1.0; 8],
                                 &mut rng,
                             )?;
                         }
@@ -3559,6 +3592,39 @@ impl Gb300ModelRunner {
                         &[1.0; 6],
                         &mut rng,
                     )?;
+                    if dspark_max_k >= 7 && max_b >= 8 {
+                        self.dspark_seed_kv(0, 0, 8)?;
+                        let _ = self.dspark_draft_k(0, 0, ds41::BOS_TOKEN_ID, 7)?;
+                        let _ = self.dspark_draft_k_prob(
+                            0,
+                            0,
+                            ds41::BOS_TOKEN_ID,
+                            0.6,
+                            0.95,
+                            &mut rng,
+                            7,
+                            None,
+                        )?;
+                        let _ = self.forward_real_verify_prob_k(
+                            7,
+                            &[ds41::BOS_TOKEN_ID; 8],
+                            &[1, 2, 3, 4, 5, 6, 7, 8],
+                            &[0; 8],
+                            &[[pad, pad, pad]; 8],
+                            1.0,
+                            1.0,
+                            &mut rng,
+                        )?;
+                        let _ = self.forward_real_step(
+                            &[ds41::BOS_TOKEN_ID; 8],
+                            &[1, 2, 3, 4, 5, 6, 7, 8],
+                            &[0; 8],
+                            &[[pad, pad, pad]; 8],
+                            &[0.0; 8],
+                            &[1.0; 8],
+                            &mut rng,
+                        )?;
+                    }
                 }
             }
             Ok(())
@@ -3588,9 +3654,9 @@ impl Gb300ModelRunner {
             self.stream.sync()?;
             return Ok(());
         }
-        if self.dspark.is_some() {
+        if let Some(ref dsp) = self.dspark {
             for &sb in &[2usize, 3, 4, 5, 8, 16] {
-                if sb <= max_b {
+                if sb <= max_b && !dsp.seed_graphs.contains_key(&sb) {
                     self.idle_warmup_queue
                         .push_back(IdleWarmupTask::DsparkSeed(sb));
                 }

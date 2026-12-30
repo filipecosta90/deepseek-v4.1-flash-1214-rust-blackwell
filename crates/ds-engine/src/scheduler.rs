@@ -446,7 +446,13 @@ fn choose_dp_batched_dspark_k(
     if max_rank_cnt > rank_stream_cap {
         return None;
     }
-    if nb <= 512
+    if nb <= 32
+        && crate::dspark_control::dspark_max_k_env() >= 7
+        && nb.saturating_mul(8) <= scratch_max_batch
+        && max_rank_cnt <= local_max_batch / 8
+    {
+        Some(7)
+    } else if nb <= 512
         && nb.saturating_mul(6) <= scratch_max_batch
         && max_rank_cnt <= local_max_batch / 6
     {
@@ -890,19 +896,11 @@ fn plan_decode_batch_with_prob_cap(
             .copied()
             .filter(|u| u.dspark_sync == DsparkAvailability::Ready && (u.bounds_ok || u.can_ride_vlen1))
             .collect();
-        let after_top_p: Vec<&DecodeCandidate> =
-            if dspark_raw.len() > crate::model::DSPARK_MAX_PROB_BATCH_STREAMS {
-                dspark_raw
-                    .iter()
-                    .copied()
-                    .filter(|u| u.pld_state != PldDecodeState::NonGreedyTopP)
-                    .collect()
-            } else {
-                dspark_raw
-            };
+        // Wave 36B: Zero-gather sharded `top_p < 1.0` markov sampling + rejection verification
+        // unlocks `NonGreedyTopP` up to `eff_prob_cap = prob_dspark_max_streams` (256), identical to `NonGreedy`!
         let eff_prob_cap = prob_dspark_max_streams.max(crate::model::DSPARK_MAX_PROB_BATCH_STREAMS);
-        let dspark_group: Vec<&DecodeCandidate> = if after_top_p.len() > eff_prob_cap {
-            after_top_p
+        let dspark_group: Vec<&DecodeCandidate> = if dspark_raw.len() > eff_prob_cap {
+            dspark_raw
                 .iter()
                 .copied()
                 .filter(|u| {
@@ -913,7 +911,7 @@ fn plan_decode_batch_with_prob_cap(
                 })
                 .collect()
         } else {
-            after_top_p
+            dspark_raw
         };
         let has_active_drafter = dspark_group.iter().any(|u| u.bounds_ok);
         if has_active_drafter {
@@ -2266,11 +2264,11 @@ impl EngineHandle {
                                                 };
                                             match step_res {
                                                 Ok(emitted_opt) => {
-                                                    // Layer 39 overlaps `dspark_seed_kv` on `aux_stream`
-                                                    // when DBO is not triggered (`total_tokens < 2048`)
-                                                    // and per-rank local tokens <= 1024.
+                                                    // Only mark DSpark KV seeded when the runner actually overlapped
+                                                    // `dspark_seed_kv` on `aux_stream` (never true if DBO skipped it!).
                                                     let seeded_this_step = r.has_dspark()
                                                         && r.dp_attn_enabled()
+                                                        && r.last_dp_step_seeded_dspark()
                                                         && plan.total_tokens < 2048
                                                         && crate::model::batch_size_overlaps_dspark_seed(
                                                             plan.max_local_tokens,
@@ -6234,7 +6232,7 @@ mod tests {
                     let k = m.len.min(max_emit - 1);
                     (m.draft, k)
                 }
-                _ => ([0u32; 5], 0),
+                _ => ([0u32; crate::dspark_control::DSPARK_MAX_K], 0),
             };
             // Target model evaluates [tok_cur, draft[0..k]] and produces argmax at each position:
             // position 0 always matches `target_stream[cursor]`; position i+1 matches
@@ -6333,7 +6331,7 @@ mod tests {
         // Drive acceptance to 0 with expensive speculative cost so controller picks Plain (k = 0).
         ctrl.observe_plain_step(2_000);
         for _ in 0..16 {
-            ctrl.observe_dspark_step(5, 0, [0.05; 5], 5_000);
+            ctrl.observe_dspark_step(5, 0, [0.05; crate::dspark_control::DSPARK_MAX_K], 5_000);
         }
 
         let mut saw_plain = false;
@@ -6363,12 +6361,12 @@ mod tests {
                         // High-acceptance regime resumes: verify full sync & ring coverage.
                         win.on_decode_step(k + 1, k + 1, DsparkAvailability::Ready);
                         pos += k + 1;
-                        ctrl.observe_dspark_step(k, k, [0.95; 5], 3_000);
+                        ctrl.observe_dspark_step(k, k, [0.95; crate::dspark_control::DSPARK_MAX_K], 3_000);
                         break;
                     }
                     win.on_decode_step(k + 1, 1, DsparkAvailability::Ready);
                     pos += 1;
-                    ctrl.observe_dspark_step(k, 0, [0.05; 5], 5_000);
+                    ctrl.observe_dspark_step(k, 0, [0.05; crate::dspark_control::DSPARK_MAX_K], 5_000);
                 }
                 B1DraftChoice::Pld { .. } => unreachable!("no PLD hint passed"),
             }
@@ -6822,7 +6820,7 @@ mod tests {
             if let Some(ng) = ngram_len {
                 ctrl.observe_pld_step(ng, k, n_acc, 9_500);
             } else {
-                ctrl.observe_dspark_step(5, 0, [0.5; 5], 10_500);
+                ctrl.observe_dspark_step(5, 0, [0.5; crate::dspark_control::DSPARK_MAX_K], 10_500);
             }
             pos += emitted.len();
             win.on_decode_step(vlen, emitted.len(), DsparkAvailability::Ready);
@@ -6968,9 +6966,9 @@ mod tests {
         );
         assert!(plan_256.plain_slots.is_empty(), "no extra plain pass needed");
 
-        // 2. Mixed C=128 (64 greedy + 62 top_p==1.0 stochastic + 2 top_p<1.0 nucleus outliers):
-        //    the 126 full-vocab streams stay in zero-gather sharded Batched DSpark while only the
-        //    2 top_p<1.0 streams partition to exact plain decode.
+        // 2. Mixed C=128 (64 greedy + 62 top_p==1.0 stochastic + 2 top_p<1.0 nucleus streams):
+        //    Wave 36B zero-gather sharded top_p<1.0 markov + reject-verify keeps ALL 128 streams
+        //    together in Batched DSpark (zero plain-decode fallback for C <= prob_dspark_max_streams!).
         let cands_mixed: Vec<DecodeCandidate> = (0..128)
             .map(|i| {
                 let st = if i == 10 || i == 99 {
@@ -6987,13 +6985,12 @@ mod tests {
         assert_eq!(
             plan_mixed.speculative_mode,
             Some(UnconstrainedSpecMode::Batched),
-            "mixed greedy + full-vocab stochastic C=126 must stay in Batched DSpark"
+            "mixed greedy + full-vocab + top_p<1.0 stochastic C=128 must stay in Batched DSpark"
         );
-        assert_eq!(plan_mixed.speculative_indices.len(), 126, "126 full-vocab peers");
-        assert_eq!(
-            plan_mixed.plain_slots,
-            vec![10, 99],
-            "only top_p < 1.0 outliers route to plain decode"
+        assert_eq!(plan_mixed.speculative_indices.len(), 128, "all 128 peers stay in sharded DSpark");
+        assert!(
+            plan_mixed.plain_slots.is_empty(),
+            "Wave 36B sharded top_p<1.0 eliminates plain-decode split for C <= 256"
         );
 
         // 3. C=300 mixed (290 greedy + 10 stochastic) with prob cap=256:

@@ -2973,6 +2973,7 @@ mod tests {
                         fallback_prompt_tokens: 4,
                         thinking_enabled: false,
                         include_usage: true,
+                        continuous_usage_stats: false,
                         stop_sequences: Vec::new(),
                         tokenizer,
                         tool_recall: Arc::new(ToolCallRecallCache::new()),

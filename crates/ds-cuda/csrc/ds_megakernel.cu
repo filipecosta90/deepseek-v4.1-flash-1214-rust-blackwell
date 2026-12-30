@@ -1091,7 +1091,7 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_16_kernel(
     ds_pdl_trigger();
 }
 
-// Zero-fence 128-CTA fused DSpark-5 MoE router megakernel (N=128, topk=3, M=5):
+// Zero-fence 128-CTA fused DSpark MoE router megakernel (N=128, topk=3, M=5 or M=7):
 // Exact scalar fmaf matching bf16_gate_coop_kernel (0-ULP bit-identical!) while replacing 3 launches
 // (bf16_gate_coop + moe_gate_topk + serial <<<1,32>>> moe_group_routes) with 1 megakernel (9 -> 3 launches!).
 template <int M_CONST>
@@ -1316,9 +1316,15 @@ int ds_dspark_router_megakernel(
     int m,
     float route_scale,
     ds_stream_t stream) {
-    if (m != 5) return -1;
+    if (m != 5 && m != 7) return -1;
     auto st = static_cast<cudaStream_t>(stream);
     DsRouterHcSync* sync = get_router_hc_sync(layer_id);
+    if (m == 7) {
+        return static_cast<int>(ds_launch_pdl(
+            dspark_router_128_3_megakernel<7>, 128, 256, 0, st,
+            h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, gate_logits_f32,
+            moe_weights_f32, moe_indices_i32, group_ws, sync, route_scale));
+    }
     return static_cast<int>(ds_launch_pdl(
         dspark_router_128_3_megakernel<5>, 128, 256, 0, st,
         h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, gate_logits_f32,

@@ -1581,6 +1581,26 @@ int ds_cublaslt_init(void);
 void ds_cublaslt_set_allow_autotune(int allow);
 size_t ds_fp8_swizzled_scale_bytes(int n, int k);
 size_t ds_fp4_ue4m3_swizzled_scale_bytes(int n, int k);
+int ds_extract_fp8_kslice_and_swizzle(
+    const void* w_src,
+    const void* s_src,
+    void* w_dst,
+    void* s_sw_dst,
+    int n,
+    int k_full,
+    int k_start,
+    int k_len,
+    ds_stream_t stream);
+int ds_extract_fp8_w13_slice_and_swizzle(
+    const void* w13_src,
+    const void* s13_src,
+    void* w_dst,
+    void* s_sw_dst,
+    int inter_full,
+    int k,
+    int inter_start,
+    int inter_len,
+    ds_stream_t stream);
 int ds_swizzle_fp8_blk32_scales(
     const uint8_t* src_blk32,
     uint8_t* dst_swizzled,
@@ -1848,6 +1868,17 @@ int ds_dspark_reject_sample_f32(
     int vocab,
     ds_stream_t stream);
 
+int ds_dspark_reject_sample_reuse_k_f32(
+    const float* target_logits,  // [k_drafts + 1, vocab]
+    const float* draft_logits,   // [k_drafts, vocab]
+    const uint32_t* draft_ids,   // [k_drafts]
+    const float* params,         // [10]: temp, top_p, u_acc[0..7], u_tail
+    uint32_t* out_tokens,        // [k_drafts + 1]
+    uint32_t* out_count,         // [1] in 1..=(k_drafts + 1)
+    int k_drafts,
+    int vocab,
+    ds_stream_t stream);
+
 int ds_dspark_reject_sample_b6_reuse_f32(
     const float* target_logits,  // [6, vocab]
     const float* draft_logits,   // [5, vocab]
@@ -2107,6 +2138,56 @@ int ds_p2p_sharded_markov_sample_gumbel_f32(
     int full_vocab,
     int m_rank,
     int markov_sharded,
+    ds_stream_t stream);
+int ds_p2p_sharded_sample_top_p_f32(
+    int rank,
+    const float* local_logits,
+    const float* inv_temps,
+    const float* top_ps,
+    const uint64_t* rng_seeds,
+    uint32_t* out_ids,
+    int m,
+    int vocab_off,
+    int local_vocab,
+    ds_stream_t stream);
+int ds_p2p_sharded_markov_sample_top_p_f32(
+    int rank,
+    float* local_logits,
+    const uint16_t* m_embed,
+    const uint16_t* m_head,
+    const uint32_t* prev_toks,
+    const float* temperatures,
+    const float* top_ps,
+    const uint64_t* rng_seeds,
+    uint32_t* out_toks,
+    float* out_q_probs,
+    float* out_q_meta_3f,
+    int q_meta_stride,
+    int n_streams,
+    int row_stride,
+    int tok_stride,
+    int vocab_off,
+    int local_vocab,
+    int full_vocab,
+    int m_rank,
+    int markov_sharded,
+    ds_stream_t stream);
+int ds_p2p_sharded_reject_verify_top_p_f32(
+    int rank,
+    const float* target_local_logits,
+    const float* draft_local_logits,
+    const uint32_t* draft_ids,
+    const float* draft_q_probs,
+    const float* temperatures,
+    const float* top_ps,
+    const float* draft_q_meta_3f,
+    const uint64_t* rng_seeds,
+    uint32_t* out_tokens,
+    uint32_t* out_counts,
+    int n_streams,
+    int k_steps,
+    int vocab_off,
+    int local_vocab,
     ds_stream_t stream);
 int ds_p2p_sharded_reject_verify_f32(
     int rank,

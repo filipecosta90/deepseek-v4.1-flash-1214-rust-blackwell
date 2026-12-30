@@ -292,6 +292,62 @@ pub mod ffi {
             markov_sharded: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 36B: Zero-gather sharded exact nucleus (`top_p < 1.0`) / Gumbel-Max / greedy sampler.
+        pub fn ds_p2p_sharded_sample_top_p_f32(
+            rank: i32,
+            local_logits: *const f32,
+            inv_temps: *const f32,
+            top_ps: *const f32,
+            rng_seeds: *const u64,
+            out_ids: *mut u32,
+            m: i32,
+            vocab_off: i32,
+            local_vocab: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 36B: Zero-gather sharded stochastic DSpark Markov + exact `top_p < 1.0` nucleus sampler (`out_toks`, `out_q_probs`, `out_q_meta_3f`).
+        pub fn ds_p2p_sharded_markov_sample_top_p_f32(
+            rank: i32,
+            local_logits: *mut f32,
+            m_embed: *const u16,
+            m_head: *const u16,
+            prev_toks: *const u32,
+            temperatures: *const f32,
+            top_ps: *const f32,
+            rng_seeds: *const u64,
+            out_toks: *mut u32,
+            out_q_probs: *mut f32,
+            out_q_meta_3f: *mut f32,
+            q_meta_stride: i32,
+            n_streams: i32,
+            row_stride: i32,
+            tok_stride: i32,
+            vocab_off: i32,
+            local_vocab: i32,
+            full_vocab: i32,
+            m_rank: i32,
+            markov_sharded: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 36B: Zero-gather sharded exact Leviathan/Chen speculative rejection verifier supporting `top_p < 1.0`.
+        pub fn ds_p2p_sharded_reject_verify_top_p_f32(
+            rank: i32,
+            target_local_logits: *const f32,
+            draft_local_logits: *const f32,
+            draft_ids: *const u32,
+            draft_q_probs: *const f32,
+            temperatures: *const f32,
+            top_ps: *const f32,
+            draft_q_meta_3f: *const f32,
+            rng_seeds: *const u64,
+            out_tokens: *mut u32,
+            out_counts: *mut u32,
+            n_streams: i32,
+            k_steps: i32,
+            vocab_off: i32,
+            local_vocab: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Wave 34A: Zero-gather sharded exact Leviathan/Chen speculative rejection verifier + residual/bonus sampler.
         pub fn ds_p2p_sharded_reject_verify_f32(
             rank: i32,
@@ -2143,6 +2199,30 @@ pub mod ffi {
         pub fn ds_fp8_swizzled_scale_bytes(n: i32, k: i32) -> usize;
         /// Reports the swizzled UE4M3 scale bytes needed for an `[n, k]` FP4 matrix.
         pub fn ds_fp4_ue4m3_swizzled_scale_bytes(n: i32, k: i32) -> usize;
+        /// Wave 36A: Extracts a K-column slice `[n, k_len]` from an FP8 block-32 matrix and 128x4-swizzles its scales.
+        pub fn ds_extract_fp8_kslice_and_swizzle(
+            w_src: *const c_void,
+            s_src: *const c_void,
+            w_dst: *mut c_void,
+            s_sw_dst: *mut c_void,
+            n: i32,
+            k_full: i32,
+            k_start: i32,
+            k_len: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 36A: Extracts an intermediate slice `[2 * inter_len, k]` from a stacked FP8 W13 matrix and 128x4-swizzles its scales.
+        pub fn ds_extract_fp8_w13_slice_and_swizzle(
+            w13_src: *const c_void,
+            s13_src: *const c_void,
+            w_dst: *mut c_void,
+            s_sw_dst: *mut c_void,
+            inter_full: i32,
+            k: i32,
+            inter_start: i32,
+            inter_len: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Converts MXFP4 UE8M0 block scales into the UE4M3 swizzle layout cuBLASLt requires.
         pub fn ds_swizzle_mxfp4_ue8m0_to_ue4m3(
             src_ue8m0: *const u8,
@@ -2564,6 +2644,18 @@ pub mod ffi {
             params: *const f32,
             out_tokens: *mut u32,
             out_count: *mut u32,
+            vocab: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 36C: Single-stream exact rejection sample for any `k_drafts` in `1..=7` reusing saved draft metadata (`slots 8..8+k_drafts`).
+        pub fn ds_dspark_reject_sample_reuse_k_f32(
+            target_logits: *const f32,
+            draft_logits: *const f32,
+            draft_ids: *const u32,
+            params: *const f32,
+            out_tokens: *mut u32,
+            out_count: *mut u32,
+            k_drafts: i32,
             vocab: i32,
             stream: DsStream,
         ) -> i32;

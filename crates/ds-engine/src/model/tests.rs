@@ -812,16 +812,19 @@
         assert!(mxfp4_bytes > 80 * 1024 * 1024 && mxfp4_bytes < 88 * 1024 * 1024);
 
         let topk_bytes = DSPARK_MAX_BATCH_TOKENS * DSPARK_MARKOV_TOPK * std::mem::size_of::<u64>();
-        assert_eq!(topk_bytes, DSPARK_MAX_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE * 256 * 8);
+        assert_eq!(
+            topk_bytes,
+            DSPARK_MAX_BATCH_STREAMS * crate::dspark_control::DSPARK_MAX_K * 256 * 8
+        );
 
         let markov_saved =
             (ds41::VOCAB_SIZE - local_vocab_avg) * ds41::DSPARK_MARKOV_RANK * std::mem::size_of::<u16>();
         // ~47.34 MiB saved per GPU by sharding markov_head.
         assert!(markov_saved > 45 * 1024 * 1024 && markov_saved < 50 * 1024 * 1024);
 
-        // Verify all 5 DP base_mode_tag values (0..=4) x ctx_bucket (0..=2) x use_gc_dec (0..=1) are distinct.
+        // Verify all 6 DP base_mode_tag values (0..=5, incl. 5 = Wave 36B sharded top_p) x ctx_bucket (0..=2) x use_gc_dec (0..=1) are distinct.
         let mut seen = std::collections::HashSet::new();
-        for base in 0u8..=4 {
+        for base in 0u8..=5 {
             for ctx in 0u8..=2 {
                 for gc in 0u8..=1 {
                     let tag = base | (ctx << 3) | (gc << 7);
@@ -832,7 +835,7 @@
                 }
             }
         }
-        assert_eq!(seen.len(), 30);
+        assert_eq!(seen.len(), 36);
     }
 
     #[test]

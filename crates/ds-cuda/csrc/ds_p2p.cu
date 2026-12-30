@@ -25,6 +25,8 @@ static constexpr int P2P_MARKOV_TILES = 128;
 static constexpr int P2P_MARKOV_MAX_STREAMS = 64;
 static constexpr int P2P_VERIFY_CHUNK_MAX = 512;
 static constexpr int P2P_VERIFY_MAX_ROWS = P2P_MAX_ARGMAX_M / 2;
+static constexpr int P2P_TOP_P_HIST_BINS = 256;
+static constexpr float P2P_TOP_P_HIST_RANGE = 24.0f;
 
 struct DsGumbelPart {
     float best_g;
@@ -45,6 +47,14 @@ struct DsP2pVerifyScratch {
     float    q_z[P2P_VERIFY_CHUNK_MAX];
     int32_t  win_rank[P2P_VERIFY_CHUNK_MAX];
     float    rem_mass[P2P_VERIFY_CHUNK_MAX];
+    // Wave 36B: Sharded top-p (nucleus) histogram + cutoff scratch
+    float    p_tau[P2P_VERIFY_MAX_ROWS];
+    float    p_z_nuc[P2P_VERIFY_MAX_ROWS];
+    int      bstar[P2P_VERIFY_MAX_ROWS];
+    float    prefix_bstar[P2P_VERIFY_MAX_ROWS];
+    float    q_tau[P2P_VERIFY_CHUNK_MAX];
+    float    q_z_nuc[P2P_VERIFY_CHUNK_MAX];
+    uint32_t q_argmax[P2P_VERIFY_CHUNK_MAX];
 };
 
 extern "C" void ds_cublaslt_get_main_act_ptrs(uint8_t** out_fp8, uint8_t** out_sf);
@@ -5573,8 +5583,546 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_markov_gumbel_1stage_p2p_k
     }
 }
 
-// Reject-Verify Step 1: For all `cur_s * (k_steps + 1)` target rows, compute global `(max_p, Z_p)` +
+// =============================================================================
+// Wave 36B: Zero-Gather Sharded GPU top_p < 1.0 (Nucleus) Helpers &
+// Shared Distributed 2-Level 256x256 Log-Gap Histogram Kernels
+// =============================================================================
+
+static inline int p2p_hist_max_rows() {
+    if (g_p2p.n_gpus <= 1) return P2P_VERIFY_MAX_ROWS;
+    size_t per_peer = g_p2p.max_bytes_per_peer;
+    size_t rows = per_peer / (static_cast<size_t>(P2P_TOP_P_HIST_BINS) * sizeof(float));
+    if (rows == 0) rows = 1;
+    if (rows > static_cast<size_t>(P2P_VERIFY_MAX_ROWS)) {
+        rows = static_cast<size_t>(P2P_VERIFY_MAX_ROWS);
+    }
+    return static_cast<int>(rows);
+}
+
+__device__ __forceinline__ bool ds_in_nucleus(
+    float sv, float m_val, float tau_val, float z_nuc, uint32_t gv, uint32_t argmax_gv) {
+    if (!isfinite(sv) || sv <= -1e30f) return false;
+    if (tau_val >= m_val && z_nuc <= 1.0f) {
+        return (argmax_gv != DS_INVALID_TOKEN_ID) ? (gv == argmax_gv) : (sv >= tau_val);
+    }
+    return (sv >= tau_val) || (gv == argmax_gv);
+}
+
+__device__ __forceinline__ float p2p_top_p_load_inv_t(
+    const float* __restrict__ params_t, int pidx, int temps_are_inv) {
+    if (params_t == nullptr) return 0.0f;
+    float v = params_t[pidx];
+    if (temps_are_inv) return (v > 0.0f) ? v : 0.0f;
+    return (v > 1e-4f) ? (1.0f / v) : 0.0f;
+}
+
+// Classifies a row for the distributed 2-level top-p histogram:
+//   0 = inactive / greedy / full-softmax (tau = -1e30f, z_nuc = Z, bstar = -1)
+//   1 = top-1 alone covers >= top_p mass (tau = M, z_nuc = 1.0f, bstar = -1)
+//   2 = active nucleus histogram required
+__device__ __forceinline__ int p2p_top_p_row_mode(
+    int gr,
+    const float* __restrict__ params_t,
+    const float* __restrict__ top_ps,
+    const float* __restrict__ row_max,
+    const float* __restrict__ row_z,
+    const uint32_t* __restrict__ row_step_idx,
+    int param_div,
+    int temps_are_inv,
+    float& out_inv_t,
+    float& out_top_p,
+    float& out_m,
+    float& out_z,
+    uint32_t& out_step) {
+    const int pidx = (row_step_idx != nullptr) ? gr : ((param_div > 1) ? (gr / param_div) : gr);
+    out_step = (row_step_idx != nullptr) ? row_step_idx[gr] : 0u;
+    if (row_step_idx != nullptr && out_step >= static_cast<uint32_t>(param_div)) {
+        out_inv_t = 0.0f;
+        out_top_p = 1.0f;
+        out_m = -3.402823466e+38f;
+        out_z = 1.0f;
+        return 0;
+    }
+    out_inv_t = p2p_top_p_load_inv_t(params_t, pidx, temps_are_inv);
+    out_top_p = (top_ps != nullptr) ? top_ps[pidx] : 1.0f;
+    out_m = row_max[gr];
+    out_z = row_z[gr];
+    if (!(out_top_p > 0.0f && out_top_p < 0.9999f) || !(out_inv_t > 0.0f) ||
+        !(out_z > 0.0f) || !isfinite(out_m) || !isfinite(out_z)) {
+        return 0;
+    }
+    if (1.0f >= out_top_p * out_z) {
+        return 1;
+    }
+    return 2;
+}
+
+__device__ __forceinline__ const float* p2p_top_p_row_ptr(
+    const float* __restrict__ logits,
+    int gr,
+    int row_stride,
+    const uint32_t* __restrict__ row_step_idx,
+    int param_div,
+    uint32_t step) {
+    if (row_step_idx != nullptr) {
+        return logits + (static_cast<size_t>(gr) * param_div + static_cast<size_t>(step)) * row_stride;
+    }
+    return logits + static_cast<size_t>(gr) * row_stride;
+}
+
+// 256-thread block cooperative FP64 prefix scan to find the first bin in [0, 255] where
+// `prefix0 + inclusive_sum[bin] >= target`. Defaults to bin 255 if none crosses.
+// When `want_excl == true`, returns exclusive prefix sum at `out_bin`; else returns inclusive sum.
+__device__ __forceinline__ void p2p_hist256_find_crossing(
+    double hv,
+    double prefix0,
+    double target,
+    bool want_excl,
+    double* s_warp,
+    int* s_best_bin,
+    double* s_best_val,
+    int& out_bin,
+    double& out_val) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    double val = hv;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        double prev = __shfl_up_sync(0xFFFFFFFFu, val, off);
+        if (lane >= off) val += prev;
+    }
+    if (lane == 31) s_warp[warp] = val;
+    if (tid == 0) {
+        *s_best_bin = P2P_TOP_P_HIST_BINS - 1;
+        *s_best_val = 0.0;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        double wv = (lane < 8) ? s_warp[lane] : 0.0;
+#pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            double prev = __shfl_up_sync(0xFFFFFFFFu, wv, off);
+            if (lane >= off) wv += prev;
+        }
+        if (lane < 8) s_warp[lane] = wv;
+    }
+    __syncthreads();
+
+    const double base = (warp > 0) ? s_warp[warp - 1] : 0.0;
+    const double incl = prefix0 + base + val;
+    const double excl = incl - hv;
+    if (incl >= target && (tid == 0 || excl < target)) {
+        atomicMin(s_best_bin, tid);
+    }
+    __syncthreads();
+
+    const int best_bin = *s_best_bin;
+    if (tid == best_bin) {
+        *s_best_val = want_excl ? excl : incl;
+    }
+    __syncthreads();
+
+    out_bin = best_bin;
+    out_val = *s_best_val;
+    __syncthreads();
+}
+
+// Distributed 2-Level Log-Gap Histogram Round 1 (coarse 256 bins over d = M - s_v in [0, 24.0],
+// bin width = 24.0 / 255.0, overflow d >= 24.0 into bin 255).
+// Exchanges 1024 B/row via double-buffered `peer_recv[p][slot]` + `my_ctrl[0..1]` + `peer_flags[p][rank]`.
+// 100% deadlock-free (all CTAs participate in arrival counter; only last CTA waits & reduces) and
+// 100% CUDA-Graph capturable. Caller chunks `cur_rows <= p2p_hist_max_rows()`.
+__global__ void __launch_bounds__(256, 4) p2p_sharded_top_p_hist1_kernel(
+    const float* __restrict__ local_logits,
+    const float* __restrict__ params_t,
+    const float* __restrict__ top_ps,
+    const float* __restrict__ row_max,
+    const float* __restrict__ row_z,
+    int* __restrict__ sc_bstar,
+    float* __restrict__ sc_prefix,
+    float* __restrict__ out_tau,
+    float* __restrict__ out_z_nuc,
+    const uint32_t* __restrict__ row_step_idx,
+    int row_off,
+    int cur_rows,
+    int row_stride,
+    int local_vocab,
+    int param_div,
+    int temps_are_inv,
+    DsP2pKernelArgs args) {
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= cur_rows) return;
+    const int gr = row_off + r;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+
+    __shared__ uint32_t s_epoch;
+    __shared__ float s_hist[P2P_TOP_P_HIST_BINS];
+    __shared__ double s_warp[8];
+    __shared__ int s_best_bin;
+    __shared__ double s_best_val;
+    __shared__ int s_is_last;
+
+    if (tid == 0) {
+        s_epoch = (n_gpus > 1) ? (ld_acquire_gpu_u32(&args.my_ctrl[0]) + 1u) : 0u;
+    }
+    __syncthreads();
+    const uint32_t epoch = s_epoch;
+    const uint32_t slot = epoch & 1u;
+
+    float inv_t = 0.0f, top_p = 1.0f, m_val = 0.0f, z_val = 1.0f;
+    uint32_t step = 0u;
+    const int mode = p2p_top_p_row_mode(
+        gr, params_t, top_ps, row_max, row_z, row_step_idx, param_div, temps_are_inv,
+        inv_t, top_p, m_val, z_val, step);
+
+    if (mode == 0) {
+        if (tid == 0) {
+            out_tau[gr] = -1e30f;
+            out_z_nuc[gr] = (z_val > 0.0f && isfinite(z_val)) ? z_val : 1.0f;
+            sc_bstar[gr] = -1;
+            sc_prefix[gr] = 0.0f;
+        }
+    } else if (mode == 1) {
+        if (tid == 0) {
+            out_tau[gr] = m_val;
+            out_z_nuc[gr] = 1.0f;
+            sc_bstar[gr] = -1;
+            sc_prefix[gr] = 0.0f;
+        }
+    } else {
+        s_hist[tid] = 0.0f;
+        __syncthreads();
+
+        const float* row_ptr = p2p_top_p_row_ptr(local_logits, gr, row_stride, row_step_idx, param_div, step);
+        const float scale_bin = static_cast<float>(P2P_TOP_P_HIST_BINS - 1) / P2P_TOP_P_HIST_RANGE;
+        auto proc = [&](float lv) {
+            if (isfinite(lv)) {
+                float d = m_val - lv * inv_t;
+                if (d < 0.0f) d = 0.0f;
+                if (d < P2P_TOP_P_HIST_RANGE) {
+                    int b = static_cast<int>(d * scale_bin);
+                    if (b > P2P_TOP_P_HIST_BINS - 2) b = P2P_TOP_P_HIST_BINS - 2;
+                    atomicAdd(&s_hist[b], expf(-d));
+                } else if (d < 88.0f) {
+                    atomicAdd(&s_hist[P2P_TOP_P_HIST_BINS - 1], expf(-d));
+                }
+            }
+        };
+        if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+            const int lv4 = local_vocab >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
+            for (int i4 = tid; i4 < lv4; i4 += 256) {
+                float4 v4 = __ldg(row4 + i4);
+                proc(v4.x); proc(v4.y); proc(v4.z); proc(v4.w);
+            }
+            for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
+                proc(__ldg(row_ptr + i));
+            }
+        } else {
+            for (int i = tid; i < local_vocab; i += 256) {
+                proc(__ldg(row_ptr + i));
+            }
+        }
+        __syncthreads();
+
+        if (n_gpus <= 1) {
+            int bstar = P2P_TOP_P_HIST_BINS - 1;
+            double prefix_val = 0.0;
+            const double target = static_cast<double>(top_p) * static_cast<double>(z_val);
+            p2p_hist256_find_crossing(
+                static_cast<double>(s_hist[tid]), 0.0, target, true,
+                s_warp, &s_best_bin, &s_best_val, bstar, prefix_val);
+            if (tid == 0) {
+                if (bstar >= P2P_TOP_P_HIST_BINS - 1) {
+                    out_tau[gr] = -1e30f;
+                    out_z_nuc[gr] = z_val;
+                    sc_bstar[gr] = -1;
+                    sc_prefix[gr] = 0.0f;
+                } else {
+                    out_tau[gr] = -1e30f;
+                    out_z_nuc[gr] = z_val;
+                    sc_bstar[gr] = bstar;
+                    sc_prefix[gr] = static_cast<float>(prefix_val);
+                }
+            }
+            return;
+        }
+
+        const float hv_f = s_hist[tid];
+        float* self_dst = reinterpret_cast<float*>(
+            args.peer_recv[rank][slot] + static_cast<size_t>(rank) * args.peer_stride_bytes)
+            + static_cast<size_t>(r) * P2P_TOP_P_HIST_BINS;
+        self_dst[tid] = hv_f;
+        for (int s = 1; s < n_gpus; ++s) {
+            int pr = rank + s;
+            if (pr >= n_gpus) pr -= n_gpus;
+            float* peer_dst = reinterpret_cast<float*>(
+                args.peer_recv[pr][slot] + static_cast<size_t>(rank) * args.peer_stride_bytes)
+                + static_cast<size_t>(r) * P2P_TOP_P_HIST_BINS;
+            peer_dst[tid] = hv_f;
+        }
+    }
+
+    if (n_gpus <= 1) return;
+
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[1], 1u) + 1u;
+        s_is_last = (done == static_cast<uint32_t>(cur_rows)) ? 1 : 0;
+        if (s_is_last) {
+            args.my_ctrl[1] = 0u;
+            st_release_gpu_u32(&args.my_ctrl[0], epoch);
+            for (int s = 1; s < n_gpus; ++s) {
+                int pr = rank + s;
+                if (pr >= n_gpus) pr -= n_gpus;
+                st_release_sys_u32(&args.peer_flags[pr][rank], epoch);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (s_is_last) {
+        if (tid < n_gpus && tid != rank) {
+            const uint32_t* fl = &args.peer_flags[rank][tid];
+            while (ld_acquire_sys_u32(fl) < epoch) {}
+        }
+        __syncthreads();
+
+        for (int rr = 0; rr < cur_rows; ++rr) {
+            const int grr = row_off + rr;
+            float r_inv_t = 0.0f, r_top_p = 1.0f, r_m = 0.0f, r_z = 1.0f;
+            uint32_t r_step = 0u;
+            const int r_mode = p2p_top_p_row_mode(
+                grr, params_t, top_ps, row_max, row_z, row_step_idx, param_div, temps_are_inv,
+                r_inv_t, r_top_p, r_m, r_z, r_step);
+            if (r_mode != 2) continue;
+
+            double hv = 0.0;
+            for (int p = 0; p < n_gpus; ++p) {
+                const float* p_src = reinterpret_cast<const float*>(
+                    args.peer_recv[rank][slot] + static_cast<size_t>(p) * args.peer_stride_bytes)
+                    + static_cast<size_t>(rr) * P2P_TOP_P_HIST_BINS;
+                hv += static_cast<double>(p_src[tid]);
+            }
+            int bstar = P2P_TOP_P_HIST_BINS - 1;
+            double prefix_val = 0.0;
+            const double target = static_cast<double>(r_top_p) * static_cast<double>(r_z);
+            p2p_hist256_find_crossing(
+                hv, 0.0, target, true,
+                s_warp, &s_best_bin, &s_best_val, bstar, prefix_val);
+            if (tid == 0) {
+                if (bstar >= P2P_TOP_P_HIST_BINS - 1) {
+                    out_tau[grr] = -1e30f;
+                    out_z_nuc[grr] = r_z;
+                    sc_bstar[grr] = -1;
+                    sc_prefix[grr] = 0.0f;
+                } else {
+                    out_tau[grr] = -1e30f;
+                    out_z_nuc[grr] = r_z;
+                    sc_bstar[grr] = bstar;
+                    sc_prefix[grr] = static_cast<float>(prefix_val);
+                }
+            }
+        }
+    }
+}
+
+// Distributed 2-Level Log-Gap Histogram Round 2 (fine 256 sub-bins inside crossing bin `bstar[gr]`).
+// Uses alternating double-buffer slot `epoch & 1` in `peer_recv` to finalize exact `(tau, z_nuc)`.
+__global__ void __launch_bounds__(256, 4) p2p_sharded_top_p_hist2_kernel(
+    const float* __restrict__ local_logits,
+    const float* __restrict__ params_t,
+    const float* __restrict__ top_ps,
+    const float* __restrict__ row_max,
+    const float* __restrict__ row_z,
+    const int* __restrict__ sc_bstar,
+    const float* __restrict__ sc_prefix,
+    float* __restrict__ out_tau,
+    float* __restrict__ out_z_nuc,
+    const uint32_t* __restrict__ row_step_idx,
+    int row_off,
+    int cur_rows,
+    int row_stride,
+    int local_vocab,
+    int param_div,
+    int temps_are_inv,
+    DsP2pKernelArgs args) {
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= cur_rows) return;
+    const int gr = row_off + r;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+
+    __shared__ uint32_t s_epoch;
+    __shared__ float s_hist[P2P_TOP_P_HIST_BINS];
+    __shared__ double s_warp[8];
+    __shared__ int s_best_bin;
+    __shared__ double s_best_val;
+    __shared__ int s_is_last;
+
+    if (tid == 0) {
+        s_epoch = (n_gpus > 1) ? (ld_acquire_gpu_u32(&args.my_ctrl[0]) + 1u) : 0u;
+    }
+    __syncthreads();
+    const uint32_t epoch = s_epoch;
+    const uint32_t slot = epoch & 1u;
+
+    const int bstar = sc_bstar[gr];
+    const bool active = (bstar >= 0 && bstar < P2P_TOP_P_HIST_BINS - 1);
+
+    if (active) {
+        const int pidx = (row_step_idx != nullptr) ? gr : ((param_div > 1) ? (gr / param_div) : gr);
+        const uint32_t step = (row_step_idx != nullptr) ? row_step_idx[gr] : 0u;
+        const float inv_t = p2p_top_p_load_inv_t(params_t, pidx, temps_are_inv);
+        const float top_p = (top_ps != nullptr) ? top_ps[pidx] : 1.0f;
+        const float m_val = row_max[gr];
+        const float z_val = row_z[gr];
+
+        const float bin_w = P2P_TOP_P_HIST_RANGE / static_cast<float>(P2P_TOP_P_HIST_BINS - 1);
+        const float d_lo = static_cast<float>(bstar) * bin_w;
+        const float d_hi = static_cast<float>(bstar + 1) * bin_w;
+        const float sub_w = (d_hi - d_lo) / static_cast<float>(P2P_TOP_P_HIST_BINS);
+        const float sub_scale = static_cast<float>(P2P_TOP_P_HIST_BINS) / fmaxf(d_hi - d_lo, 1e-7f);
+
+        s_hist[tid] = 0.0f;
+        __syncthreads();
+
+        const float* row_ptr = p2p_top_p_row_ptr(local_logits, gr, row_stride, row_step_idx, param_div, step);
+        auto proc_sub = [&](float lv) {
+            if (isfinite(lv)) {
+                float d = m_val - lv * inv_t;
+                if (d < 0.0f) d = 0.0f;
+                if (d >= d_lo && d < d_hi) {
+                    int sb = static_cast<int>((d - d_lo) * sub_scale);
+                    if (sb < 0) sb = 0;
+                    if (sb >= P2P_TOP_P_HIST_BINS) sb = P2P_TOP_P_HIST_BINS - 1;
+                    atomicAdd(&s_hist[sb], expf(-d));
+                }
+            }
+        };
+        if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+            const int lv4 = local_vocab >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
+            for (int i4 = tid; i4 < lv4; i4 += 256) {
+                float4 v4 = __ldg(row4 + i4);
+                proc_sub(v4.x); proc_sub(v4.y); proc_sub(v4.z); proc_sub(v4.w);
+            }
+            for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
+                proc_sub(__ldg(row_ptr + i));
+            }
+        } else {
+            for (int i = tid; i < local_vocab; i += 256) {
+                proc_sub(__ldg(row_ptr + i));
+            }
+        }
+        __syncthreads();
+
+        if (n_gpus <= 1) {
+            int sstar = P2P_TOP_P_HIST_BINS - 1;
+            double s_cum = 0.0;
+            const double prefix0 = static_cast<double>(sc_prefix[gr]);
+            const double target = static_cast<double>(top_p) * static_cast<double>(z_val);
+            p2p_hist256_find_crossing(
+                static_cast<double>(s_hist[tid]), prefix0, target, false,
+                s_warp, &s_best_bin, &s_best_val, sstar, s_cum);
+            if (tid == 0) {
+                const float d_cut = d_lo + static_cast<float>(sstar + 1) * sub_w;
+                out_tau[gr] = m_val - d_cut;
+                const float zn = (s_cum > 0.0) ? static_cast<float>(s_cum) : z_val;
+                out_z_nuc[gr] = fminf(fmaxf(zn, 1.0f), fmaxf(1.0f, z_val));
+            }
+            return;
+        }
+
+        const float hv_f = s_hist[tid];
+        float* self_dst = reinterpret_cast<float*>(
+            args.peer_recv[rank][slot] + static_cast<size_t>(rank) * args.peer_stride_bytes)
+            + static_cast<size_t>(r) * P2P_TOP_P_HIST_BINS;
+        self_dst[tid] = hv_f;
+        for (int s = 1; s < n_gpus; ++s) {
+            int pr = rank + s;
+            if (pr >= n_gpus) pr -= n_gpus;
+            float* peer_dst = reinterpret_cast<float*>(
+                args.peer_recv[pr][slot] + static_cast<size_t>(rank) * args.peer_stride_bytes)
+                + static_cast<size_t>(r) * P2P_TOP_P_HIST_BINS;
+            peer_dst[tid] = hv_f;
+        }
+    }
+
+    if (n_gpus <= 1) return;
+
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[1], 1u) + 1u;
+        s_is_last = (done == static_cast<uint32_t>(cur_rows)) ? 1 : 0;
+        if (s_is_last) {
+            args.my_ctrl[1] = 0u;
+            st_release_gpu_u32(&args.my_ctrl[0], epoch);
+            for (int s = 1; s < n_gpus; ++s) {
+                int pr = rank + s;
+                if (pr >= n_gpus) pr -= n_gpus;
+                st_release_sys_u32(&args.peer_flags[pr][rank], epoch);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (s_is_last) {
+        if (tid < n_gpus && tid != rank) {
+            const uint32_t* fl = &args.peer_flags[rank][tid];
+            while (ld_acquire_sys_u32(fl) < epoch) {}
+        }
+        __syncthreads();
+
+        const float bin_w = P2P_TOP_P_HIST_RANGE / static_cast<float>(P2P_TOP_P_HIST_BINS - 1);
+        for (int rr = 0; rr < cur_rows; ++rr) {
+            const int grr = row_off + rr;
+            const int rb = sc_bstar[grr];
+            if (rb < 0 || rb >= P2P_TOP_P_HIST_BINS - 1) continue;
+
+            double hv = 0.0;
+            for (int p = 0; p < n_gpus; ++p) {
+                const float* p_src = reinterpret_cast<const float*>(
+                    args.peer_recv[rank][slot] + static_cast<size_t>(p) * args.peer_stride_bytes)
+                    + static_cast<size_t>(rr) * P2P_TOP_P_HIST_BINS;
+                hv += static_cast<double>(p_src[tid]);
+            }
+            const int pidx = (row_step_idx != nullptr) ? grr : ((param_div > 1) ? (grr / param_div) : grr);
+            const float r_top_p = (top_ps != nullptr) ? top_ps[pidx] : 1.0f;
+            const float r_m = row_max[grr];
+            const float r_z = row_z[grr];
+            const double prefix0 = static_cast<double>(sc_prefix[grr]);
+            const double target = static_cast<double>(r_top_p) * static_cast<double>(r_z);
+
+            int sstar = P2P_TOP_P_HIST_BINS - 1;
+            double s_cum = 0.0;
+            p2p_hist256_find_crossing(
+                hv, prefix0, target, false,
+                s_warp, &s_best_bin, &s_best_val, sstar, s_cum);
+            if (tid == 0) {
+                const float d_lo = static_cast<float>(rb) * bin_w;
+                const float d_hi = static_cast<float>(rb + 1) * bin_w;
+                const float sub_w = (d_hi - d_lo) / static_cast<float>(P2P_TOP_P_HIST_BINS);
+                const float d_cut = d_lo + static_cast<float>(sstar + 1) * sub_w;
+                out_tau[grr] = r_m - d_cut;
+                const float zn = (s_cum > 0.0) ? static_cast<float>(s_cum) : r_z;
+                out_z_nuc[grr] = fminf(fmaxf(zn, 1.0f), fmaxf(1.0f, r_z));
+            }
+        }
+    }
+}
+
+// Reject-Verify Step 1: For all `cur_s * (k_steps + 1)` target rows, compute global `(max_p, Z_p, argmax_p)` +
 // exact `s(draft_ids[r, j])` for stochastic streams, OR exact global `target_argmax` for greedy streams.
+// Initializes default `p_tau = -1e30f, p_z_nuc = Z_p` (overwritten by `hist1`/`hist2` when `top_ps != nullptr`).
 __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step1_target_kernel(
     const float* __restrict__ target_local_logits,
     const uint32_t* __restrict__ draft_ids,
@@ -5619,33 +6167,47 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step1_target_kernel
     uint32_t best_i = DS_INVALID_TOKEN_ID;
 
     if (is_stoch) {
+        float am_v = -3.402823466e+38f;
+        auto visit_stoch = [&](float lv, uint32_t gv) {
+            float sv = lv * inv_t;
+            ds_online_softmax_add(a0, a1, sv);
+            if (isfinite(sv) && sv > -1e30f && ds_argmax_better(sv, gv, am_v, best_i)) {
+                am_v = sv;
+                best_i = gv;
+            }
+        };
         if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
             const int lv4 = local_vocab >> 2;
             const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
             for (int i4 = tid; i4 < lv4; i4 += 256) {
                 float4 v4 = row4[i4];
-                ds_online_softmax_add(a0, a1, v4.x * inv_t);
-                ds_online_softmax_add(a0, a1, v4.y * inv_t);
-                ds_online_softmax_add(a0, a1, v4.z * inv_t);
-                ds_online_softmax_add(a0, a1, v4.w * inv_t);
+                uint32_t b = static_cast<uint32_t>(vocab_off + (i4 << 2));
+                visit_stoch(v4.x, b + 0u);
+                visit_stoch(v4.y, b + 1u);
+                visit_stoch(v4.z, b + 2u);
+                visit_stoch(v4.w, b + 3u);
             }
             for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
-                ds_online_softmax_add(a0, a1, row_ptr[i] * inv_t);
+                visit_stoch(row_ptr[i], static_cast<uint32_t>(vocab_off + i));
             }
         } else {
             for (int i = tid; i < local_vocab; i += 256) {
-                ds_online_softmax_add(a0, a1, row_ptr[i] * inv_t);
+                visit_stoch(row_ptr[i], static_cast<uint32_t>(vocab_off + i));
             }
         }
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
             float om = __shfl_down_sync(0xFFFFFFFFu, a0, offset);
             float oz = __shfl_down_sync(0xFFFFFFFFu, a1, offset);
+            float oam = __shfl_down_sync(0xFFFFFFFFu, am_v, offset);
+            uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, offset);
             ds_online_softmax_merge(a0, a1, om, oz);
+            if (ds_argmax_better(oam, oi, am_v, best_i)) { am_v = oam; best_i = oi; }
         }
         if (lane == 0) {
             s_v0[warp] = a0;
             s_v1[warp] = a1;
+            s_idx[warp] = best_i;
         }
     } else {
         if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
@@ -5695,17 +6257,25 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step1_target_kernel
         if (is_stoch) {
             final_m = s_v0[0];
             final_z = s_v1[0];
+            float best_am_m = s_v0[0];
+            final_am = s_idx[0];
 #pragma unroll
             for (int w = 1; w < 8; ++w) {
                 ds_online_softmax_merge(final_m, final_z, s_v0[w], s_v1[w]);
+                if (ds_argmax_better(s_v0[w], s_idx[w], best_am_m, final_am)) {
+                    best_am_m = s_v0[w];
+                    final_am = s_idx[w];
+                }
             }
             w0 = ds_pack_f32_f32(final_m, final_z);
+            uint32_t am31 = (final_am == DS_INVALID_TOKEN_ID) ? 0x7FFFFFFFu : (final_am & 0x7FFFFFFFu);
+            w1 = static_cast<uint64_t>(am31) << 32;
             if (j < k_steps && draft_ids != nullptr) {
                 uint32_t dj = draft_ids[static_cast<size_t>(r) * k_steps + j];
                 if (dj >= static_cast<uint32_t>(vocab_off) &&
                     dj < static_cast<uint32_t>(vocab_off + local_vocab)) {
                     final_sd = row_ptr[dj - static_cast<uint32_t>(vocab_off)] * inv_t;
-                    w1 = 0x8000000000000000ULL | static_cast<uint64_t>(__float_as_uint(final_sd));
+                    w1 |= 0x8000000000000000ULL | static_cast<uint64_t>(__float_as_uint(final_sd));
                 }
             }
         } else {
@@ -5718,6 +6288,8 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step1_target_kernel
                     final_am = s_idx[w];
                 }
             }
+            final_m = bv;
+            final_z = 1.0f;
             w0 = p2p_pack_logit_id(bv, final_am);
         }
 
@@ -5726,6 +6298,8 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step1_target_kernel
             sc->p_z[row] = final_z;
             sc->p_sd[row] = final_sd;
             sc->p_argmax[row] = final_am;
+            sc->p_tau[row] = -1e30f;
+            sc->p_z_nuc[row] = final_z;
             s_is_last = 0;
         } else {
             const size_t base_off = static_cast<size_t>(rank) * P2P_MAX_ARGMAX_M + static_cast<size_t>(row) * 2;
@@ -5769,6 +6343,9 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step1_target_kernel
             if (st_stoch) {
                 float gm = ds_unpack_hi_f32(p0_w0);
                 float gz = ds_unpack_lo_f32(p0_w0);
+                float best_am_m = gm;
+                uint32_t pam0 = static_cast<uint32_t>((p0_w1 >> 32) & 0x7FFFFFFFu);
+                uint32_t best_am = (pam0 == 0x7FFFFFFFu) ? DS_INVALID_TOKEN_ID : pam0;
                 float gsd = (p0_w1 & 0x8000000000000000ULL)
                     ? __uint_as_float(static_cast<uint32_t>(p0_w1 & 0xFFFFFFFFu))
                     : -3.402823466e+38f;
@@ -5776,7 +6353,15 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step1_target_kernel
                     const size_t poff = static_cast<size_t>(pr) * P2P_MAX_ARGMAX_M + off0;
                     uint64_t pw0 = args.peer_argmax[rank][slot][poff + 0];
                     uint64_t pw1 = args.peer_argmax[rank][slot][poff + 1];
-                    ds_online_softmax_merge(gm, gz, ds_unpack_hi_f32(pw0), ds_unpack_lo_f32(pw0));
+                    float pm = ds_unpack_hi_f32(pw0);
+                    float pz = ds_unpack_lo_f32(pw0);
+                    ds_online_softmax_merge(gm, gz, pm, pz);
+                    uint32_t pam31 = static_cast<uint32_t>((pw1 >> 32) & 0x7FFFFFFFu);
+                    uint32_t pam = (pam31 == 0x7FFFFFFFu) ? DS_INVALID_TOKEN_ID : pam31;
+                    if (ds_argmax_better(pm, pam, best_am_m, best_am)) {
+                        best_am_m = pm;
+                        best_am = pam;
+                    }
                     if (pw1 & 0x8000000000000000ULL) {
                         gsd = __uint_as_float(static_cast<uint32_t>(pw1 & 0xFFFFFFFFu));
                     }
@@ -5784,7 +6369,9 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step1_target_kernel
                 sc->p_max[rr] = gm;
                 sc->p_z[rr] = gz;
                 sc->p_sd[rr] = gsd;
-                sc->p_argmax[rr] = DS_INVALID_TOKEN_ID;
+                sc->p_argmax[rr] = best_am;
+                sc->p_tau[rr] = -1e30f;
+                sc->p_z_nuc[rr] = gz;
             } else {
                 float bv = ds_unpack_hi_f32(p0_w0);
                 uint32_t bi = static_cast<uint32_t>(p0_w0 & 0xFFFFFFFFu);
@@ -5799,12 +6386,15 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step1_target_kernel
                 sc->p_z[rr] = 1.0f;
                 sc->p_sd[rr] = -3.402823466e+38f;
                 sc->p_argmax[rr] = bi;
+                sc->p_tau[rr] = -1e30f;
+                sc->p_z_nuc[rr] = 1.0f;
             }
         }
     }
 }
 
-// Reject-Verify Step 2: Deterministic per-(stream, step) Leviathan/Chen rejection evaluation.
+// Reject-Verify Step 2: Deterministic per-(stream, step) Leviathan/Chen rejection evaluation
+// with exact nucleus masking (`p_tau`, `p_z_nuc`, `p_argmax`).
 __global__ void p2p_sharded_reject_step2_eval_kernel(
     const uint32_t* __restrict__ draft_ids,
     const float* __restrict__ draft_q_probs,
@@ -5844,8 +6434,11 @@ __global__ void p2p_sharded_reject_step2_eval_kernel(
             const int rr = r * stride_t + j;
             float s_dj = sc->p_sd[rr];
             float m_p = sc->p_max[rr];
-            float z_p = sc->p_z[rr];
-            float p_d = (s_dj > -1e30f && z_p > 0.0f) ? (expf(s_dj - m_p) / z_p) : 0.0f;
+            float tau_p = sc->p_tau[rr];
+            float z_p = sc->p_z_nuc[rr];
+            uint32_t am_p = sc->p_argmax[rr];
+            bool in_p = (dj != DS_INVALID_TOKEN_ID) && ds_in_nucleus(s_dj, m_p, tau_p, z_p, dj, am_p);
+            float p_d = (in_p && z_p > 0.0f) ? (expf(s_dj - m_p) / z_p) : 0.0f;
             float q_d = (draft_q_probs != nullptr) ? draft_q_probs[static_cast<size_t>(r) * k_steps + j] : 1.0f;
             float ratio = (q_d > 0.0f) ? fminf(1.0f, p_d / q_d) : ((p_d > 0.0f) ? 1.0f : 0.0f);
             float u_j = ds_p2p_rng_u01(seed, 0xA11CE000ULL + static_cast<uint64_t>(j));
@@ -5866,11 +6459,15 @@ __global__ void p2p_sharded_reject_step2_eval_kernel(
 }
 
 // Reject-Verify Step 3a:
-// - If stochastic & `n_accept == k_steps` (or `draft_local_logits == nullptr`): exact bonus draw from target `p` via Gumbel-Max!
-// - If stochastic & `n_accept < k_steps` & `draft_local_logits != nullptr`: exact `(global_max_q, global_Z_q)` of rejected draft row!
+// - If stochastic & `n_accept == k_steps` (or `draft_local_logits == nullptr`): exact nucleus-masked
+//   bonus draw from target `p` via Gumbel-Max!
+// - If stochastic & `n_accept < k_steps` & `draft_local_logits != nullptr`:
+//     * If `draft_q_meta_3f != nullptr`: O(1) direct load of `(q_max, q_tau, q_z_nuc)` (zero draft scan!).
+//     * Else: exact `(global_max_q, global_Z_q, global_argmax_q)` of rejected draft row!
 __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_kernel(
     const float* __restrict__ target_local_logits,
     const float* __restrict__ draft_local_logits,
+    const float* __restrict__ draft_q_meta_3f,
     const float* __restrict__ temperatures,
     const uint64_t* __restrict__ rng_seeds,
     DsP2pVerifyScratch* __restrict__ sc,
@@ -5908,108 +6505,157 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_k
     const uint32_t slot = epoch & 1u;
 
     uint64_t w0 = 0ULL;
+    uint64_t w1 = 0ULL;
     float final_v0 = -3.402823466e+38f;
     float final_v1 = 0.0f;
     uint32_t final_idx = DS_INVALID_TOKEN_ID;
 
     if (do_bonus) {
-        const float inv_t = 1.0f / temp;
-        const uint64_t seed = (rng_seeds != nullptr) ? rng_seeds[r] : 0ULL;
-        const uint64_t bseed = ds_p2p_splitmix64(seed ^ 0xB0705000ULL);
-        const float* row_ptr = target_local_logits + static_cast<size_t>(r * stride_t + n_acc) * local_vocab;
-        float bg = -3.402823466e+38f;
-        uint32_t bi = DS_INVALID_TOKEN_ID;
-        if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
-            const int lv4 = local_vocab >> 2;
-            const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
-            for (int i4 = tid; i4 < lv4; i4 += 256) {
-                float4 v4 = row4[i4];
-                uint32_t b = static_cast<uint32_t>(vocab_off + (i4 << 2));
-                float g0 = ds_p2p_gumbel_score_scaled(v4.x * inv_t, bseed, b + 0u);
-                float g1 = ds_p2p_gumbel_score_scaled(v4.y * inv_t, bseed, b + 1u);
-                float g2 = ds_p2p_gumbel_score_scaled(v4.z * inv_t, bseed, b + 2u);
-                float g3 = ds_p2p_gumbel_score_scaled(v4.w * inv_t, bseed, b + 3u);
-                if (ds_argmax_better(g0, b + 0u, bg, bi)) { bg = g0; bi = b + 0u; }
-                if (ds_argmax_better(g1, b + 1u, bg, bi)) { bg = g1; bi = b + 1u; }
-                if (ds_argmax_better(g2, b + 2u, bg, bi)) { bg = g2; bi = b + 2u; }
-                if (ds_argmax_better(g3, b + 3u, bg, bi)) { bg = g3; bi = b + 3u; }
-            }
-            for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
-                uint32_t gv = static_cast<uint32_t>(vocab_off + i);
-                float gs = ds_p2p_gumbel_score_scaled(row_ptr[i] * inv_t, bseed, gv);
-                if (ds_argmax_better(gs, gv, bg, bi)) { bg = gs; bi = gv; }
+        const int p_row = r * stride_t + n_acc;
+        const float m_p = sc->p_max[p_row];
+        const float tau_p = sc->p_tau[p_row];
+        const float z_p = sc->p_z_nuc[p_row];
+        const uint32_t am_p = sc->p_argmax[p_row];
+        if (tau_p >= m_p && z_p <= 1.0f && am_p != DS_INVALID_TOKEN_ID) {
+            if (tid == 0) {
+                final_v0 = 0.0f;
+                final_idx = am_p;
+                w0 = p2p_pack_logit_id(0.0f, am_p);
             }
         } else {
-            for (int i = tid; i < local_vocab; i += 256) {
-                uint32_t gv = static_cast<uint32_t>(vocab_off + i);
-                float gs = ds_p2p_gumbel_score_scaled(row_ptr[i] * inv_t, bseed, gv);
-                if (ds_argmax_better(gs, gv, bg, bi)) { bg = gs; bi = gv; }
-            }
-        }
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            float og = __shfl_down_sync(0xFFFFFFFFu, bg, offset);
-            uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, offset);
-            if (ds_argmax_better(og, oi, bg, bi)) { bg = og; bi = oi; }
-        }
-        if (lane == 0) {
-            s_v0[warp] = bg;
-            s_idx[warp] = bi;
-        }
-        __syncthreads();
-        if (tid == 0) {
-            final_v0 = s_v0[0];
-            final_idx = s_idx[0];
-#pragma unroll
-            for (int w = 1; w < 8; ++w) {
-                if (ds_argmax_better(s_v0[w], s_idx[w], final_v0, final_idx)) {
-                    final_v0 = s_v0[w]; final_idx = s_idx[w];
+            const float inv_t = 1.0f / temp;
+            const uint64_t seed = (rng_seeds != nullptr) ? rng_seeds[r] : 0ULL;
+            const uint64_t bseed = ds_p2p_splitmix64(seed ^ 0xB0705000ULL);
+            const float* row_ptr = target_local_logits + static_cast<size_t>(p_row) * local_vocab;
+            float bg = -3.402823466e+38f;
+            uint32_t bi = DS_INVALID_TOKEN_ID;
+            auto visit_bonus = [&](float lv, uint32_t gv) {
+                float sv = lv * inv_t;
+                if (ds_in_nucleus(sv, m_p, tau_p, z_p, gv, am_p)) {
+                    float gs = ds_p2p_gumbel_score_scaled(sv, bseed, gv);
+                    if (ds_argmax_better(gs, gv, bg, bi)) { bg = gs; bi = gv; }
+                }
+            };
+            if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                const int lv4 = local_vocab >> 2;
+                const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
+                for (int i4 = tid; i4 < lv4; i4 += 256) {
+                    float4 v4 = row4[i4];
+                    uint32_t b = static_cast<uint32_t>(vocab_off + (i4 << 2));
+                    visit_bonus(v4.x, b + 0u);
+                    visit_bonus(v4.y, b + 1u);
+                    visit_bonus(v4.z, b + 2u);
+                    visit_bonus(v4.w, b + 3u);
+                }
+                for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
+                    visit_bonus(row_ptr[i], static_cast<uint32_t>(vocab_off + i));
+                }
+            } else {
+                for (int i = tid; i < local_vocab; i += 256) {
+                    visit_bonus(row_ptr[i], static_cast<uint32_t>(vocab_off + i));
                 }
             }
-            w0 = p2p_pack_logit_id(final_v0, final_idx);
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                float og = __shfl_down_sync(0xFFFFFFFFu, bg, offset);
+                uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, offset);
+                if (ds_argmax_better(og, oi, bg, bi)) { bg = og; bi = oi; }
+            }
+            if (lane == 0) {
+                s_v0[warp] = bg;
+                s_idx[warp] = bi;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                final_v0 = s_v0[0];
+                final_idx = s_idx[0];
+#pragma unroll
+                for (int w = 1; w < 8; ++w) {
+                    if (ds_argmax_better(s_v0[w], s_idx[w], final_v0, final_idx)) {
+                        final_v0 = s_v0[w]; final_idx = s_idx[w];
+                    }
+                }
+                w0 = p2p_pack_logit_id(final_v0, final_idx);
+            }
         }
     } else if (do_q) {
-        const float inv_t = 1.0f / temp;
-        const float* row_ptr = draft_local_logits + static_cast<size_t>(r * k_steps + n_acc) * local_vocab;
-        float lm = -3.402823466e+38f;
-        float lz = 0.0f;
-        if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
-            const int lv4 = local_vocab >> 2;
-            const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
-            for (int i4 = tid; i4 < lv4; i4 += 256) {
-                float4 v4 = row4[i4];
-                ds_online_softmax_add(lm, lz, v4.x * inv_t);
-                ds_online_softmax_add(lm, lz, v4.y * inv_t);
-                ds_online_softmax_add(lm, lz, v4.z * inv_t);
-                ds_online_softmax_add(lm, lz, v4.w * inv_t);
-            }
-            for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
-                ds_online_softmax_add(lm, lz, row_ptr[i] * inv_t);
+        if (draft_q_meta_3f != nullptr) {
+            if (tid == 0) {
+                const size_t qm_off = (static_cast<size_t>(r) * k_steps + static_cast<size_t>(n_acc)) * 3;
+                float qm = draft_q_meta_3f[qm_off + 0];
+                float qtau = draft_q_meta_3f[qm_off + 1];
+                float qzn = draft_q_meta_3f[qm_off + 2];
+                sc->q_max[r] = qm;
+                sc->q_tau[r] = qtau;
+                sc->q_z[r] = qzn;
+                sc->q_z_nuc[r] = qzn;
+                sc->q_argmax[r] = DS_INVALID_TOKEN_ID;
             }
         } else {
-            for (int i = tid; i < local_vocab; i += 256) {
-                ds_online_softmax_add(lm, lz, row_ptr[i] * inv_t);
+            const float inv_t = 1.0f / temp;
+            const float* row_ptr = draft_local_logits + static_cast<size_t>(r * k_steps + n_acc) * local_vocab;
+            float lm = -3.402823466e+38f;
+            float lz = 0.0f;
+            float am_v = -3.402823466e+38f;
+            uint32_t best_i = DS_INVALID_TOKEN_ID;
+            auto visit_q = [&](float lv, uint32_t gv) {
+                float sv = lv * inv_t;
+                ds_online_softmax_add(lm, lz, sv);
+                if (isfinite(sv) && sv > -1e30f && ds_argmax_better(sv, gv, am_v, best_i)) {
+                    am_v = sv;
+                    best_i = gv;
+                }
+            };
+            if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                const int lv4 = local_vocab >> 2;
+                const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
+                for (int i4 = tid; i4 < lv4; i4 += 256) {
+                    float4 v4 = row4[i4];
+                    uint32_t b = static_cast<uint32_t>(vocab_off + (i4 << 2));
+                    visit_q(v4.x, b + 0u);
+                    visit_q(v4.y, b + 1u);
+                    visit_q(v4.z, b + 2u);
+                    visit_q(v4.w, b + 3u);
+                }
+                for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
+                    visit_q(row_ptr[i], static_cast<uint32_t>(vocab_off + i));
+                }
+            } else {
+                for (int i = tid; i < local_vocab; i += 256) {
+                    visit_q(row_ptr[i], static_cast<uint32_t>(vocab_off + i));
+                }
             }
-        }
 #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            float om = __shfl_down_sync(0xFFFFFFFFu, lm, offset);
-            float oz = __shfl_down_sync(0xFFFFFFFFu, lz, offset);
-            ds_online_softmax_merge(lm, lz, om, oz);
-        }
-        if (lane == 0) {
-            s_v0[warp] = lm;
-            s_v1[warp] = lz;
-        }
-        __syncthreads();
-        if (tid == 0) {
-            final_v0 = s_v0[0];
-            final_v1 = s_v1[0];
-#pragma unroll
-            for (int w = 1; w < 8; ++w) {
-                ds_online_softmax_merge(final_v0, final_v1, s_v0[w], s_v1[w]);
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                float om = __shfl_down_sync(0xFFFFFFFFu, lm, offset);
+                float oz = __shfl_down_sync(0xFFFFFFFFu, lz, offset);
+                float oam = __shfl_down_sync(0xFFFFFFFFu, am_v, offset);
+                uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, offset);
+                ds_online_softmax_merge(lm, lz, om, oz);
+                if (ds_argmax_better(oam, oi, am_v, best_i)) { am_v = oam; best_i = oi; }
             }
-            w0 = ds_pack_f32_f32(final_v0, final_v1);
+            if (lane == 0) {
+                s_v0[warp] = lm;
+                s_v1[warp] = lz;
+                s_idx[warp] = best_i;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                final_v0 = s_v0[0];
+                final_v1 = s_v1[0];
+                float best_am_m = s_v0[0];
+                final_idx = s_idx[0];
+#pragma unroll
+                for (int w = 1; w < 8; ++w) {
+                    ds_online_softmax_merge(final_v0, final_v1, s_v0[w], s_v1[w]);
+                    if (ds_argmax_better(s_v0[w], s_idx[w], best_am_m, final_idx)) {
+                        best_am_m = s_v0[w];
+                        final_idx = s_idx[w];
+                    }
+                }
+                w0 = ds_pack_f32_f32(final_v0, final_v1);
+                w1 = static_cast<uint64_t>(final_idx);
+            }
         }
     }
 
@@ -6017,18 +6663,23 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_k
         if (n_gpus <= 1) {
             if (do_bonus && out_tokens != nullptr) {
                 out_tokens[static_cast<size_t>(r) * stride_t + n_acc] = final_idx;
-            } else if (do_q) {
+            } else if (do_q && draft_q_meta_3f == nullptr) {
                 sc->q_max[r] = final_v0;
                 sc->q_z[r] = final_v1;
+                sc->q_tau[r] = -1e30f;
+                sc->q_z_nuc[r] = final_v1;
+                sc->q_argmax[r] = final_idx;
             }
             s_is_last = 0;
         } else {
-            const size_t off = static_cast<size_t>(rank) * P2P_MAX_ARGMAX_M + static_cast<size_t>(r);
-            args.peer_argmax[rank][slot][off] = w0;
+            const size_t base_off = static_cast<size_t>(rank) * P2P_MAX_ARGMAX_M + static_cast<size_t>(r) * 2;
+            args.peer_argmax[rank][slot][base_off + 0] = w0;
+            args.peer_argmax[rank][slot][base_off + 1] = w1;
             for (int step = 1; step < n_gpus; ++step) {
                 int pr = rank + step;
                 if (pr >= n_gpus) pr -= n_gpus;
-                args.peer_argmax[pr][slot][off] = w0;
+                args.peer_argmax[pr][slot][base_off + 0] = w0;
+                args.peer_argmax[pr][slot][base_off + 1] = w1;
             }
             __threadfence_system();
             uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[13], 1u) + 1u;
@@ -6057,12 +6708,14 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_k
             if (rt <= 1e-4f) continue;
             const int r_acc = static_cast<int>(sc->n_accept[rr]);
             const bool r_bonus = (r_acc >= k_steps || draft_local_logits == nullptr);
-            uint64_t p0 = args.peer_argmax[rank][slot][rr];
+            const size_t off0 = static_cast<size_t>(rr) * 2;
+            uint64_t p0_w0 = args.peer_argmax[rank][slot][off0 + 0];
+            uint64_t p0_w1 = args.peer_argmax[rank][slot][off0 + 1];
             if (r_bonus) {
-                float bg = ds_unpack_hi_f32(p0);
-                uint32_t bi = static_cast<uint32_t>(p0 & 0xFFFFFFFFu);
+                float bg = ds_unpack_hi_f32(p0_w0);
+                uint32_t bi = static_cast<uint32_t>(p0_w0 & 0xFFFFFFFFu);
                 for (int pr = 1; pr < n_gpus; ++pr) {
-                    uint64_t pk = args.peer_argmax[rank][slot][static_cast<size_t>(pr) * P2P_MAX_ARGMAX_M + rr];
+                    uint64_t pk = args.peer_argmax[rank][slot][static_cast<size_t>(pr) * P2P_MAX_ARGMAX_M + off0];
                     float cg = ds_unpack_hi_f32(pk);
                     uint32_t ci = static_cast<uint32_t>(pk & 0xFFFFFFFFu);
                     if (ds_argmax_better(cg, ci, bg, bi)) { bg = cg; bi = ci; }
@@ -6070,24 +6723,38 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_k
                 if (out_tokens != nullptr) {
                     out_tokens[static_cast<size_t>(rr) * stride_t + r_acc] = bi;
                 }
-            } else {
-                float gm = ds_unpack_hi_f32(p0);
-                float gz = ds_unpack_lo_f32(p0);
+            } else if (draft_q_meta_3f == nullptr) {
+                float gm = ds_unpack_hi_f32(p0_w0);
+                float gz = ds_unpack_lo_f32(p0_w0);
+                float best_am_m = gm;
+                uint32_t best_am = static_cast<uint32_t>(p0_w1 & 0xFFFFFFFFu);
                 for (int pr = 1; pr < n_gpus; ++pr) {
-                    uint64_t pk = args.peer_argmax[rank][slot][static_cast<size_t>(pr) * P2P_MAX_ARGMAX_M + rr];
-                    ds_online_softmax_merge(gm, gz, ds_unpack_hi_f32(pk), ds_unpack_lo_f32(pk));
+                    const size_t poff = static_cast<size_t>(pr) * P2P_MAX_ARGMAX_M + off0;
+                    uint64_t pw0 = args.peer_argmax[rank][slot][poff + 0];
+                    uint64_t pw1 = args.peer_argmax[rank][slot][poff + 1];
+                    float pm = ds_unpack_hi_f32(pw0);
+                    float pz = ds_unpack_lo_f32(pw0);
+                    uint32_t pam = static_cast<uint32_t>(pw1 & 0xFFFFFFFFu);
+                    ds_online_softmax_merge(gm, gz, pm, pz);
+                    if (ds_argmax_better(pm, pam, best_am_m, best_am)) {
+                        best_am_m = pm;
+                        best_am = pam;
+                    }
                 }
                 sc->q_max[rr] = gm;
                 sc->q_z[rr] = gz;
+                sc->q_tau[rr] = -1e30f;
+                sc->q_z_nuc[rr] = gz;
+                sc->q_argmax[rr] = best_am;
             }
         }
     }
 }
 
 // Reject-Verify Step 3b: Computes exact FP64-accumulated `local_Z_res = sum max(0, p_v - q_v)` on
-// each shard for rejected stochastic streams, exchanges via BAR1 P2P, and selects the winning shard
-// and residual target mass `rem_mass` via deterministic `u_res * global_Z_res` (with exact target-p
-// fallback when `global_Z_res <= 1e-12`).
+// each shard for rejected stochastic streams (with exact nucleus masking on both `p` and `q`),
+// exchanges via BAR1 P2P, and selects the winning shard and residual target mass `rem_mass`
+// (with exact nucleus-masked target-p Gumbel-Max fallback when `global_Z_res <= 1e-12`).
 __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3b_res_z_kernel(
     const float* __restrict__ target_local_logits,
     const float* __restrict__ draft_local_logits,
@@ -6133,28 +6800,37 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3b_res_z_kernel
 
     if (active) {
         const float inv_t = 1.0f / temp;
-        const float m_p = sc->p_max[r * stride_t + n_acc];
-        const float z_p = sc->p_z[r * stride_t + n_acc];
+        const int p_row = r * stride_t + n_acc;
+        const float m_p = sc->p_max[p_row];
+        const float tau_p = sc->p_tau[p_row];
+        const float z_p = sc->p_z_nuc[p_row];
+        const uint32_t am_p = sc->p_argmax[p_row];
         const float inv_zp = (z_p > 0.0f) ? (1.0f / z_p) : 0.0f;
         const float m_q = sc->q_max[r];
-        const float z_q = sc->q_z[r];
+        const float tau_q = sc->q_tau[r];
+        const float z_q = sc->q_z_nuc[r];
+        const uint32_t am_q = sc->q_argmax[r];
         const float inv_zq = (z_q > 0.0f) ? (1.0f / z_q) : 0.0f;
         const uint64_t seed = (rng_seeds != nullptr) ? rng_seeds[r] : 0ULL;
         const uint64_t fb_seed = ds_p2p_splitmix64(seed ^ (0xFB000000ULL + static_cast<uint64_t>(n_acc)));
 
-        const float* t_row = target_local_logits + static_cast<size_t>(r * stride_t + n_acc) * local_vocab;
+        const float* t_row = target_local_logits + static_cast<size_t>(p_row) * local_vocab;
         const float* d_row = draft_local_logits + static_cast<size_t>(r * k_steps + n_acc) * local_vocab;
 
         for (int v = tid; v < local_vocab; v += 256) {
-            float st = t_row[v] * inv_t;
-            float sd = d_row[v] * inv_t;
-            float pv = expf(st - m_p) * inv_zp;
-            float qv = expf(sd - m_q) * inv_zq;
-            float rv = fmaxf(0.0f, pv - qv);
+            const uint32_t gv = static_cast<uint32_t>(vocab_off + v);
+            const float st = t_row[v] * inv_t;
+            const float sd = d_row[v] * inv_t;
+            const bool in_p = ds_in_nucleus(st, m_p, tau_p, z_p, gv, am_p);
+            const bool in_q = ds_in_nucleus(sd, m_q, tau_q, z_q, gv, am_q);
+            const float pv = in_p ? (expf(st - m_p) * inv_zp) : 0.0f;
+            const float qv = in_q ? (expf(sd - m_q) * inv_zq) : 0.0f;
+            const float rv = fmaxf(0.0f, pv - qv);
             loc_z_res += static_cast<double>(rv);
-            uint32_t gv = static_cast<uint32_t>(vocab_off + v);
-            float gs = ds_p2p_gumbel_score_scaled(st, fb_seed, gv);
-            if (ds_argmax_better(gs, gv, fbg, fbi)) { fbg = gs; fbi = gv; }
+            if (in_p) {
+                float gs = ds_p2p_gumbel_score_scaled(st, fb_seed, gv);
+                if (ds_argmax_better(gs, gv, fbg, fbi)) { fbg = gs; fbi = gv; }
+            }
         }
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
@@ -6293,8 +6969,8 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3b_res_z_kernel
 }
 
 // Reject-Verify Step 3c: ONLY the selected winning shard `rank == win_rank[r]` walks its 32k
-// residual CDF in exact FP64 prefix-sum order, then broadcasts the 4-byte winning token ID across
-// ranks via BAR1 P2P so every rank holds identical `out_tokens[r, 0..=n_accept]`.
+// nucleus-masked residual CDF in exact FP64 prefix-sum order, then broadcasts the 4-byte winning
+// token ID across ranks via BAR1 P2P so every rank holds identical `out_tokens[r, 0..=n_accept]`.
 __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3c_cdf_kernel(
     const float* __restrict__ target_local_logits,
     const float* __restrict__ draft_local_logits,
@@ -6334,15 +7010,20 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3c_cdf_kernel(
     if (wr == rank) {
         const float temp = (temperatures != nullptr) ? temperatures[r] : 1.0f;
         const float inv_t = 1.0f / temp;
-        const float m_p = sc->p_max[r * stride_t + n_acc];
-        const float z_p = sc->p_z[r * stride_t + n_acc];
+        const int p_row = r * stride_t + n_acc;
+        const float m_p = sc->p_max[p_row];
+        const float tau_p = sc->p_tau[p_row];
+        const float z_p = sc->p_z_nuc[p_row];
+        const uint32_t am_p = sc->p_argmax[p_row];
         const float inv_zp = (z_p > 0.0f) ? (1.0f / z_p) : 0.0f;
         const float m_q = sc->q_max[r];
-        const float z_q = sc->q_z[r];
+        const float tau_q = sc->q_tau[r];
+        const float z_q = sc->q_z_nuc[r];
+        const uint32_t am_q = sc->q_argmax[r];
         const float inv_zq = (z_q > 0.0f) ? (1.0f / z_q) : 0.0f;
         const double rem_mass = static_cast<double>(sc->rem_mass[r]);
 
-        const float* t_row = target_local_logits + static_cast<size_t>(r * stride_t + n_acc) * local_vocab;
+        const float* t_row = target_local_logits + static_cast<size_t>(p_row) * local_vocab;
         const float* d_row = draft_local_logits + static_cast<size_t>(r * k_steps + n_acc) * local_vocab;
 
         double running = 0.0;
@@ -6353,8 +7034,13 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3c_cdf_kernel(
             const int v = base + tid;
             double w = 0.0;
             if (v < local_vocab) {
-                float pv = expf(t_row[v] * inv_t - m_p) * inv_zp;
-                float qv = expf(d_row[v] * inv_t - m_q) * inv_zq;
+                const uint32_t gv = static_cast<uint32_t>(vocab_off + v);
+                const float st = t_row[v] * inv_t;
+                const float sd = d_row[v] * inv_t;
+                const bool in_p = ds_in_nucleus(st, m_p, tau_p, z_p, gv, am_p);
+                const bool in_q = ds_in_nucleus(sd, m_q, tau_q, z_q, gv, am_q);
+                const float pv = in_p ? (expf(st - m_p) * inv_zp) : 0.0f;
+                const float qv = in_q ? (expf(sd - m_q) * inv_zq) : 0.0f;
                 w = static_cast<double>(fmaxf(0.0f, pv - qv));
             }
             double wp = w;
@@ -6453,6 +7139,1239 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3c_cdf_kernel(
     }
 }
 
+// =============================================================================
+// Wave 36B: Plain-Decode / Sarathi Zero-Gather Sharded Nucleus Sampler Kernels
+// =============================================================================
+
+// Pass 1: Compute global `(M, Z, argmax_gv)` per row into `sc->p_max`, `sc->p_z`, `sc->p_argmax`.
+// Uses 2 uint64_t words/row in `peer_argmax` (`cur_m <= P2P_VERIFY_MAX_ROWS = 4096`).
+__global__ void __launch_bounds__(256, 4) p2p_sharded_sample_top_p_stats_kernel(
+    const float* __restrict__ local_logits,
+    const float* __restrict__ inv_temps,
+    DsP2pVerifyScratch* __restrict__ sc,
+    int cur_m,
+    int vocab_off,
+    int local_vocab,
+    DsP2pKernelArgs args) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= cur_m) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+
+    const float inv_t = (inv_temps != nullptr) ? inv_temps[row] : 0.0f;
+    const bool is_stoch = (inv_t > 0.0f);
+
+    __shared__ uint32_t s_epoch;
+    __shared__ float s_v0[8];
+    __shared__ float s_v1[8];
+    __shared__ uint32_t s_idx[8];
+    __shared__ int s_is_last;
+    if (tid == 0) {
+        s_epoch = (n_gpus > 1) ? (ld_acquire_gpu_u32(&args.my_ctrl[12]) + 1u) : 0u;
+    }
+    __syncthreads();
+    const uint32_t epoch = s_epoch;
+    const uint32_t slot = epoch & 1u;
+
+    const float* row_ptr = local_logits + static_cast<size_t>(row) * local_vocab;
+    float a0 = -3.402823466e+38f;
+    float a1 = 0.0f;
+    float am_v = -3.402823466e+38f;
+    uint32_t best_i = DS_INVALID_TOKEN_ID;
+
+    if (is_stoch) {
+        auto visit = [&](float lv, uint32_t gv) {
+            float sv = lv * inv_t;
+            ds_online_softmax_add(a0, a1, sv);
+            if (isfinite(sv) && sv > -1e30f && ds_argmax_better(sv, gv, am_v, best_i)) {
+                am_v = sv;
+                best_i = gv;
+            }
+        };
+        if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+            const int lv4 = local_vocab >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
+            for (int i4 = tid; i4 < lv4; i4 += 256) {
+                float4 v4 = __ldg(row4 + i4);
+                uint32_t b = static_cast<uint32_t>(vocab_off + (i4 << 2));
+                visit(v4.x, b + 0u);
+                visit(v4.y, b + 1u);
+                visit(v4.z, b + 2u);
+                visit(v4.w, b + 3u);
+            }
+            for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
+                visit(__ldg(row_ptr + i), static_cast<uint32_t>(vocab_off + i));
+            }
+        } else {
+            for (int i = tid; i < local_vocab; i += 256) {
+                visit(__ldg(row_ptr + i), static_cast<uint32_t>(vocab_off + i));
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float om = __shfl_down_sync(0xFFFFFFFFu, a0, offset);
+            float oz = __shfl_down_sync(0xFFFFFFFFu, a1, offset);
+            float oam = __shfl_down_sync(0xFFFFFFFFu, am_v, offset);
+            uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, offset);
+            ds_online_softmax_merge(a0, a1, om, oz);
+            if (ds_argmax_better(oam, oi, am_v, best_i)) { am_v = oam; best_i = oi; }
+        }
+    } else {
+        if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+            const int lv4 = local_vocab >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
+            for (int i4 = tid; i4 < lv4; i4 += 256) {
+                float4 v4 = __ldg(row4 + i4);
+                uint32_t b = static_cast<uint32_t>(vocab_off + (i4 << 2));
+                if (ds_argmax_better(v4.x, b + 0u, a0, best_i)) { a0 = v4.x; best_i = b + 0u; }
+                if (ds_argmax_better(v4.y, b + 1u, a0, best_i)) { a0 = v4.y; best_i = b + 1u; }
+                if (ds_argmax_better(v4.z, b + 2u, a0, best_i)) { a0 = v4.z; best_i = b + 2u; }
+                if (ds_argmax_better(v4.w, b + 3u, a0, best_i)) { a0 = v4.w; best_i = b + 3u; }
+            }
+            for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
+                uint32_t gv = static_cast<uint32_t>(vocab_off + i);
+                float cv = __ldg(row_ptr + i);
+                if (ds_argmax_better(cv, gv, a0, best_i)) { a0 = cv; best_i = gv; }
+            }
+        } else {
+            for (int i = tid; i < local_vocab; i += 256) {
+                uint32_t gv = static_cast<uint32_t>(vocab_off + i);
+                float cv = __ldg(row_ptr + i);
+                if (ds_argmax_better(cv, gv, a0, best_i)) { a0 = cv; best_i = gv; }
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, a0, offset);
+            uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, offset);
+            if (ds_argmax_better(ov, oi, a0, best_i)) { a0 = ov; best_i = oi; }
+        }
+        a1 = (best_i != DS_INVALID_TOKEN_ID) ? 1.0f : 0.0f;
+    }
+
+    if (lane == 0) {
+        s_v0[warp] = a0;
+        s_v1[warp] = a1;
+        s_idx[warp] = best_i;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float final_m = s_v0[0];
+        float final_z = s_v1[0];
+        float best_am_m = s_v0[0];
+        uint32_t final_am = s_idx[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (is_stoch) {
+                ds_online_softmax_merge(final_m, final_z, s_v0[w], s_v1[w]);
+            }
+            if (ds_argmax_better(s_v0[w], s_idx[w], best_am_m, final_am)) {
+                best_am_m = s_v0[w];
+                final_am = s_idx[w];
+            }
+        }
+        if (!is_stoch) {
+            final_m = best_am_m;
+            final_z = 1.0f;
+        }
+        if (n_gpus <= 1) {
+            sc->p_max[row] = final_m;
+            sc->p_z[row] = final_z;
+            sc->p_argmax[row] = final_am;
+            sc->p_tau[row] = -1e30f;
+            sc->p_z_nuc[row] = final_z;
+            s_is_last = 0;
+        } else {
+            uint64_t w0 = ds_pack_f32_f32(final_m, final_z);
+            uint64_t w1 = static_cast<uint64_t>(final_am);
+            const size_t base_off = static_cast<size_t>(rank) * P2P_MAX_ARGMAX_M + static_cast<size_t>(row) * 2;
+            args.peer_argmax[rank][slot][base_off + 0] = w0;
+            args.peer_argmax[rank][slot][base_off + 1] = w1;
+            for (int step = 1; step < n_gpus; ++step) {
+                int pr = rank + step;
+                if (pr >= n_gpus) pr -= n_gpus;
+                args.peer_argmax[pr][slot][base_off + 0] = w0;
+                args.peer_argmax[pr][slot][base_off + 1] = w1;
+            }
+            __threadfence_system();
+            uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[13], 1u) + 1u;
+            s_is_last = (done == static_cast<uint32_t>(cur_m)) ? 1 : 0;
+            if (s_is_last) {
+                args.my_ctrl[13] = 0u;
+                st_release_gpu_u32(&args.my_ctrl[12], epoch);
+                for (int step = 1; step < n_gpus; ++step) {
+                    int pr = rank + step;
+                    if (pr >= n_gpus) pr -= n_gpus;
+                    st_release_sys_u32(&args.peer_flags[pr][P2P_ARGMAX_FLAG_BASE + rank], epoch);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (n_gpus > 1 && s_is_last) {
+        if (tid < n_gpus && tid != rank) {
+            const uint32_t* fl = &args.peer_flags[rank][P2P_ARGMAX_FLAG_BASE + tid];
+            while (ld_acquire_sys_u32(fl) < epoch) {}
+        }
+        __syncthreads();
+        for (int rr = tid; rr < cur_m; rr += 256) {
+            const float r_inv_t = (inv_temps != nullptr) ? inv_temps[rr] : 0.0f;
+            const bool r_stoch = (r_inv_t > 0.0f);
+            const size_t off0 = static_cast<size_t>(rr) * 2;
+            uint64_t p0_w0 = args.peer_argmax[rank][slot][off0 + 0];
+            uint64_t p0_w1 = args.peer_argmax[rank][slot][off0 + 1];
+            float gm = ds_unpack_hi_f32(p0_w0);
+            float gz = ds_unpack_lo_f32(p0_w0);
+            float best_am_m = gm;
+            uint32_t best_am = static_cast<uint32_t>(p0_w1 & 0xFFFFFFFFu);
+            for (int pr = 1; pr < n_gpus; ++pr) {
+                const size_t poff = static_cast<size_t>(pr) * P2P_MAX_ARGMAX_M + off0;
+                uint64_t pw0 = args.peer_argmax[rank][slot][poff + 0];
+                uint64_t pw1 = args.peer_argmax[rank][slot][poff + 1];
+                float pm = ds_unpack_hi_f32(pw0);
+                float pz = ds_unpack_lo_f32(pw0);
+                uint32_t pam = static_cast<uint32_t>(pw1 & 0xFFFFFFFFu);
+                if (r_stoch) {
+                    ds_online_softmax_merge(gm, gz, pm, pz);
+                }
+                if (ds_argmax_better(pm, pam, best_am_m, best_am)) {
+                    best_am_m = pm;
+                    best_am = pam;
+                }
+            }
+            if (!r_stoch) {
+                gm = best_am_m;
+                gz = 1.0f;
+            }
+            sc->p_max[rr] = gm;
+            sc->p_z[rr] = gz;
+            sc->p_argmax[rr] = best_am;
+            sc->p_tau[rr] = -1e30f;
+            sc->p_z_nuc[rr] = gz;
+        }
+    }
+}
+
+// Pass 4: Exact nucleus-masked Gumbel-Max over `{v : s_v >= tau[r] || gv == argmax_gv}` + BAR1 reduce.
+__global__ void __launch_bounds__(256, 4) p2p_sharded_sample_top_p_draw_kernel(
+    const float* __restrict__ local_logits,
+    const float* __restrict__ inv_temps,
+    const uint64_t* __restrict__ rng_seeds,
+    const DsP2pVerifyScratch* __restrict__ sc,
+    uint32_t* __restrict__ out_ids,
+    int cur_m,
+    int vocab_off,
+    int local_vocab,
+    DsP2pKernelArgs args) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= cur_m) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+
+    __shared__ uint32_t s_epoch;
+    __shared__ float s_vals[8];
+    __shared__ uint32_t s_idxs[8];
+    __shared__ int s_is_last;
+    if (tid == 0) {
+        s_epoch = (n_gpus > 1) ? (ld_acquire_gpu_u32(&args.my_ctrl[12]) + 1u) : 0u;
+    }
+    __syncthreads();
+    const uint32_t epoch = s_epoch;
+    const uint32_t slot = epoch & 1u;
+
+    const float inv_t = (inv_temps != nullptr) ? inv_temps[row] : 0.0f;
+    const float m_val = sc->p_max[row];
+    const float tau = sc->p_tau[row];
+    const float z_nuc = sc->p_z_nuc[row];
+    const uint32_t am = sc->p_argmax[row];
+
+    float final_g = 0.0f;
+    uint32_t final_id = am;
+
+    if (inv_t > 0.0f && !(tau >= m_val && z_nuc <= 1.0f && am != DS_INVALID_TOKEN_ID)) {
+        const uint64_t seed = (rng_seeds != nullptr) ? rng_seeds[row] : 0ULL;
+        const float* row_ptr = local_logits + static_cast<size_t>(row) * local_vocab;
+        float bg = -3.402823466e+38f;
+        uint32_t bi = DS_INVALID_TOKEN_ID;
+
+        auto visit = [&](float lv, uint32_t gv) {
+            float sv = lv * inv_t;
+            if (ds_in_nucleus(sv, m_val, tau, z_nuc, gv, am)) {
+                float gsc = ds_p2p_gumbel_score_scaled(sv, seed, gv);
+                if (ds_argmax_better(gsc, gv, bg, bi)) { bg = gsc; bi = gv; }
+            }
+        };
+        if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+            const int lv4 = local_vocab >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
+            for (int i4 = tid; i4 < lv4; i4 += 256) {
+                float4 v4 = __ldg(row4 + i4);
+                uint32_t b = static_cast<uint32_t>(vocab_off + (i4 << 2));
+                visit(v4.x, b + 0u);
+                visit(v4.y, b + 1u);
+                visit(v4.z, b + 2u);
+                visit(v4.w, b + 3u);
+            }
+            for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
+                visit(__ldg(row_ptr + i), static_cast<uint32_t>(vocab_off + i));
+            }
+        } else {
+            for (int i = tid; i < local_vocab; i += 256) {
+                visit(__ldg(row_ptr + i), static_cast<uint32_t>(vocab_off + i));
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float og = __shfl_down_sync(0xFFFFFFFFu, bg, offset);
+            uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, offset);
+            if (ds_argmax_better(og, oi, bg, bi)) { bg = og; bi = oi; }
+        }
+        if (lane == 0) {
+            s_vals[warp] = bg;
+            s_idxs[warp] = bi;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            final_g = s_vals[0];
+            final_id = s_idxs[0];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (ds_argmax_better(s_vals[w], s_idxs[w], final_g, final_id)) {
+                    final_g = s_vals[w];
+                    final_id = s_idxs[w];
+                }
+            }
+        }
+    }
+
+    if (tid == 0) {
+        if (n_gpus <= 1) {
+            if (out_ids != nullptr) out_ids[row] = final_id;
+            s_is_last = 0;
+        } else {
+            uint64_t packed = p2p_pack_logit_id(final_g, final_id);
+            const size_t off = static_cast<size_t>(rank) * P2P_MAX_ARGMAX_M + static_cast<size_t>(row);
+            args.peer_argmax[rank][slot][off] = packed;
+            for (int step = 1; step < n_gpus; ++step) {
+                int pr = rank + step;
+                if (pr >= n_gpus) pr -= n_gpus;
+                args.peer_argmax[pr][slot][off] = packed;
+            }
+            __threadfence_system();
+            uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[13], 1u) + 1u;
+            s_is_last = (done == static_cast<uint32_t>(cur_m)) ? 1 : 0;
+            if (s_is_last) {
+                args.my_ctrl[13] = 0u;
+                st_release_gpu_u32(&args.my_ctrl[12], epoch);
+                for (int step = 1; step < n_gpus; ++step) {
+                    int pr = rank + step;
+                    if (pr >= n_gpus) pr -= n_gpus;
+                    st_release_sys_u32(&args.peer_flags[pr][P2P_ARGMAX_FLAG_BASE + rank], epoch);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (n_gpus > 1 && s_is_last) {
+        if (tid < n_gpus && tid != rank) {
+            const uint32_t* fl = &args.peer_flags[rank][P2P_ARGMAX_FLAG_BASE + tid];
+            while (ld_acquire_sys_u32(fl) < epoch) {}
+        }
+        __syncthreads();
+        for (int rr = tid; rr < cur_m; rr += 256) {
+            uint64_t p0 = args.peer_argmax[rank][slot][rr];
+            float bv = ds_unpack_hi_f32(p0);
+            uint32_t bi = static_cast<uint32_t>(p0 & 0xFFFFFFFFu);
+            for (int pr = 1; pr < n_gpus; ++pr) {
+                uint64_t pk = args.peer_argmax[rank][slot][static_cast<size_t>(pr) * P2P_MAX_ARGMAX_M + rr];
+                float cv = ds_unpack_hi_f32(pk);
+                uint32_t ci = static_cast<uint32_t>(pk & 0xFFFFFFFFu);
+                if (ds_argmax_better(cv, ci, bv, bi)) { bv = cv; bi = ci; }
+            }
+            if (out_ids != nullptr) out_ids[rr] = bi;
+        }
+    }
+}
+
+// =============================================================================
+// Wave 36B: DSpark Sharded Markov Nucleus Sampler Kernels
+// =============================================================================
+
+// Stage 1 for small-batch Markov stats (`n_streams <= 64`, `m_rank <= 256`):
+// Reads `m_head` once per 8-stream group, updates `local_logits` in-place, emits per-tile
+// `(loc_max, loc_sum, am_v, am_gv)` into `part_out` (reusing `DsGumbelPart`).
+__global__ void __launch_bounds__(256, 4) p2p_sharded_markov_top_p_stage1_stats_kernel(
+    float* __restrict__ local_logits,
+    const uint16_t* __restrict__ m_embed,
+    const uint16_t* __restrict__ m_head,
+    const uint32_t* __restrict__ prev_toks,
+    const float* __restrict__ temperatures,
+    DsGumbelPart* __restrict__ part_out,
+    int n_streams,
+    int row_stride,
+    int tok_stride,
+    int vocab_off,
+    int local_vocab,
+    int full_vocab,
+    int m_rank,
+    int markov_sharded) {
+    const int bid = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int tile_len = (local_vocab + P2P_MARKOV_TILES - 1) / P2P_MARKOV_TILES;
+    const int v_start = bid * tile_len;
+    const int v_end = min(local_vocab, v_start + tile_len);
+    const int base = lane * 8;
+    const size_t head_vocab_base = markov_sharded ? 0ULL : static_cast<size_t>(vocab_off);
+
+    __shared__ alignas(16) float s_emb[8][256];
+    __shared__ uint8_t s_valid[8];
+    __shared__ float s_inv_t[8];
+    __shared__ float s_am_v[8][8];
+    __shared__ uint32_t s_am_gv[8][8];
+    __shared__ float s_loc_m[8][8];
+    __shared__ float s_loc_z[8][8];
+
+    for (int s_base = 0; s_base < n_streams; s_base += 8) {
+        const int g_cnt = min(8, n_streams - s_base);
+        if (tid < g_cnt) {
+            uint32_t pt = prev_toks[static_cast<size_t>(s_base + tid) * tok_stride];
+            s_valid[tid] = (pt < static_cast<uint32_t>(full_vocab)) ? 1u : 0u;
+            float t = (temperatures != nullptr) ? temperatures[s_base + tid] : 0.0f;
+            s_inv_t[tid] = (t > 1e-4f) ? (1.0f / t) : 0.0f;
+        }
+        __syncthreads();
+
+        for (int k = 0; k < g_cnt; ++k) {
+            if (tid < m_rank) {
+                if (s_valid[k]) {
+                    uint32_t pt = prev_toks[static_cast<size_t>(s_base + k) * tok_stride];
+                    s_emb[k][tid] = bf16_to_f32(__ldg(m_embed + static_cast<size_t>(pt) * m_rank + tid));
+                } else {
+                    s_emb[k][tid] = 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        float am_v[8];
+        uint32_t am_gv[8];
+        float loc_m[8];
+        float loc_z[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            am_v[k] = -3.402823466e+38f;
+            am_gv[k] = DS_INVALID_TOKEN_ID;
+            loc_m[k] = -3.402823466e+38f;
+            loc_z[k] = 0.0f;
+        }
+
+        if (m_rank == 256) {
+            for (int v = v_start + warp; v < v_end; v += 8) {
+                uint4 hv = __ldg(
+                    reinterpret_cast<const uint4*>(
+                        m_head + (head_vocab_base + static_cast<size_t>(v)) * 256) + lane);
+                const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hv);
+                float2 hf0 = __bfloat1622float2(h2[0]);
+                float2 hf1 = __bfloat1622float2(h2[1]);
+                float2 hf2 = __bfloat1622float2(h2[2]);
+                float2 hf3 = __bfloat1622float2(h2[3]);
+                const uint32_t gv = static_cast<uint32_t>(vocab_off + v);
+                for (int k = 0; k < g_cnt; ++k) {
+                    float dot = 0.0f;
+                    if (s_valid[k]) {
+                        float4 e0 = *reinterpret_cast<const float4*>(&s_emb[k][base]);
+                        float4 e1 = *reinterpret_cast<const float4*>(&s_emb[k][base + 4]);
+                        dot = fmaf(hf0.x, e0.x, fmaf(hf0.y, e0.y,
+                              fmaf(hf1.x, e0.z, fmaf(hf1.y, e0.w,
+                              fmaf(hf2.x, e1.x, fmaf(hf2.y, e1.y,
+                              fmaf(hf3.x, e1.z, hf3.y * e1.w)))))));
+                        dot = warp_reduce_sum(dot);
+                    }
+                    if (lane == 0) {
+                        float* lp = local_logits + static_cast<size_t>(s_base + k) * row_stride + v;
+                        float lv = *lp;
+                        if (s_valid[k]) {
+                            lv += dot;
+                            *lp = lv;
+                        }
+                        float inv_t = s_inv_t[k];
+                        if (inv_t > 0.0f) {
+                            float sv = lv * inv_t;
+                            ds_online_softmax_add(loc_m[k], loc_z[k], sv);
+                            if (isfinite(sv) && sv > -1e30f && ds_argmax_better(sv, gv, am_v[k], am_gv[k])) {
+                                am_v[k] = sv;
+                                am_gv[k] = gv;
+                            }
+                        } else {
+                            if (ds_argmax_better(lv, gv, am_v[k], am_gv[k])) {
+                                am_v[k] = lv;
+                                am_gv[k] = gv;
+                            }
+                            loc_m[k] = am_v[k];
+                            loc_z[k] = (am_gv[k] != DS_INVALID_TOKEN_ID) ? 1.0f : 0.0f;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int v = v_start + warp; v < v_end; v += 8) {
+                const uint16_t* hr = m_head + (head_vocab_base + static_cast<size_t>(v)) * m_rank;
+                const uint32_t gv = static_cast<uint32_t>(vocab_off + v);
+                for (int k = 0; k < g_cnt; ++k) {
+                    float dot = 0.0f;
+                    if (s_valid[k]) {
+                        for (int d = lane; d < m_rank; d += 32) {
+                            dot = fmaf(bf16_to_f32(__ldg(hr + d)), s_emb[k][d], dot);
+                        }
+                        dot = warp_reduce_sum(dot);
+                    }
+                    if (lane == 0) {
+                        float* lp = local_logits + static_cast<size_t>(s_base + k) * row_stride + v;
+                        float lv = *lp;
+                        if (s_valid[k]) {
+                            lv += dot;
+                            *lp = lv;
+                        }
+                        float inv_t = s_inv_t[k];
+                        if (inv_t > 0.0f) {
+                            float sv = lv * inv_t;
+                            ds_online_softmax_add(loc_m[k], loc_z[k], sv);
+                            if (isfinite(sv) && sv > -1e30f && ds_argmax_better(sv, gv, am_v[k], am_gv[k])) {
+                                am_v[k] = sv;
+                                am_gv[k] = gv;
+                            }
+                        } else {
+                            if (ds_argmax_better(lv, gv, am_v[k], am_gv[k])) {
+                                am_v[k] = lv;
+                                am_gv[k] = gv;
+                            }
+                            loc_m[k] = am_v[k];
+                            loc_z[k] = (am_gv[k] != DS_INVALID_TOKEN_ID) ? 1.0f : 0.0f;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (lane == 0) {
+            for (int k = 0; k < g_cnt; ++k) {
+                s_am_v[warp][k] = am_v[k];
+                s_am_gv[warp][k] = am_gv[k];
+                s_loc_m[warp][k] = loc_m[k];
+                s_loc_z[warp][k] = loc_z[k];
+            }
+        }
+        __syncthreads();
+
+        if (tid < g_cnt) {
+            float bv = s_am_v[0][tid];
+            uint32_t bi = s_am_gv[0][tid];
+            float lm = s_loc_m[0][tid];
+            float lz = s_loc_z[0][tid];
+            const bool is_stoch = (s_inv_t[tid] > 0.0f);
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (ds_argmax_better(s_am_v[w][tid], s_am_gv[w][tid], bv, bi)) {
+                    bv = s_am_v[w][tid];
+                    bi = s_am_gv[w][tid];
+                }
+                if (is_stoch) {
+                    ds_online_softmax_merge(lm, lz, s_loc_m[w][tid], s_loc_z[w][tid]);
+                }
+            }
+            if (!is_stoch) {
+                lm = bv;
+                lz = (bi != DS_INVALID_TOKEN_ID) ? 1.0f : 0.0f;
+            }
+            DsGumbelPart pt_out{};
+            pt_out.best_g = bv;
+            pt_out.best_gv = bi;
+            pt_out.loc_max = lm;
+            pt_out.loc_sum = lz;
+            pt_out.best_s = 0.0f;
+            pt_out._pad = 0u;
+            part_out[static_cast<size_t>(s_base + tid) * P2P_MARKOV_TILES + bid] = pt_out;
+        }
+        __syncthreads();
+    }
+}
+
+// Stage 2 for small-batch Markov stats: reduces 128 tiles + BAR1 P2P reduce -> writes
+// `sc->p_max`, `sc->p_z`, `sc->p_argmax` (and default `p_tau = -1e30f`, `p_z_nuc = p_z`).
+__global__ void __launch_bounds__(128, 8) p2p_sharded_markov_top_p_stage2_stats_p2p_kernel(
+    const DsGumbelPart* __restrict__ part_in,
+    const float* __restrict__ temperatures,
+    DsP2pVerifyScratch* __restrict__ sc,
+    int n_streams,
+    DsP2pKernelArgs args) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= n_streams) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+
+    __shared__ uint32_t s_epoch;
+    __shared__ float s_am_v[4];
+    __shared__ uint32_t s_am_gv[4];
+    __shared__ float s_lm[4];
+    __shared__ float s_lz[4];
+    __shared__ int s_is_last;
+
+    if (tid == 0) {
+        s_epoch = (n_gpus > 1) ? (ld_acquire_gpu_u32(&args.my_ctrl[12]) + 1u) : 0u;
+    }
+
+    const float temp = (temperatures != nullptr) ? temperatures[row] : 0.0f;
+    const bool is_stoch = (temp > 1e-4f);
+
+    DsGumbelPart p = part_in[static_cast<size_t>(row) * P2P_MARKOV_TILES + tid];
+    float bv = p.best_g;
+    uint32_t bi = p.best_gv;
+    float lm = p.loc_max;
+    float lz = p.loc_sum;
+
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, bv, offset);
+        uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, offset);
+        float om = __shfl_down_sync(0xFFFFFFFFu, lm, offset);
+        float oz = __shfl_down_sync(0xFFFFFFFFu, lz, offset);
+        if (ds_argmax_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        if (is_stoch) ds_online_softmax_merge(lm, lz, om, oz);
+    }
+    if (lane == 0) {
+        s_am_v[warp] = bv;
+        s_am_gv[warp] = bi;
+        s_lm[warp] = lm;
+        s_lz[warp] = lz;
+    }
+    __syncthreads();
+
+    const uint32_t epoch = s_epoch;
+    const uint32_t slot = epoch & 1u;
+
+    if (tid == 0) {
+        float f_bv = s_am_v[0];
+        uint32_t f_bi = s_am_gv[0];
+        float f_lm = s_lm[0];
+        float f_lz = s_lz[0];
+#pragma unroll
+        for (int w = 1; w < 4; ++w) {
+            if (ds_argmax_better(s_am_v[w], s_am_gv[w], f_bv, f_bi)) {
+                f_bv = s_am_v[w]; f_bi = s_am_gv[w];
+            }
+            if (is_stoch) ds_online_softmax_merge(f_lm, f_lz, s_lm[w], s_lz[w]);
+        }
+        if (!is_stoch) {
+            f_lm = f_bv;
+            f_lz = 1.0f;
+        }
+        if (n_gpus <= 1) {
+            sc->p_max[row] = f_lm;
+            sc->p_z[row] = f_lz;
+            sc->p_argmax[row] = f_bi;
+            sc->p_tau[row] = -1e30f;
+            sc->p_z_nuc[row] = f_lz;
+            s_is_last = 0;
+        } else {
+            uint64_t w0 = ds_pack_f32_f32(f_lm, f_lz);
+            uint64_t w1 = static_cast<uint64_t>(f_bi);
+            const size_t base_off = static_cast<size_t>(rank) * P2P_MAX_ARGMAX_M + static_cast<size_t>(row) * 2;
+            args.peer_argmax[rank][slot][base_off + 0] = w0;
+            args.peer_argmax[rank][slot][base_off + 1] = w1;
+            for (int step = 1; step < n_gpus; ++step) {
+                int pr = rank + step;
+                if (pr >= n_gpus) pr -= n_gpus;
+                args.peer_argmax[pr][slot][base_off + 0] = w0;
+                args.peer_argmax[pr][slot][base_off + 1] = w1;
+            }
+            __threadfence_system();
+            uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[13], 1u) + 1u;
+            s_is_last = (done == static_cast<uint32_t>(n_streams)) ? 1 : 0;
+            if (s_is_last) {
+                args.my_ctrl[13] = 0u;
+                st_release_gpu_u32(&args.my_ctrl[12], epoch);
+                for (int step = 1; step < n_gpus; ++step) {
+                    int pr = rank + step;
+                    if (pr >= n_gpus) pr -= n_gpus;
+                    st_release_sys_u32(&args.peer_flags[pr][P2P_ARGMAX_FLAG_BASE + rank], epoch);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (n_gpus > 1 && s_is_last) {
+        if (tid < n_gpus && tid != rank) {
+            const uint32_t* fl = &args.peer_flags[rank][P2P_ARGMAX_FLAG_BASE + tid];
+            while (ld_acquire_sys_u32(fl) < epoch) {}
+        }
+        __syncthreads();
+        for (int r = tid; r < n_streams; r += 128) {
+            const float rt = (temperatures != nullptr) ? temperatures[r] : 0.0f;
+            const bool r_stoch = (rt > 1e-4f);
+            const size_t off0 = static_cast<size_t>(r) * 2;
+            uint64_t p0_w0 = args.peer_argmax[rank][slot][off0 + 0];
+            uint64_t p0_w1 = args.peer_argmax[rank][slot][off0 + 1];
+            float gm = ds_unpack_hi_f32(p0_w0);
+            float gz = ds_unpack_lo_f32(p0_w0);
+            float best_am_m = gm;
+            uint32_t best_am = static_cast<uint32_t>(p0_w1 & 0xFFFFFFFFu);
+            for (int pr = 1; pr < n_gpus; ++pr) {
+                const size_t poff = static_cast<size_t>(pr) * P2P_MAX_ARGMAX_M + off0;
+                uint64_t pw0 = args.peer_argmax[rank][slot][poff + 0];
+                uint64_t pw1 = args.peer_argmax[rank][slot][poff + 1];
+                float pm = ds_unpack_hi_f32(pw0);
+                float pz = ds_unpack_lo_f32(pw0);
+                uint32_t pam = static_cast<uint32_t>(pw1 & 0xFFFFFFFFu);
+                if (r_stoch) ds_online_softmax_merge(gm, gz, pm, pz);
+                if (ds_argmax_better(pm, pam, best_am_m, best_am)) {
+                    best_am_m = pm;
+                    best_am = pam;
+                }
+            }
+            if (!r_stoch) {
+                gm = best_am_m;
+                gz = 1.0f;
+            }
+            sc->p_max[r] = gm;
+            sc->p_z[r] = gz;
+            sc->p_argmax[r] = best_am;
+            sc->p_tau[r] = -1e30f;
+            sc->p_z_nuc[r] = gz;
+        }
+    }
+}
+
+// General 1-stage 1-CTA-per-stream Markov add (optional) + global `(M_q, Z_q, argmax_gv)` stats.
+__global__ void __launch_bounds__(256, 4) p2p_sharded_markov_top_p_1stage_stats_p2p_kernel(
+    float* __restrict__ local_logits,
+    const uint16_t* __restrict__ m_embed,
+    const uint16_t* __restrict__ m_head,
+    const uint32_t* __restrict__ prev_toks,
+    const float* __restrict__ temperatures,
+    DsP2pVerifyScratch* __restrict__ sc,
+    int cur_s,
+    int row_stride,
+    int tok_stride,
+    int vocab_off,
+    int local_vocab,
+    int full_vocab,
+    int m_rank,
+    int markov_sharded,
+    DsP2pKernelArgs args) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= cur_s) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+
+    __shared__ alignas(16) float s_emb[256];
+    __shared__ uint32_t s_epoch;
+    __shared__ float s_am_v[8];
+    __shared__ uint32_t s_am_gv[8];
+    __shared__ float s_lm[8];
+    __shared__ float s_lz[8];
+    __shared__ int s_is_last;
+
+    if (tid == 0) {
+        s_epoch = (n_gpus > 1) ? (ld_acquire_gpu_u32(&args.my_ctrl[12]) + 1u) : 0u;
+    }
+
+    const float temp = (temperatures != nullptr) ? temperatures[row] : 0.0f;
+    const bool is_stoch = (temp > 1e-4f);
+    const float inv_t = is_stoch ? (1.0f / temp) : 0.0f;
+
+    const bool has_markov = (m_embed != nullptr && m_head != nullptr && prev_toks != nullptr && m_rank > 0);
+    const uint32_t pt = has_markov ? prev_toks[static_cast<size_t>(row) * tok_stride] : DS_INVALID_TOKEN_ID;
+    const bool valid_markov = has_markov && (pt < static_cast<uint32_t>(full_vocab));
+    if (valid_markov && m_rank <= 256 && tid < m_rank) {
+        s_emb[tid] = bf16_to_f32(__ldg(m_embed + static_cast<size_t>(pt) * m_rank + tid));
+    }
+    __syncthreads();
+
+    const uint32_t epoch = s_epoch;
+    const uint32_t slot = epoch & 1u;
+
+    float* row_ptr = local_logits + static_cast<size_t>(row) * row_stride;
+    float am_v = -3.402823466e+38f;
+    uint32_t am_gv = DS_INVALID_TOKEN_ID;
+    float loc_m = -3.402823466e+38f;
+    float loc_z = 0.0f;
+
+    auto visit = [&](float lv, uint32_t gv) {
+        if (is_stoch) {
+            float sv = lv * inv_t;
+            ds_online_softmax_add(loc_m, loc_z, sv);
+            if (isfinite(sv) && sv > -1e30f && ds_argmax_better(sv, gv, am_v, am_gv)) {
+                am_v = sv;
+                am_gv = gv;
+            }
+        } else {
+            if (ds_argmax_better(lv, gv, am_v, am_gv)) {
+                am_v = lv;
+                am_gv = gv;
+            }
+        }
+    };
+
+    if (valid_markov) {
+        const size_t head_vocab_base = markov_sharded ? 0ULL : static_cast<size_t>(vocab_off);
+        const int base = lane * 8;
+        if (m_rank == 256) {
+            for (int v = warp; v < local_vocab; v += 8) {
+                uint4 hv = __ldg(
+                    reinterpret_cast<const uint4*>(
+                        m_head + (head_vocab_base + static_cast<size_t>(v)) * 256) + lane);
+                const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hv);
+                float2 hf0 = __bfloat1622float2(h2[0]);
+                float2 hf1 = __bfloat1622float2(h2[1]);
+                float2 hf2 = __bfloat1622float2(h2[2]);
+                float2 hf3 = __bfloat1622float2(h2[3]);
+                float4 e0 = *reinterpret_cast<const float4*>(&s_emb[base]);
+                float4 e1 = *reinterpret_cast<const float4*>(&s_emb[base + 4]);
+                float dot = fmaf(hf0.x, e0.x, fmaf(hf0.y, e0.y,
+                            fmaf(hf1.x, e0.z, fmaf(hf1.y, e0.w,
+                            fmaf(hf2.x, e1.x, fmaf(hf2.y, e1.y,
+                            fmaf(hf3.x, e1.z, hf3.y * e1.w)))))));
+                dot = warp_reduce_sum(dot);
+                if (lane == 0) {
+                    float lv = row_ptr[v] + dot;
+                    row_ptr[v] = lv;
+                    visit(lv, static_cast<uint32_t>(vocab_off + v));
+                }
+            }
+        } else {
+            for (int v = warp; v < local_vocab; v += 8) {
+                const uint16_t* hr = m_head + (head_vocab_base + static_cast<size_t>(v)) * m_rank;
+                float dot = 0.0f;
+                for (int d = lane; d < m_rank; d += 32) {
+                    float ev = (m_rank <= 256)
+                        ? s_emb[d]
+                        : bf16_to_f32(__ldg(m_embed + static_cast<size_t>(pt) * m_rank + d));
+                    dot = fmaf(bf16_to_f32(__ldg(hr + d)), ev, dot);
+                }
+                dot = warp_reduce_sum(dot);
+                if (lane == 0) {
+                    float lv = row_ptr[v] + dot;
+                    row_ptr[v] = lv;
+                    visit(lv, static_cast<uint32_t>(vocab_off + v));
+                }
+            }
+        }
+    } else {
+        if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+            const int lv4 = local_vocab >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
+            for (int i4 = tid; i4 < lv4; i4 += 256) {
+                float4 v4 = __ldg(row4 + i4);
+                uint32_t b = static_cast<uint32_t>(vocab_off + (i4 << 2));
+                visit(v4.x, b + 0u);
+                visit(v4.y, b + 1u);
+                visit(v4.z, b + 2u);
+                visit(v4.w, b + 3u);
+            }
+            for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
+                visit(__ldg(row_ptr + i), static_cast<uint32_t>(vocab_off + i));
+            }
+        } else {
+            for (int i = tid; i < local_vocab; i += 256) {
+                visit(__ldg(row_ptr + i), static_cast<uint32_t>(vocab_off + i));
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, am_v, offset);
+            uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, am_gv, offset);
+            float om = __shfl_down_sync(0xFFFFFFFFu, loc_m, offset);
+            float oz = __shfl_down_sync(0xFFFFFFFFu, loc_z, offset);
+            if (ds_argmax_better(ov, oi, am_v, am_gv)) { am_v = ov; am_gv = oi; }
+            if (is_stoch) ds_online_softmax_merge(loc_m, loc_z, om, oz);
+        }
+    }
+
+    if (lane == 0) {
+        s_am_v[warp] = am_v;
+        s_am_gv[warp] = am_gv;
+        s_lm[warp] = loc_m;
+        s_lz[warp] = loc_z;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float f_bv = s_am_v[0];
+        uint32_t f_bi = s_am_gv[0];
+        float f_lm = s_lm[0];
+        float f_lz = s_lz[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (ds_argmax_better(s_am_v[w], s_am_gv[w], f_bv, f_bi)) {
+                f_bv = s_am_v[w]; f_bi = s_am_gv[w];
+            }
+            if (is_stoch) ds_online_softmax_merge(f_lm, f_lz, s_lm[w], s_lz[w]);
+        }
+        if (!is_stoch) {
+            f_lm = f_bv;
+            f_lz = 1.0f;
+        }
+        if (n_gpus <= 1) {
+            sc->p_max[row] = f_lm;
+            sc->p_z[row] = f_lz;
+            sc->p_argmax[row] = f_bi;
+            sc->p_tau[row] = -1e30f;
+            sc->p_z_nuc[row] = f_lz;
+            s_is_last = 0;
+        } else {
+            uint64_t w0 = ds_pack_f32_f32(f_lm, f_lz);
+            uint64_t w1 = static_cast<uint64_t>(f_bi);
+            const size_t base_off = static_cast<size_t>(rank) * P2P_MAX_ARGMAX_M + static_cast<size_t>(row) * 2;
+            args.peer_argmax[rank][slot][base_off + 0] = w0;
+            args.peer_argmax[rank][slot][base_off + 1] = w1;
+            for (int step = 1; step < n_gpus; ++step) {
+                int pr = rank + step;
+                if (pr >= n_gpus) pr -= n_gpus;
+                args.peer_argmax[pr][slot][base_off + 0] = w0;
+                args.peer_argmax[pr][slot][base_off + 1] = w1;
+            }
+            __threadfence_system();
+            uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[13], 1u) + 1u;
+            s_is_last = (done == static_cast<uint32_t>(cur_s)) ? 1 : 0;
+            if (s_is_last) {
+                args.my_ctrl[13] = 0u;
+                st_release_gpu_u32(&args.my_ctrl[12], epoch);
+                for (int step = 1; step < n_gpus; ++step) {
+                    int pr = rank + step;
+                    if (pr >= n_gpus) pr -= n_gpus;
+                    st_release_sys_u32(&args.peer_flags[pr][P2P_ARGMAX_FLAG_BASE + rank], epoch);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (n_gpus > 1 && s_is_last) {
+        if (tid < n_gpus && tid != rank) {
+            const uint32_t* fl = &args.peer_flags[rank][P2P_ARGMAX_FLAG_BASE + tid];
+            while (ld_acquire_sys_u32(fl) < epoch) {}
+        }
+        __syncthreads();
+        for (int r = tid; r < cur_s; r += 256) {
+            const float rt = (temperatures != nullptr) ? temperatures[r] : 0.0f;
+            const bool r_stoch = (rt > 1e-4f);
+            const size_t off0 = static_cast<size_t>(r) * 2;
+            uint64_t p0_w0 = args.peer_argmax[rank][slot][off0 + 0];
+            uint64_t p0_w1 = args.peer_argmax[rank][slot][off0 + 1];
+            float gm = ds_unpack_hi_f32(p0_w0);
+            float gz = ds_unpack_lo_f32(p0_w0);
+            float best_am_m = gm;
+            uint32_t best_am = static_cast<uint32_t>(p0_w1 & 0xFFFFFFFFu);
+            for (int pr = 1; pr < n_gpus; ++pr) {
+                const size_t poff = static_cast<size_t>(pr) * P2P_MAX_ARGMAX_M + off0;
+                uint64_t pw0 = args.peer_argmax[rank][slot][poff + 0];
+                uint64_t pw1 = args.peer_argmax[rank][slot][poff + 1];
+                float pm = ds_unpack_hi_f32(pw0);
+                float pz = ds_unpack_lo_f32(pw0);
+                uint32_t pam = static_cast<uint32_t>(pw1 & 0xFFFFFFFFu);
+                if (r_stoch) ds_online_softmax_merge(gm, gz, pm, pz);
+                if (ds_argmax_better(pm, pam, best_am_m, best_am)) {
+                    best_am_m = pm;
+                    best_am = pam;
+                }
+            }
+            if (!r_stoch) {
+                gm = best_am_m;
+                gz = 1.0f;
+            }
+            sc->p_max[r] = gm;
+            sc->p_z[r] = gz;
+            sc->p_argmax[r] = best_am;
+            sc->p_tau[r] = -1e30f;
+            sc->p_z_nuc[r] = gz;
+        }
+    }
+}
+
+// Pass 4 for Markov top-p sampler: nucleus-masked Gumbel-Max over `{v : s_v >= tau_q || gv == argmax_gv}`,
+// BAR1 reduce across `n_gpus`, emits `out_toks`, exact `out_q_probs[r] = expf(s_win - M_q) / z_nuc_q`,
+// and saves `(M_q, tau_q, z_nuc_q)` into `out_q_meta_3f[r * q_meta_stride + 0..2]`.
+__global__ void __launch_bounds__(256, 4) p2p_sharded_markov_top_p_draw_p2p_kernel(
+    const float* __restrict__ local_logits,
+    const float* __restrict__ temperatures,
+    const uint64_t* __restrict__ rng_seeds,
+    const DsP2pVerifyScratch* __restrict__ sc,
+    uint32_t* __restrict__ out_toks,
+    float* __restrict__ out_q_probs,
+    float* __restrict__ out_q_meta_3f,
+    int q_meta_stride,
+    int cur_s,
+    int row_stride,
+    int tok_stride,
+    int vocab_off,
+    int local_vocab,
+    DsP2pKernelArgs args) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= cur_s) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+
+    __shared__ uint32_t s_epoch;
+    __shared__ float s_bg[8];
+    __shared__ uint32_t s_bi[8];
+    __shared__ float s_bs[8];
+    __shared__ int s_is_last;
+    if (tid == 0) {
+        s_epoch = (n_gpus > 1) ? (ld_acquire_gpu_u32(&args.my_ctrl[12]) + 1u) : 0u;
+    }
+    __syncthreads();
+    const uint32_t epoch = s_epoch;
+    const uint32_t slot = epoch & 1u;
+
+    const float temp = (temperatures != nullptr) ? temperatures[row] : 0.0f;
+    const bool is_stoch = (temp > 1e-4f);
+    const float m_q = sc->p_max[row];
+    const float tau_q = sc->p_tau[row];
+    const float z_nuc_q = sc->p_z_nuc[row];
+    const uint32_t am_q = sc->p_argmax[row];
+
+    float final_g = 0.0f;
+    uint32_t final_id = am_q;
+    float final_s = m_q;
+
+    if (is_stoch && !(tau_q >= m_q && z_nuc_q <= 1.0f && am_q != DS_INVALID_TOKEN_ID)) {
+        const float inv_t = 1.0f / temp;
+        const uint64_t seed = (rng_seeds != nullptr) ? rng_seeds[row] : 0ULL;
+        const float* row_ptr = local_logits + static_cast<size_t>(row) * row_stride;
+        float bg = -3.402823466e+38f;
+        uint32_t bi = DS_INVALID_TOKEN_ID;
+        float bs = -3.402823466e+38f;
+
+        auto visit = [&](float lv, uint32_t gv) {
+            float sv = lv * inv_t;
+            if (ds_in_nucleus(sv, m_q, tau_q, z_nuc_q, gv, am_q)) {
+                float gsc = ds_p2p_gumbel_score_scaled(sv, seed, gv);
+                if (ds_argmax_better(gsc, gv, bg, bi)) { bg = gsc; bi = gv; bs = sv; }
+            }
+        };
+        if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+            const int lv4 = local_vocab >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
+            for (int i4 = tid; i4 < lv4; i4 += 256) {
+                float4 v4 = __ldg(row4 + i4);
+                uint32_t b = static_cast<uint32_t>(vocab_off + (i4 << 2));
+                visit(v4.x, b + 0u);
+                visit(v4.y, b + 1u);
+                visit(v4.z, b + 2u);
+                visit(v4.w, b + 3u);
+            }
+            for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
+                visit(__ldg(row_ptr + i), static_cast<uint32_t>(vocab_off + i));
+            }
+        } else {
+            for (int i = tid; i < local_vocab; i += 256) {
+                visit(__ldg(row_ptr + i), static_cast<uint32_t>(vocab_off + i));
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float og = __shfl_down_sync(0xFFFFFFFFu, bg, offset);
+            uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, offset);
+            float os = __shfl_down_sync(0xFFFFFFFFu, bs, offset);
+            if (ds_argmax_better(og, oi, bg, bi)) { bg = og; bi = oi; bs = os; }
+        }
+        if (lane == 0) {
+            s_bg[warp] = bg;
+            s_bi[warp] = bi;
+            s_bs[warp] = bs;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            final_g = s_bg[0];
+            final_id = s_bi[0];
+            final_s = s_bs[0];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (ds_argmax_better(s_bg[w], s_bi[w], final_g, final_id)) {
+                    final_g = s_bg[w];
+                    final_id = s_bi[w];
+                    final_s = s_bs[w];
+                }
+            }
+        }
+    }
+
+    const int ms = (q_meta_stride > 0) ? q_meta_stride : 3;
+    if (tid == 0) {
+        if (n_gpus <= 1) {
+            if (out_toks != nullptr) out_toks[static_cast<size_t>(row) * tok_stride] = final_id;
+            if (out_q_probs != nullptr) {
+                if (!is_stoch) {
+                    out_q_probs[row] = 1.0f;
+                } else {
+                    float qp = (z_nuc_q > 0.0f) ? (expf(final_s - m_q) / z_nuc_q) : 0.0f;
+                    out_q_probs[row] = fminf(fmaxf(qp, 1e-30f), 1.0f);
+                }
+            }
+            if (out_q_meta_3f != nullptr) {
+                size_t mo = static_cast<size_t>(row) * ms;
+                out_q_meta_3f[mo + 0] = m_q;
+                out_q_meta_3f[mo + 1] = tau_q;
+                out_q_meta_3f[mo + 2] = z_nuc_q;
+            }
+            s_is_last = 0;
+        } else {
+            uint64_t w0 = p2p_pack_logit_id(final_g, final_id);
+            uint64_t w1 = static_cast<uint64_t>(__float_as_uint(final_s));
+            const size_t base_off = static_cast<size_t>(rank) * P2P_MAX_ARGMAX_M + static_cast<size_t>(row) * 2;
+            args.peer_argmax[rank][slot][base_off + 0] = w0;
+            args.peer_argmax[rank][slot][base_off + 1] = w1;
+            for (int step = 1; step < n_gpus; ++step) {
+                int pr = rank + step;
+                if (pr >= n_gpus) pr -= n_gpus;
+                args.peer_argmax[pr][slot][base_off + 0] = w0;
+                args.peer_argmax[pr][slot][base_off + 1] = w1;
+            }
+            __threadfence_system();
+            uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[13], 1u) + 1u;
+            s_is_last = (done == static_cast<uint32_t>(cur_s)) ? 1 : 0;
+            if (s_is_last) {
+                args.my_ctrl[13] = 0u;
+                st_release_gpu_u32(&args.my_ctrl[12], epoch);
+                for (int step = 1; step < n_gpus; ++step) {
+                    int pr = rank + step;
+                    if (pr >= n_gpus) pr -= n_gpus;
+                    st_release_sys_u32(&args.peer_flags[pr][P2P_ARGMAX_FLAG_BASE + rank], epoch);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (n_gpus > 1 && s_is_last) {
+        if (tid < n_gpus && tid != rank) {
+            const uint32_t* fl = &args.peer_flags[rank][P2P_ARGMAX_FLAG_BASE + tid];
+            while (ld_acquire_sys_u32(fl) < epoch) {}
+        }
+        __syncthreads();
+        for (int rr = tid; rr < cur_s; rr += 256) {
+            const float rt = (temperatures != nullptr) ? temperatures[rr] : 0.0f;
+            const bool r_stoch = (rt > 1e-4f);
+            const size_t off0 = static_cast<size_t>(rr) * 2;
+            uint64_t p0_w0 = args.peer_argmax[rank][slot][off0 + 0];
+            uint64_t p0_w1 = args.peer_argmax[rank][slot][off0 + 1];
+            float win_g = ds_unpack_hi_f32(p0_w0);
+            uint32_t win_i = static_cast<uint32_t>(p0_w0 & 0xFFFFFFFFu);
+            float win_s = __uint_as_float(static_cast<uint32_t>(p0_w1 & 0xFFFFFFFFu));
+            for (int pr = 1; pr < n_gpus; ++pr) {
+                const size_t poff = static_cast<size_t>(pr) * P2P_MAX_ARGMAX_M + off0;
+                uint64_t pw0 = args.peer_argmax[rank][slot][poff + 0];
+                uint64_t pw1 = args.peer_argmax[rank][slot][poff + 1];
+                float cg = ds_unpack_hi_f32(pw0);
+                uint32_t ci = static_cast<uint32_t>(pw0 & 0xFFFFFFFFu);
+                float cs = __uint_as_float(static_cast<uint32_t>(pw1 & 0xFFFFFFFFu));
+                if (ds_argmax_better(cg, ci, win_g, win_i)) {
+                    win_g = cg; win_i = ci; win_s = cs;
+                }
+            }
+            const float rm = sc->p_max[rr];
+            const float rtau = sc->p_tau[rr];
+            const float rzn = sc->p_z_nuc[rr];
+            if (out_toks != nullptr) out_toks[static_cast<size_t>(rr) * tok_stride] = win_i;
+            if (out_q_probs != nullptr) {
+                if (!r_stoch) {
+                    out_q_probs[rr] = 1.0f;
+                } else {
+                    float qp = (rzn > 0.0f) ? (expf(win_s - rm) / rzn) : 0.0f;
+                    out_q_probs[rr] = fminf(fmaxf(qp, 1e-30f), 1.0f);
+                }
+            }
+            if (out_q_meta_3f != nullptr) {
+                size_t mo = static_cast<size_t>(rr) * ms;
+                out_q_meta_3f[mo + 0] = rm;
+                out_q_meta_3f[mo + 1] = rtau;
+                out_q_meta_3f[mo + 2] = rzn;
+            }
+        }
+    }
+}
+
+int ds_p2p_sharded_sample_top_p_f32(
+    int rank,
+    const float* local_logits,
+    const float* inv_temps,
+    const float* top_ps,
+    const uint64_t* rng_seeds,
+    uint32_t* out_ids,
+    int m,
+    int vocab_off,
+    int local_vocab,
+    ds_stream_t stream) {
+    if (m <= 0 || local_vocab <= 0) return 0;
+    if (top_ps == nullptr || inv_temps == nullptr) {
+        return ds_p2p_sharded_sample_f32(
+            rank, local_logits, inv_temps, rng_seeds, out_ids, m, vocab_off, local_vocab, stream);
+    }
+    if (local_logits == nullptr || rank < 0 || rank >= DS_MAX_GPUS) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    if (g_p2p.verify_scratch[rank] == nullptr) {
+        cudaError_t err = cudaMalloc(&g_p2p.verify_scratch[rank], sizeof(DsP2pVerifyScratch));
+        if (err != cudaSuccess) return static_cast<int>(err);
+    }
+    DsP2pVerifyScratch* sc = g_p2p.verify_scratch[rank];
+    DsP2pKernelArgs args = (g_p2p.n_gpus > 1) ? make_p2p_args(rank) : DsP2pKernelArgs{};
+    if (g_p2p.n_gpus <= 1) {
+        args.rank = 0;
+        args.n_gpus = 1;
+    }
+
+    const int max_h = p2p_hist_max_rows();
+    for (int r0 = 0; r0 < m; r0 += P2P_VERIFY_MAX_ROWS) {
+        const int cur_m = min(P2P_VERIFY_MAX_ROWS, m - r0);
+        const float* l_ptr = local_logits + static_cast<size_t>(r0) * local_vocab;
+        const float* it_ptr = inv_temps + r0;
+        const float* tp_ptr = top_ps + r0;
+        const uint64_t* sd_ptr = (rng_seeds != nullptr) ? (rng_seeds + r0) : nullptr;
+        uint32_t* out_ptr = (out_ids != nullptr) ? (out_ids + r0) : nullptr;
+
+        p2p_sharded_sample_top_p_stats_kernel<<<cur_m, 256, 0, st>>>(
+            l_ptr, it_ptr, sc, cur_m, vocab_off, local_vocab, args);
+        for (int h0 = 0; h0 < cur_m; h0 += max_h) {
+            const int cur_h = min(max_h, cur_m - h0);
+            p2p_sharded_top_p_hist1_kernel<<<cur_h, 256, 0, st>>>(
+                l_ptr, it_ptr, tp_ptr,
+                sc->p_max, sc->p_z, sc->bstar, sc->prefix_bstar, sc->p_tau, sc->p_z_nuc,
+                nullptr, h0, cur_h, local_vocab, local_vocab, 1, /*temps_are_inv=*/1, args);
+            p2p_sharded_top_p_hist2_kernel<<<cur_h, 256, 0, st>>>(
+                l_ptr, it_ptr, tp_ptr,
+                sc->p_max, sc->p_z, sc->bstar, sc->prefix_bstar, sc->p_tau, sc->p_z_nuc,
+                nullptr, h0, cur_h, local_vocab, local_vocab, 1, /*temps_are_inv=*/1, args);
+        }
+        p2p_sharded_sample_top_p_draw_kernel<<<cur_m, 256, 0, st>>>(
+            l_ptr, it_ptr, sd_ptr, sc, out_ptr, cur_m, vocab_off, local_vocab, args);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
 int ds_p2p_sharded_markov_sample_gumbel_f32(
     int rank,
     float* local_logits,
@@ -6527,13 +8446,117 @@ int ds_p2p_sharded_markov_sample_gumbel_f32(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ds_p2p_sharded_reject_verify_f32(
+int ds_p2p_sharded_markov_sample_top_p_f32(
+    int rank,
+    float* local_logits,
+    const uint16_t* m_embed,
+    const uint16_t* m_head,
+    const uint32_t* prev_toks,
+    const float* temperatures,
+    const float* top_ps,
+    const uint64_t* rng_seeds,
+    uint32_t* out_toks,
+    float* out_q_probs,
+    float* out_q_meta_3f,
+    int q_meta_stride,
+    int n_streams,
+    int row_stride,
+    int tok_stride,
+    int vocab_off,
+    int local_vocab,
+    int full_vocab,
+    int m_rank,
+    int markov_sharded,
+    ds_stream_t stream) {
+    if (n_streams <= 0 || local_vocab <= 0) return 0;
+    if (top_ps == nullptr && out_q_meta_3f == nullptr) {
+        return ds_p2p_sharded_markov_sample_gumbel_f32(
+            rank, local_logits, m_embed, m_head, prev_toks, temperatures, rng_seeds,
+            out_toks, out_q_probs, n_streams, row_stride, tok_stride,
+            vocab_off, local_vocab, full_vocab, m_rank, markov_sharded, stream);
+    }
+    if (local_logits == nullptr || row_stride < local_vocab || tok_stride <= 0 ||
+        rank < 0 || rank >= DS_MAX_GPUS) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    if (g_p2p.verify_scratch[rank] == nullptr) {
+        cudaError_t err = cudaMalloc(&g_p2p.verify_scratch[rank], sizeof(DsP2pVerifyScratch));
+        if (err != cudaSuccess) return static_cast<int>(err);
+    }
+    DsP2pVerifyScratch* sc = g_p2p.verify_scratch[rank];
+    DsP2pKernelArgs args = (g_p2p.n_gpus > 1) ? make_p2p_args(rank) : DsP2pKernelArgs{};
+    if (g_p2p.n_gpus <= 1) {
+        args.rank = 0;
+        args.n_gpus = 1;
+    }
+
+    const bool has_markov = (m_embed != nullptr && m_head != nullptr && prev_toks != nullptr && m_rank > 0);
+    const int max_h = p2p_hist_max_rows();
+    const int ms = (q_meta_stride > 0) ? q_meta_stride : 3;
+
+    for (int s0 = 0; s0 < n_streams; s0 += P2P_VERIFY_MAX_ROWS) {
+        const int cur_s = min(P2P_VERIFY_MAX_ROWS, n_streams - s0);
+        float* l_ptr = local_logits + static_cast<size_t>(s0) * row_stride;
+        const uint32_t* pt_ptr = (prev_toks != nullptr) ? (prev_toks + static_cast<size_t>(s0) * tok_stride) : nullptr;
+        const float* temp_ptr = (temperatures != nullptr) ? (temperatures + s0) : nullptr;
+        const float* tp_ptr = (top_ps != nullptr) ? (top_ps + s0) : nullptr;
+        const uint64_t* sd_ptr = (rng_seeds != nullptr) ? (rng_seeds + s0) : nullptr;
+        uint32_t* ot_ptr = (out_toks != nullptr) ? (out_toks + static_cast<size_t>(s0) * tok_stride) : nullptr;
+        float* oq_ptr = (out_q_probs != nullptr) ? (out_q_probs + s0) : nullptr;
+        float* om_ptr = (out_q_meta_3f != nullptr) ? (out_q_meta_3f + static_cast<size_t>(s0) * ms) : nullptr;
+
+        if (has_markov && cur_s <= P2P_MARKOV_MAX_STREAMS && m_rank <= 256) {
+            if (g_p2p.markov_gumbel_part_buf[rank] == nullptr) {
+                cudaError_t err = cudaMalloc(
+                    &g_p2p.markov_gumbel_part_buf[rank],
+                    static_cast<size_t>(P2P_MARKOV_MAX_STREAMS) * P2P_MARKOV_TILES * sizeof(DsGumbelPart));
+                if (err != cudaSuccess) return static_cast<int>(err);
+            }
+            DsGumbelPart* part_buf = g_p2p.markov_gumbel_part_buf[rank];
+            p2p_sharded_markov_top_p_stage1_stats_kernel<<<P2P_MARKOV_TILES, 256, 0, st>>>(
+                l_ptr, m_embed, m_head, pt_ptr, temp_ptr, part_buf,
+                cur_s, row_stride, tok_stride, vocab_off, local_vocab, full_vocab, m_rank,
+                markov_sharded);
+            p2p_sharded_markov_top_p_stage2_stats_p2p_kernel<<<cur_s, P2P_MARKOV_TILES, 0, st>>>(
+                part_buf, temp_ptr, sc, cur_s, args);
+        } else {
+            p2p_sharded_markov_top_p_1stage_stats_p2p_kernel<<<cur_s, 256, 0, st>>>(
+                l_ptr, m_embed, m_head, pt_ptr, temp_ptr, sc,
+                cur_s, row_stride, tok_stride, vocab_off, local_vocab, full_vocab, m_rank,
+                markov_sharded, args);
+        }
+
+        if (tp_ptr != nullptr) {
+            for (int h0 = 0; h0 < cur_s; h0 += max_h) {
+                const int cur_h = min(max_h, cur_s - h0);
+                p2p_sharded_top_p_hist1_kernel<<<cur_h, 256, 0, st>>>(
+                    l_ptr, temp_ptr, tp_ptr,
+                    sc->p_max, sc->p_z, sc->bstar, sc->prefix_bstar, sc->p_tau, sc->p_z_nuc,
+                    nullptr, h0, cur_h, row_stride, local_vocab, 1, /*temps_are_inv=*/0, args);
+                p2p_sharded_top_p_hist2_kernel<<<cur_h, 256, 0, st>>>(
+                    l_ptr, temp_ptr, tp_ptr,
+                    sc->p_max, sc->p_z, sc->bstar, sc->prefix_bstar, sc->p_tau, sc->p_z_nuc,
+                    nullptr, h0, cur_h, row_stride, local_vocab, 1, /*temps_are_inv=*/0, args);
+            }
+        }
+
+        p2p_sharded_markov_top_p_draw_p2p_kernel<<<cur_s, 256, 0, st>>>(
+            l_ptr, temp_ptr, sd_ptr, sc, ot_ptr, oq_ptr, om_ptr, ms,
+            cur_s, row_stride, tok_stride, vocab_off, local_vocab, args);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_p2p_sharded_reject_verify_top_p_f32(
     int rank,
     const float* target_local_logits,
     const float* draft_local_logits,
     const uint32_t* draft_ids,
     const float* draft_q_probs,
     const float* temperatures,
+    const float* top_ps,
+    const float* draft_q_meta_3f,
     const uint64_t* rng_seeds,
     uint32_t* out_tokens,
     uint32_t* out_counts,
@@ -6561,6 +8584,7 @@ int ds_p2p_sharded_reject_verify_f32(
 
     const int stride_t = k_steps + 1;
     const int chunk_streams = max(1, min(P2P_VERIFY_CHUNK_MAX, P2P_VERIFY_MAX_ROWS / stride_t));
+    const int max_h = p2p_hist_max_rows();
 
     for (int s0 = 0; s0 < n_streams; s0 += chunk_streams) {
         const int cur_s = min(chunk_streams, n_streams - s0);
@@ -6577,22 +8601,92 @@ int ds_p2p_sharded_reject_verify_f32(
             ? (draft_q_probs + static_cast<size_t>(s0) * k_steps)
             : nullptr;
         const float* temp_ptr = (temperatures != nullptr) ? (temperatures + s0) : nullptr;
+        const float* top_p_ptr = (top_ps != nullptr) ? (top_ps + s0) : nullptr;
+        const float* dq_meta_ptr = (draft_q_meta_3f != nullptr && k_steps > 0)
+            ? (draft_q_meta_3f + static_cast<size_t>(s0) * k_steps * 3)
+            : nullptr;
         const uint64_t* seed_ptr = (rng_seeds != nullptr) ? (rng_seeds + s0) : nullptr;
         uint32_t* out_t_ptr = (out_tokens != nullptr) ? (out_tokens + static_cast<size_t>(s0) * stride_t) : nullptr;
         uint32_t* out_c_ptr = (out_counts != nullptr) ? (out_counts + s0) : nullptr;
 
         p2p_sharded_reject_step1_target_kernel<<<cur_rows, 256, 0, st>>>(
             t_ptr, did_ptr, temp_ptr, sc, cur_s, k_steps, vocab_off, local_vocab, args);
+
+        if (top_p_ptr != nullptr) {
+            for (int h0 = 0; h0 < cur_rows; h0 += max_h) {
+                const int cur_h = min(max_h, cur_rows - h0);
+                p2p_sharded_top_p_hist1_kernel<<<cur_h, 256, 0, st>>>(
+                    t_ptr, temp_ptr, top_p_ptr,
+                    sc->p_max, sc->p_z, sc->bstar, sc->prefix_bstar, sc->p_tau, sc->p_z_nuc,
+                    nullptr, h0, cur_h, local_vocab, local_vocab, stride_t, /*temps_are_inv=*/0, args);
+                p2p_sharded_top_p_hist2_kernel<<<cur_h, 256, 0, st>>>(
+                    t_ptr, temp_ptr, top_p_ptr,
+                    sc->p_max, sc->p_z, sc->bstar, sc->prefix_bstar, sc->p_tau, sc->p_z_nuc,
+                    nullptr, h0, cur_h, local_vocab, local_vocab, stride_t, /*temps_are_inv=*/0, args);
+            }
+        }
+
         p2p_sharded_reject_step2_eval_kernel<<<(cur_s + 255) / 256, 256, 0, st>>>(
             did_ptr, dq_ptr, temp_ptr, seed_ptr, sc, out_t_ptr, out_c_ptr, cur_s, k_steps);
+
         p2p_sharded_reject_step3a_bonus_or_q_kernel<<<cur_s, 256, 0, st>>>(
-            t_ptr, d_ptr, temp_ptr, seed_ptr, sc, out_t_ptr, cur_s, k_steps, vocab_off, local_vocab, args);
+            t_ptr, d_ptr, dq_meta_ptr, temp_ptr, seed_ptr, sc, out_t_ptr,
+            cur_s, k_steps, vocab_off, local_vocab, args);
+
+        if (top_p_ptr != nullptr && dq_meta_ptr == nullptr && d_ptr != nullptr && k_steps > 0) {
+            for (int h0 = 0; h0 < cur_s; h0 += max_h) {
+                const int cur_h = min(max_h, cur_s - h0);
+                p2p_sharded_top_p_hist1_kernel<<<cur_h, 256, 0, st>>>(
+                    d_ptr, temp_ptr, top_p_ptr,
+                    sc->q_max, sc->q_z, sc->bstar, sc->prefix_bstar, sc->q_tau, sc->q_z_nuc,
+                    sc->n_accept, h0, cur_h, local_vocab, local_vocab, k_steps, /*temps_are_inv=*/0, args);
+                p2p_sharded_top_p_hist2_kernel<<<cur_h, 256, 0, st>>>(
+                    d_ptr, temp_ptr, top_p_ptr,
+                    sc->q_max, sc->q_z, sc->bstar, sc->prefix_bstar, sc->q_tau, sc->q_z_nuc,
+                    sc->n_accept, h0, cur_h, local_vocab, local_vocab, k_steps, /*temps_are_inv=*/0, args);
+            }
+        }
+
         p2p_sharded_reject_step3b_res_z_kernel<<<cur_s, 256, 0, st>>>(
             t_ptr, d_ptr, temp_ptr, seed_ptr, sc, out_t_ptr, cur_s, k_steps, vocab_off, local_vocab, args);
         p2p_sharded_reject_step3c_cdf_kernel<<<cur_s, 256, 0, st>>>(
             t_ptr, d_ptr, temp_ptr, sc, out_t_ptr, cur_s, k_steps, vocab_off, local_vocab, args);
     }
     return static_cast<int>(cudaGetLastError());
+}
+
+int ds_p2p_sharded_reject_verify_f32(
+    int rank,
+    const float* target_local_logits,
+    const float* draft_local_logits,
+    const uint32_t* draft_ids,
+    const float* draft_q_probs,
+    const float* temperatures,
+    const uint64_t* rng_seeds,
+    uint32_t* out_tokens,
+    uint32_t* out_counts,
+    int n_streams,
+    int k_steps,
+    int vocab_off,
+    int local_vocab,
+    ds_stream_t stream) {
+    return ds_p2p_sharded_reject_verify_top_p_f32(
+        rank,
+        target_local_logits,
+        draft_local_logits,
+        draft_ids,
+        draft_q_probs,
+        temperatures,
+        nullptr,
+        nullptr,
+        rng_seeds,
+        out_tokens,
+        out_counts,
+        n_streams,
+        k_steps,
+        vocab_off,
+        local_vocab,
+        stream);
 }
 
 int ds_cuda_malloc_host_portable(void** ptr, size_t bytes) {

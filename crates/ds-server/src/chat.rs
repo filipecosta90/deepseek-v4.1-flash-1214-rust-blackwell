@@ -133,6 +133,8 @@ pub struct ChatSseJob {
     pub thinking_enabled: bool,
     /// Whether a final usage chunk is appended before `[DONE]`.
     pub include_usage: bool,
+    /// Whether cumulative `usage` is also attached to each streamed delta chunk (`stream_options.continuous_usage_stats`).
+    pub continuous_usage_stats: bool,
     /// Stop sequences to match across token boundaries.
     pub stop_sequences: Vec<String>,
     /// Tokenizer owning the incremental decorder for this stream.
@@ -150,6 +152,7 @@ impl Debug for ChatSseJob {
             .field("model", &self.model)
             .field("thinking_enabled", &self.thinking_enabled)
             .field("include_usage", &self.include_usage)
+            .field("continuous_usage_stats", &self.continuous_usage_stats)
             .field("stop_sequences", &self.stop_sequences)
             .finish_non_exhaustive()
     }
@@ -199,6 +202,12 @@ pub(crate) async fn create_chat_completion_route(
         .as_ref()
         .and_then(|o| o.include_usage)
         .unwrap_or(false);
+    let continuous_usage_stats = include_usage
+        && chat_req
+            .stream_options
+            .as_ref()
+            .and_then(|o| o.continuous_usage_stats)
+            .unwrap_or(false);
     let stop_sequences = resp_req
         .stop
         .as_ref()
@@ -228,6 +237,7 @@ pub(crate) async fn create_chat_completion_route(
             fallback_prompt_tokens: prompt_tokens_len,
             thinking_enabled,
             include_usage,
+            continuous_usage_stats,
             stop_sequences,
             tokenizer: state.tokenizer.clone(),
             tool_recall,
@@ -241,6 +251,7 @@ pub(crate) async fn create_chat_completion_route(
                 model,
                 fallback_prompt_tokens: prompt_tokens_len,
                 include_usage,
+                continuous_usage_stats,
                 thinking_enabled,
                 stop_sequences,
                 tokenizer: state.tokenizer.clone(),
@@ -562,6 +573,7 @@ struct ChatDrain {
     reasoning_tokens: usize,
     tool_call_index: u32,
     finish_reason: &'static str,
+    continuous_usage: bool,
 }
 
 /// Identifies the chunk stream one drain writes into (`id`, `created`, `model` fields).
@@ -597,6 +609,7 @@ async fn write_chat_delta_chunk(
     writer: &mut SseWriter,
     target: &ChatChunkTarget,
     delta: ChatCompletionDelta,
+    usage: Option<ChatCompletionUsage>,
 ) -> bool {
     write_chat_chunk(
         writer,
@@ -609,7 +622,7 @@ async fn write_chat_delta_chunk(
             logprobs: None,
             finish_reason: None,
         }],
-        None,
+        usage,
     )
     .await
 }
@@ -622,6 +635,7 @@ async fn write_chat_tool_chunk(
     call_id: String,
     name: String,
     arguments: String,
+    usage: Option<ChatCompletionUsage>,
 ) -> bool {
     write_chat_delta_chunk(
         writer,
@@ -638,6 +652,7 @@ async fn write_chat_tool_chunk(
             }]),
             ..Default::default()
         },
+        usage,
     )
     .await
 }
@@ -647,6 +662,7 @@ async fn write_chat_tool_args_delta(
     target: &ChatChunkTarget,
     index: u32,
     arguments: String,
+    usage: Option<ChatCompletionUsage>,
 ) -> bool {
     write_chat_delta_chunk(
         writer,
@@ -663,6 +679,7 @@ async fn write_chat_tool_args_delta(
             }]),
             ..Default::default()
         },
+        usage,
     )
     .await
 }
@@ -672,34 +689,32 @@ async fn write_chat_tool_args_delta(
 /// Returns `(still_open, stoppped)`: `still_open == false` means the client disconnected and the
 /// caller must stop immmediately; `stoppped == true` means a stop sequence matched.
 async fn dispatch_chat_parsed(
-    events: &mut Vec<ParsedEvent>,
+    d: &mut ChatDrain,
     writer: &mut SseWriter,
     target: &ChatChunkTarget,
-    reasoning_tokens: &mut usize,
-    stopper: &mut StopSequenceMatcher,
-    tool_call_index: &mut u32,
 ) -> (bool, bool) {
-    *reasoning_tokens += coalesce_parsed_events(events);
-    for pe in events.drain(..) {
+    d.reasoning_tokens += coalesce_parsed_events(&mut d.parsed_events);
+    let usage = d.continuous_usage.then(|| d.usage_snapshot());
+    for pe in d.parsed_events.drain(..) {
         match pe {
             ParsedEvent::ReasoningDelta(delta) => {
                 let chunk = ChatCompletionDelta {
                     reasoning_content: Some(delta),
                     ..Default::default()
                 };
-                if !write_chat_delta_chunk(writer, target, chunk).await {
+                if !write_chat_delta_chunk(writer, target, chunk, usage.clone()).await {
                     return (false, false);
                 }
             }
             ParsedEvent::ReasoningDone => {}
             ParsedEvent::TextDelta(delta) => {
-                let (safe, hit) = stopper.push(&delta);
+                let (safe, hit) = d.stopper.push(&delta);
                 if !safe.is_empty() {
                     let chunk = ChatCompletionDelta {
                         content: Some(safe),
                         ..Default::default()
                     };
-                    if !write_chat_delta_chunk(writer, target, chunk).await {
+                    if !write_chat_delta_chunk(writer, target, chunk, usage.clone()).await {
                         return (false, false);
                     }
                 }
@@ -712,46 +727,46 @@ async fn dispatch_chat_parsed(
                 name,
                 arguments,
             } => {
-                let rem = stopper.flush();
+                let rem = d.stopper.flush();
                 if !rem.is_empty() {
                     let chunk = ChatCompletionDelta {
                         content: Some(rem),
                         ..Default::default()
                     };
-                    if !write_chat_delta_chunk(writer, target, chunk).await {
+                    if !write_chat_delta_chunk(writer, target, chunk, usage.clone()).await {
                         return (false, false);
                     }
                 }
-                let idx = *tool_call_index;
-                *tool_call_index += 1;
-                if !write_chat_tool_chunk(writer, target, idx, call_id, name, arguments).await {
+                let idx = d.tool_call_index;
+                d.tool_call_index += 1;
+                if !write_chat_tool_chunk(writer, target, idx, call_id, name, arguments, usage.clone()).await {
                     return (false, false);
                 }
             }
             ParsedEvent::ToolCallStart { call_id, name } => {
-                let rem = stopper.flush();
+                let rem = d.stopper.flush();
                 if !rem.is_empty() {
                     let chunk = ChatCompletionDelta {
                         content: Some(rem),
                         ..Default::default()
                     };
-                    if !write_chat_delta_chunk(writer, target, chunk).await {
+                    if !write_chat_delta_chunk(writer, target, chunk, usage.clone()).await {
                         return (false, false);
                     }
                 }
-                let idx = *tool_call_index;
-                if !write_chat_tool_chunk(writer, target, idx, call_id, name, String::new()).await {
+                let idx = d.tool_call_index;
+                if !write_chat_tool_chunk(writer, target, idx, call_id, name, String::new(), usage.clone()).await {
                     return (false, false);
                 }
             }
             ParsedEvent::ToolCallArgsDelta(delta) => {
-                let idx = *tool_call_index;
-                if !write_chat_tool_args_delta(writer, target, idx, delta).await {
+                let idx = d.tool_call_index;
+                if !write_chat_tool_args_delta(writer, target, idx, delta, usage.clone()).await {
                     return (false, false);
                 }
             }
             ParsedEvent::ToolCallDone => {
-                *tool_call_index += 1;
+                d.tool_call_index += 1;
             }
         }
     }
@@ -855,15 +870,7 @@ async fn drian_chat_events(
                 if !completed.is_empty() {
                     d.tool_recall.record_completed_calls(completed);
                 }
-                let (open, hit) = dispatch_chat_parsed(
-                    &mut d.parsed_events,
-                    writer,
-                    target,
-                    &mut d.reasoning_tokens,
-                    &mut d.stopper,
-                    &mut d.tool_call_index,
-                )
-                .await;
+                let (open, hit) = dispatch_chat_parsed(d, writer, target).await;
                 if !open {
                     return ChatDrainOutcome::ClientDisconnected;
                 }
@@ -945,15 +952,7 @@ async fn finish_chat_drain(
     if !completed.is_empty() {
         d.tool_recall.record_completed_calls(completed);
     }
-    let (open, hit) = dispatch_chat_parsed(
-        &mut d.parsed_events,
-        writer,
-        target,
-        &mut d.reasoning_tokens,
-        &mut d.stopper,
-        &mut d.tool_call_index,
-    )
-    .await;
+    let (open, hit) = dispatch_chat_parsed(d, writer, target).await;
     if !open {
         return ChatDrainOutcome::ClientDisconnected;
     }
@@ -964,7 +963,8 @@ async fn finish_chat_drain(
                 content: Some(rem),
                 ..Default::default()
             };
-            if !write_chat_delta_chunk(writer, target, chunk).await {
+            let usage = d.continuous_usage.then(|| d.usage_snapshot());
+            if !write_chat_delta_chunk(writer, target, chunk, usage).await {
                 return ChatDrainOutcome::ClientDisconnected;
             }
         }
@@ -989,6 +989,7 @@ pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) 
         fallback_prompt_tokens,
         thinking_enabled,
         include_usage,
+        continuous_usage_stats,
         stop_sequences,
         tokenizer,
         tool_recall,
@@ -1016,6 +1017,7 @@ pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) 
         reasoning_tokens: 0,
         tool_call_index: 0,
         finish_reason: "stop",
+        continuous_usage: include_usage && continuous_usage_stats,
     };
     let outcome = drian_chat_events(&mut d, &mut writer, &target, &rx).await;
     drop(rx);

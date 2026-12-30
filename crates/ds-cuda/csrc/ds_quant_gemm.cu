@@ -13049,3 +13049,237 @@ void ds_quant_gemm_prealloc_current_dev() {
 }
 
 } // extern "C"
+
+// =============================================================================
+// 10. Wave 36A: SM120 FP8 Weight Slice + cuBLASLt 128x4 E8M0 Scale Swizzle Helpers
+// =============================================================================
+
+__global__ void __launch_bounds__(256, 4) extract_fp8_kslice_and_swizzle_kernel(
+    const uint8_t* __restrict__ w_src,
+    const uint8_t* __restrict__ s_src,
+    uint8_t* __restrict__ w_dst,
+    uint8_t* __restrict__ s_sw_dst,
+    int n,
+    int k_full,
+    int k_start,
+    int k_len,
+    int pad_n,
+    int pad_k_len,
+    bool aligned16) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+    // 1. Copy FP8 weight K-slice [n, k_start..k_start+k_len] -> [n, k_len] via 16B uint4 loads/stores.
+    const size_t k_u4 = static_cast<size_t>(k_len >> 4);
+    const size_t k_full_u4 = static_cast<size_t>(k_full >> 4);
+    const size_t k_start_u4 = static_cast<size_t>(k_start >> 4);
+    const size_t total_w_u4 = static_cast<size_t>(n) * k_u4;
+    if (aligned16) {
+        const uint4* w_src4 = reinterpret_cast<const uint4*>(w_src);
+        uint4* w_dst4 = reinterpret_cast<uint4*>(w_dst);
+        for (size_t idx = tid; idx < total_w_u4; idx += stride) {
+            const size_t row = idx / k_u4;
+            const size_t col4 = idx - row * k_u4;
+            w_dst4[idx] = __ldg(w_src4 + row * k_full_u4 + k_start_u4 + col4);
+        }
+    } else {
+        for (size_t idx = tid; idx < total_w_u4; idx += stride) {
+            const size_t row = idx / k_u4;
+            const size_t col4 = idx - row * k_u4;
+            const uint8_t* src_p = w_src + row * static_cast<size_t>(k_full) + static_cast<size_t>(k_start) + (col4 << 4);
+            uint8_t* dst_p = w_dst + (idx << 4);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                dst_p[j] = __ldg(src_p + j);
+            }
+        }
+    }
+
+    // 2. Extract raw block-32x32 E8M0 scale slice s_src[row >> 5, k_start/32 + kb] and write directly
+    //    into cuBLASLt's 128x4 swizzled layout (4 consecutive K-blocks = 1 aligned uint32_t store;
+    //    padding rows/cols filled with unit UE8M0 scale 127 = 2^0, zero separate cudaMemset needed).
+    const int k_blks_full = k_full >> 5;
+    const int k_blk_start = k_start >> 5;
+    const int k_blks_len = k_len >> 5;
+    const int pad_k_u4 = pad_k_len >> 2;
+    const size_t total_sf_u32 = static_cast<size_t>(pad_n) * static_cast<size_t>(pad_k_u4);
+    const bool sf_aligned4 = (reinterpret_cast<uintptr_t>(s_sw_dst) & 3u) == 0;
+    for (size_t idx = tid; idx < total_sf_u32; idx += stride) {
+        const int r = static_cast<int>(idx / static_cast<size_t>(pad_k_u4));
+        const int cb = static_cast<int>(idx - static_cast<size_t>(r) * static_cast<size_t>(pad_k_u4));
+        const int c0 = cb << 2;
+        uint32_t packed = 0x7F7F7F7Fu;
+        if (r < n) {
+            const uint8_t* srow = s_src + static_cast<size_t>(r >> 5) * static_cast<size_t>(k_blks_full) + k_blk_start;
+            const uint32_t s0 = (c0 + 0 < k_blks_len) ? static_cast<uint32_t>(__ldg(srow + c0 + 0)) : 127u;
+            const uint32_t s1 = (c0 + 1 < k_blks_len) ? static_cast<uint32_t>(__ldg(srow + c0 + 1)) : 127u;
+            const uint32_t s2 = (c0 + 2 < k_blks_len) ? static_cast<uint32_t>(__ldg(srow + c0 + 2)) : 127u;
+            const uint32_t s3 = (c0 + 3 < k_blks_len) ? static_cast<uint32_t>(__ldg(srow + c0 + 3)) : 127u;
+            packed = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+        }
+        const size_t dst_off = prog_swizzle_sf_idx(r, c0, pad_k_len);
+        if (sf_aligned4) {
+            *reinterpret_cast<uint32_t*>(s_sw_dst + dst_off) = packed;
+        } else {
+            s_sw_dst[dst_off + 0] = static_cast<uint8_t>(packed & 0xFFu);
+            s_sw_dst[dst_off + 1] = static_cast<uint8_t>((packed >> 8) & 0xFFu);
+            s_sw_dst[dst_off + 2] = static_cast<uint8_t>((packed >> 16) & 0xFFu);
+            s_sw_dst[dst_off + 3] = static_cast<uint8_t>((packed >> 24) & 0xFFu);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) extract_fp8_w13_slice_and_swizzle_kernel(
+    const uint8_t* __restrict__ w13_src,
+    const uint8_t* __restrict__ s13_src,
+    uint8_t* __restrict__ w_dst,
+    uint8_t* __restrict__ s_sw_dst,
+    int inter_full,
+    int k,
+    int inter_start,
+    int inter_len,
+    int pad_n2,
+    int pad_k,
+    bool aligned16) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const int n2 = inter_len << 1;
+
+    // 1. Copy stacked gate [inter_start..inter_start+inter_len) -> [0..inter_len) and
+    //    up [inter_full+inter_start..inter_full+inter_start+inter_len) -> [inter_len..2*inter_len).
+    const size_t k_u4 = static_cast<size_t>(k >> 4);
+    const size_t total_w_u4 = static_cast<size_t>(n2) * k_u4;
+    if (aligned16) {
+        const uint4* w_src4 = reinterpret_cast<const uint4*>(w13_src);
+        uint4* w_dst4 = reinterpret_cast<uint4*>(w_dst);
+        for (size_t idx = tid; idx < total_w_u4; idx += stride) {
+            const int dst_row = static_cast<int>(idx / k_u4);
+            const size_t col4 = idx - static_cast<size_t>(dst_row) * k_u4;
+            const int src_row = (dst_row < inter_len)
+                ? (inter_start + dst_row)
+                : (inter_full + inter_start + (dst_row - inter_len));
+            w_dst4[idx] = __ldg(w_src4 + static_cast<size_t>(src_row) * k_u4 + col4);
+        }
+    } else {
+        for (size_t idx = tid; idx < total_w_u4; idx += stride) {
+            const int dst_row = static_cast<int>(idx / k_u4);
+            const size_t col4 = idx - static_cast<size_t>(dst_row) * k_u4;
+            const int src_row = (dst_row < inter_len)
+                ? (inter_start + dst_row)
+                : (inter_full + inter_start + (dst_row - inter_len));
+            const uint8_t* src_p = w13_src + static_cast<size_t>(src_row) * static_cast<size_t>(k) + (col4 << 4);
+            uint8_t* dst_p = w_dst + (idx << 4);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                dst_p[j] = __ldg(src_p + j);
+            }
+        }
+    }
+
+    // 2. Swizzle stacked block-32x32 E8M0 scales into cuBLASLt 128x4 layout.
+    const int k_blks = k >> 5;
+    const int pad_k_u4 = pad_k >> 2;
+    const size_t total_sf_u32 = static_cast<size_t>(pad_n2) * static_cast<size_t>(pad_k_u4);
+    const bool sf_aligned4 = (reinterpret_cast<uintptr_t>(s_sw_dst) & 3u) == 0;
+    for (size_t idx = tid; idx < total_sf_u32; idx += stride) {
+        const int r = static_cast<int>(idx / static_cast<size_t>(pad_k_u4));
+        const int cb = static_cast<int>(idx - static_cast<size_t>(r) * static_cast<size_t>(pad_k_u4));
+        const int c0 = cb << 2;
+        uint32_t packed = 0x7F7F7F7Fu;
+        if (r < n2) {
+            const int src_row = (r < inter_len)
+                ? (inter_start + r)
+                : (inter_full + inter_start + (r - inter_len));
+            const uint8_t* srow = s13_src + static_cast<size_t>(src_row >> 5) * static_cast<size_t>(k_blks);
+            const uint32_t s0 = (c0 + 0 < k_blks) ? static_cast<uint32_t>(__ldg(srow + c0 + 0)) : 127u;
+            const uint32_t s1 = (c0 + 1 < k_blks) ? static_cast<uint32_t>(__ldg(srow + c0 + 1)) : 127u;
+            const uint32_t s2 = (c0 + 2 < k_blks) ? static_cast<uint32_t>(__ldg(srow + c0 + 2)) : 127u;
+            const uint32_t s3 = (c0 + 3 < k_blks) ? static_cast<uint32_t>(__ldg(srow + c0 + 3)) : 127u;
+            packed = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+        }
+        const size_t dst_off = prog_swizzle_sf_idx(r, c0, pad_k);
+        if (sf_aligned4) {
+            *reinterpret_cast<uint32_t*>(s_sw_dst + dst_off) = packed;
+        } else {
+            s_sw_dst[dst_off + 0] = static_cast<uint8_t>(packed & 0xFFu);
+            s_sw_dst[dst_off + 1] = static_cast<uint8_t>((packed >> 8) & 0xFFu);
+            s_sw_dst[dst_off + 2] = static_cast<uint8_t>((packed >> 16) & 0xFFu);
+            s_sw_dst[dst_off + 3] = static_cast<uint8_t>((packed >> 24) & 0xFFu);
+        }
+    }
+}
+
+extern "C" {
+
+int ds_extract_fp8_kslice_and_swizzle(
+    const void* w_src,
+    const void* s_src,
+    void* w_dst,
+    void* s_sw_dst,
+    int n,
+    int k_full,
+    int k_start,
+    int k_len,
+    ds_stream_t stream) {
+    if (n <= 0 || k_len <= 0) return 0;
+    if (w_src == nullptr || s_src == nullptr || w_dst == nullptr || s_sw_dst == nullptr ||
+        k_full <= 0 || k_start < 0 || k_start + k_len > k_full ||
+        (n & 31) != 0 || (k_full & 31) != 0 || (k_start & 31) != 0 || (k_len & 31) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    const int k_blks_len = k_len >> 5;
+    const int pad_n = ((n + 127) / 128) * 128;
+    const int pad_k_len = ((k_blks_len + 3) / 4) * 4;
+    const size_t total_w_u4 = static_cast<size_t>(n) * static_cast<size_t>(k_len >> 4);
+    const size_t total_sf_u32 = static_cast<size_t>(pad_n) * static_cast<size_t>(pad_k_len >> 2);
+    const size_t work = (total_w_u4 > total_sf_u32) ? total_w_u4 : total_sf_u32;
+    const size_t raw_blocks = (work + 255) / 256;
+    const int blocks = static_cast<int>(raw_blocks < 1 ? 1 : (raw_blocks > 2048 ? 2048 : raw_blocks));
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(w_src) | reinterpret_cast<uintptr_t>(w_dst)) & 15u) == 0;
+    extract_fp8_kslice_and_swizzle_kernel<<<blocks, 256, 0, st>>>(
+        static_cast<const uint8_t*>(w_src),
+        static_cast<const uint8_t*>(s_src),
+        static_cast<uint8_t*>(w_dst),
+        static_cast<uint8_t*>(s_sw_dst),
+        n, k_full, k_start, k_len, pad_n, pad_k_len, aligned16);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_extract_fp8_w13_slice_and_swizzle(
+    const void* w13_src,
+    const void* s13_src,
+    void* w_dst,
+    void* s_sw_dst,
+    int inter_full,
+    int k,
+    int inter_start,
+    int inter_len,
+    ds_stream_t stream) {
+    if (inter_len <= 0 || k <= 0) return 0;
+    if (w13_src == nullptr || s13_src == nullptr || w_dst == nullptr || s_sw_dst == nullptr ||
+        inter_full <= 0 || inter_start < 0 || inter_start + inter_len > inter_full ||
+        (inter_full & 31) != 0 || (inter_start & 31) != 0 || (inter_len & 31) != 0 || (k & 31) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    const int n2 = inter_len << 1;
+    const int k_blks = k >> 5;
+    const int pad_n2 = ((n2 + 127) / 128) * 128;
+    const int pad_k = ((k_blks + 3) / 4) * 4;
+    const size_t total_w_u4 = static_cast<size_t>(n2) * static_cast<size_t>(k >> 4);
+    const size_t total_sf_u32 = static_cast<size_t>(pad_n2) * static_cast<size_t>(pad_k >> 2);
+    const size_t work = (total_w_u4 > total_sf_u32) ? total_w_u4 : total_sf_u32;
+    const size_t raw_blocks = (work + 255) / 256;
+    const int blocks = static_cast<int>(raw_blocks < 1 ? 1 : (raw_blocks > 2048 ? 2048 : raw_blocks));
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(w13_src) | reinterpret_cast<uintptr_t>(w_dst)) & 15u) == 0;
+    extract_fp8_w13_slice_and_swizzle_kernel<<<blocks, 256, 0, st>>>(
+        static_cast<const uint8_t*>(w13_src),
+        static_cast<const uint8_t*>(s13_src),
+        static_cast<uint8_t*>(w_dst),
+        static_cast<uint8_t*>(s_sw_dst),
+        inter_full, k, inter_start, inter_len, pad_n2, pad_k, aligned16);
+    return static_cast<int>(cudaGetLastError());
+}
+
+} // extern "C"
