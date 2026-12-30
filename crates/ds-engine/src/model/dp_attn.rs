@@ -393,23 +393,27 @@ pub(super) fn engram_use_raw_mxfp8(b_global: usize) -> bool {
     env_on && b_global >= 1
 }
 
-/// Wave 37B: Env kill-switch (`SAGE_FUSED_AR_NORM`, default ON) for single-owner TP fused
+/// Wave 37B: Opt-in (`SAGE_FUSED_AR_NORM=1`, default OFF) for single-owner TP fused
 /// PCIe P2P AllReduce + optional Masked TopK-Sum + HC-Post + RMSNorm (`B12X` + `vLLM-Moet`).
+/// Live A/B on 4x RTX PRO 6000 Max-Q showed 6-CTA fused AR under-saturates PCIe 5.0 BAR1
+/// write combining vs 20-32 CTA unfused RHD (`168` vs `225 tok/s` on `bmx c1`), so kept opt-in.
 #[inline]
 pub(super) fn fused_ar_norm_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        !std::env::var("SAGE_FUSED_AR_NORM").is_ok_and(|v| v == "0" || v == "false")
+        std::env::var("SAGE_FUSED_AR_NORM").is_ok_and(|v| v == "1" || v == "true")
     })
 }
 
-/// Wave 37B: Env kill-switch (`SAGE_TILED_W2_RS`, default ON) for tile-signaled single-batch
+/// Wave 37B: Opt-in (`SAGE_TILED_W2_RS=1`, default OFF) for tile-signaled single-batch
 /// overlapped `W2 -> Ring RS` (`SGLang PR #9660`).
+/// Live A/B on 4x 300 W Max-Q showed 16 spin-waiting RS CTAs steal SMs & burn TDP while W2 runs
+/// (`5,043` vs `9,289 E2E` at `C=1024`), so kept opt-in while preserving 4-slice column-split W2||RS.
 #[inline]
 pub(super) fn tiled_w2_rs_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        !std::env::var("SAGE_TILED_W2_RS").is_ok_and(|v| v == "0" || v == "false")
+        std::env::var("SAGE_TILED_W2_RS").is_ok_and(|v| v == "1" || v == "true")
     })
 }
 
