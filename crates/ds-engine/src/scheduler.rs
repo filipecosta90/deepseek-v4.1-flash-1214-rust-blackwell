@@ -365,12 +365,442 @@ enum DecodeConstraintMode {
 /// Greedy / prompt-lookup drafting state for a decoding sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PldDecodeState {
-    /// Non-greedy sampling (`temperature > 1e-4`); PLD ineligible.
+    /// Non-greedy full-vocab sampling (`temperature > 1e-4 && top_p >= 0.9999`); eligible for
+    /// Wave 34.5 zero-gather sharded stochastic batched DSpark-5 up to `prob_dspark_max_streams`.
     NonGreedy,
+    /// Non-greedy nucleus sampling (`temperature > 1e-4 && top_p < 0.9999`); restricted to
+    /// legacy full-vocab batched DSpark-5 (`<= DSPARK_MAX_PROB_BATCH_STREAMS = 8`).
+    NonGreedyTopP,
     /// Greedy sampling without a suffix-automaton match on this step.
     GreedyNoMatch,
     /// Greedy sampling with a live suffix-automaton match on this step.
     GreedyMatch,
+}
+
+/// Logical KV-block allocation chunk during `Gb300Full` decode (16 blocks = 256 tokens,
+/// matching `KV_PAGE_SIZE = 256`), avoiding a logical block boundary every 16 decode steps.
+const KV_DECODE_CHUNK_BLOCKS: usize = 16;
+
+/// Ensure `seq.kv_blocks` covers `logical_tokens`, drawing up to `KV_DECODE_CHUNK_BLOCKS`
+/// pre-reserved headroom blocks from `seq.reserved_decode_blocks` so `Gb300Full` decode
+/// amortizes logical block allocation to once every 256 tokens without changing
+/// `kv.free_blocks() - *reserved_decode_blocks`.
+///
+/// Returns `false` iff the mandatory `needed_blocks` could not be satisfied (true KV OOM).
+fn ensure_decode_kv_blocks_chunked(
+    seq: &mut ActiveSeq,
+    logical_tokens: usize,
+    kv: &mut PagedKvAllocator,
+    reserved_decode_blocks: &mut usize,
+) -> bool {
+    let needed_blocks = logical_tokens.div_ceil(KV_BLOCK_TOKENS);
+    if seq.kv_blocks.len() >= needed_blocks {
+        return true;
+    }
+    let headroom = KV_DECODE_CHUNK_BLOCKS.min(seq.reserved_decode_blocks);
+    let target_blocks = needed_blocks.max(seq.kv_blocks.len().saturating_add(headroom));
+    while seq.kv_blocks.len() < target_blocks {
+        let had_reserved = seq.reserved_decode_blocks > 0;
+        if let Some(bid) = kv.alloc_block(None) {
+            if had_reserved {
+                seq.reserved_decode_blocks -= 1;
+                *reserved_decode_blocks = reserved_decode_blocks.saturating_sub(1);
+            }
+            seq.kv_blocks.push(bid);
+        } else {
+            return seq.kv_blocks.len() >= needed_blocks;
+        }
+    }
+    true
+}
+
+/// Whether one plain-decode sequence can defer its `StreamEvent::Token` channel send into
+/// the next GPU step's overlap window without blocking peer retirements or queue checks.
+#[inline]
+fn can_defer_plain_decode_seq(seq: &ActiveSeq, tok: u32) -> bool {
+    let is_eos = !seq.req.ignore_eos && tok == ds41::EOS_TOKEN_ID;
+    let next_gen = seq.generated + 1;
+    !seq.has_logit_constraint()
+        && !is_eos
+        && next_gen < seq.req.max_output_tokens
+        && (seq.cached_tokens == 0 || seq.prompt_stats_sent)
+        && !seq.tx.is_disconnected()
+}
+
+/// Choose the DP-Attention batched DSpark draft depth `k` (`5` up to `C=512`, stepping down
+/// to `3` for `C=513..=1024` or tight rank/scratch budgets so `C * (k + 1) <= scratch_max_batch`
+/// and per-rank tokens `<= local_max_batch`).
+#[inline]
+fn choose_dp_batched_dspark_k(
+    nb: usize,
+    max_rank_cnt: usize,
+    ep_n: usize,
+    local_max_batch: usize,
+    scratch_max_batch: usize,
+    max_batch_streams: usize,
+) -> Option<usize> {
+    if nb < 2 || nb > max_batch_streams {
+        return None;
+    }
+    let rank_stream_cap = max_batch_streams.div_ceil(ep_n.max(1));
+    if max_rank_cnt > rank_stream_cap {
+        return None;
+    }
+    if nb <= 512
+        && nb.saturating_mul(6) <= scratch_max_batch
+        && max_rank_cnt <= local_max_batch / 6
+    {
+        Some(5)
+    } else if nb.saturating_mul(4) <= scratch_max_batch && max_rank_cnt <= local_max_batch / 4 {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Global token cap for DP-Attention chunked / 2-Wave YOCO prefill steps
+/// (`SAGE_DP_PREFILL_MAX_B`, default `8192`, clamped at runtime to `model.dp_max_global_b()`).
+#[inline]
+fn dp_prefill_max_b() -> usize {
+    static MAX_B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_B.get_or_init(|| {
+        std::env::var("SAGE_DP_PREFILL_MAX_B")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(8_192)
+    })
+}
+
+/// Computes `(dp_global_cap, local_cap)` for DP-Attention chunked / 2-Wave YOCO prefill,
+/// scaling up to `dp_max_global_b.min(env_max_b)` while strictly respecting per-GPU local
+/// scratch capacity `max_local_prefill_chunk`.
+#[inline]
+#[must_use]
+fn effective_dp_prefill_caps(
+    dp_max_global_b: usize,
+    max_local_prefill_chunk: usize,
+    ep_n: usize,
+    env_max_b: usize,
+) -> (usize, usize) {
+    let ranks = ep_n.max(1);
+    let dp_global_cap = dp_max_global_b.min(env_max_b);
+    let local_cap = max_local_prefill_chunk.min(dp_global_cap / ranks);
+    (dp_global_cap, local_cap)
+}
+
+/// Whether Wave 35B Sarathi-Serve Chunked Prefill + Decode MoE Piggybacking is enabled
+/// (`SAGE_SARATHI_PIGGYBACK`, default ON `1`).
+#[inline]
+fn sarathi_piggyback_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_SARATHI_PIGGYBACK")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// Advances a sequence's SplitMix64 RNG state and returns a fresh per-row seed for
+/// `forward_dp_step_skip_lm_head_and_sample_rows`.
+#[inline]
+fn next_step_rng_seed(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Returns `true` when a YOCO encoder-prefilled sequence has freshly written enough 40-layer
+/// decoder SWA tokens (`>= SLIDING_WINDOW = 128`) past `yoco_dec_min_win_pos`, or has completed
+/// its prompt, so per-slot GPU `d_slot_dec_min_win_pos` can safely be reset to `0`.
+#[inline]
+#[must_use]
+const fn should_clear_yoco_dec_min_win_pos(
+    yoco_dec_min_win_pos: usize,
+    new_pos: usize,
+    prompt_len: usize,
+) -> bool {
+    yoco_dec_min_win_pos > 0
+        && (new_pos >= prompt_len
+            || new_pos >= yoco_dec_min_win_pos.saturating_add(ds41::SLIDING_WINDOW))
+}
+
+/// Lazily synchronizes GPU `d_slot_dec_min_win_pos[slot]` via a host shadow table so unchanged
+/// slots (99.9% of steps at `0`) incur zero worker-rank IPC round-trips.
+#[inline]
+fn sync_slot_dec_min_win_pos(
+    r: &mut Gb300ModelRunner,
+    slot_gpu_dec_min_win_pos: &mut [usize],
+    slot: usize,
+    desired: usize,
+) -> Result<()> {
+    if slot_gpu_dec_min_win_pos.get(slot).copied().unwrap_or(0) != desired {
+        r.set_slot_dec_min_win_pos(slot, desired)?;
+        if let Some(cell) = slot_gpu_dec_min_win_pos.get_mut(slot) {
+            *cell = desired;
+        }
+    }
+    Ok(())
+}
+
+/// Eligibility predicate for DP packed prefill / parallel 4-GPU YOCO 256-tok tail packing.
+/// Wave 35A + 35C per-slot GPU `d_slot_dec_min_win_pos` masking makes `yoco_dec_min_win_pos > 0`
+/// sequences 100% lossless inside packed DP prefill batches.
+#[inline]
+#[must_use]
+const fn is_dp_pack_prefill_eligible(
+    prompt_len: usize,
+    prefill_idx: usize,
+    max_pack_rem: usize,
+    has_cache_slide: bool,
+    has_images: bool,
+) -> bool {
+    let rlen = prompt_len.saturating_sub(prefill_idx);
+    rlen > 0 && rlen <= max_pack_rem && !has_cache_slide && !has_images
+}
+
+/// Returns `true` iff an active decoding sequence is eligible to ride inside a 40-layer
+/// Sarathi-Serve DP chunked prefill step (unconstrained, no prediction copy-draft, live client).
+#[inline]
+fn is_sarathi_decode_piggyback_eligible(seq: &ActiveSeq) -> bool {
+    seq_phase(seq.prefill_idx, seq.req.prompt_tokens.len()) == SeqPhase::Decoding
+        && !seq.has_logit_constraint()
+        && seq.req.prediction_tokens.is_none()
+        && seq.pos > 0
+        && seq.pos + 1 < GB300_ACTUAL_MAX_CONTEXT_TOKENS
+        && seq.generated < seq.req.max_output_tokens
+        && !seq.tx.is_disconnected()
+}
+
+/// Normalizes unmapped prefix-group IDs (`0` or `u64::MAX`) to `u64::MAX` so mapped prefix-sharing
+/// groups always pack first starting at `Q_TILE = 8` CTA boundary 0 instead of being shifted by
+/// unmapped sequences.
+#[inline]
+#[must_use]
+const fn normalize_prefix_group_id(gid: u64) -> u64 {
+    if gid == 0 { u64::MAX } else { gid }
+}
+
+/// Returns a permutation `order` of `0..len` sorted by `(normalized_prefix_group_id, seq_slot, orig_idx)`
+/// so sequences on each DP rank sharing the same physical KV page 0 sit consecutively inside
+/// `Q_TILE = 8` CTAs for Wave 35A Cascade Indexer & Cascade MLA sharing.
+#[must_use]
+fn prefix_group_sort_order<F>(len: usize, mut key_fn: F) -> Vec<usize>
+where
+    F: FnMut(usize) -> (u64, usize),
+{
+    let mut keys: Vec<(u64, usize, usize)> = (0..len)
+        .map(|i| {
+            let (gid, slot) = key_fn(i);
+            (normalize_prefix_group_id(gid), slot, i)
+        })
+        .collect();
+    keys.sort_unstable_by_key(|&(gid, slot, orig)| (gid, slot, orig));
+    keys.into_iter().map(|(_, _, orig)| orig).collect()
+}
+
+/// Returns indices `0..active_indices.len()` ordered by strictly descending `active_indices[i]`,
+/// ensuring `active.swap_remove(active_indices[i])` retirements never invalidate unprocessed rows.
+#[must_use]
+fn descending_active_retire_order(active_indices: &[usize]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..active_indices.len()).collect();
+    order.sort_unstable_by(|&a, &b| active_indices[b].cmp(&active_indices[a]));
+    order
+}
+
+/// Lightweight descriptor of one candidate prefill sequence for Sarathi-Serve / DP packed prefill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SarathiPrefillCand {
+    active_idx: usize,
+    seq_slot: usize,
+    prefill_idx: usize,
+    prompt_len: usize,
+    has_logit_constraint: bool,
+    prefix_group_id: u64,
+}
+
+/// Lightweight descriptor of one eligible decode sequence for Sarathi-Serve MoE piggybacking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SarathiDecodeCand {
+    active_idx: usize,
+    seq_slot: usize,
+    dspark_synced: bool,
+    prefix_group_id: u64,
+}
+
+/// One planned prefill chunk inside a DP packed / Sarathi-Serve mixed batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SarathiPrefillChunk {
+    active_idx: usize,
+    take: usize,
+    finishes_prefill: bool,
+}
+
+/// Planned mixed DP chunked-prefill + Sarathi-Serve piggybacked decode batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SarathiBatchPlan {
+    prefill_chunks: Vec<SarathiPrefillChunk>,
+    piggyback_decode_indices: Vec<usize>,
+    prefill_tokens: usize,
+    total_tokens: usize,
+    /// Per-batch row indices (`0..total_tokens`) that require sharded `lm_head` + sampling:
+    /// finishing prefill rows first, followed by appended piggybacked decode rows.
+    emit_rows: Vec<usize>,
+    /// Matching `(active_idx, is_decode)` for each entry in `emit_rows`.
+    emit_targets: Vec<(usize, bool)>,
+    /// Maximum local token count across all DP ranks (`<= local_scratch_cap`).
+    max_local_tokens: usize,
+}
+
+/// Plans one full 40-layer DP packed prefill step with optional Sarathi-Serve decode piggybacking,
+/// enforcing `total_tokens <= dp_max_global_b`, per-rank `local_tokens <= local_scratch_cap`,
+/// prefix-group adjacency ordering, and DSpark DBO sync preservation (`< 2048` global / `<= 1024`
+/// local whenever a DSpark-synced decode stream rides along).
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "pure batch planner taking exact candidate snapshots and DP rank/scratch limits in one linear pass"
+)]
+fn plan_sarathi_piggyback_batch(
+    prefill_cands: &[SarathiPrefillCand],
+    decode_cands: &[SarathiDecodeCand],
+    ep_n: usize,
+    dp_max_global_b: usize,
+    prefill_global_cap: usize,
+    local_scratch_cap: usize,
+    has_dspark: bool,
+    allow_sarathi_emit: bool,
+) -> SarathiBatchPlan {
+    let ranks = ep_n.clamp(1, 16);
+    let mut decode_per_rank = [0usize; 16];
+    if allow_sarathi_emit {
+        for d in decode_cands {
+            decode_per_rank[d.seq_slot % ranks] += 1;
+        }
+    }
+
+    let mut ordered_prefill: Vec<SarathiPrefillCand> = prefill_cands.to_vec();
+    ordered_prefill.sort_unstable_by_key(|c| {
+        (
+            normalize_prefix_group_id(c.prefix_group_id),
+            c.seq_slot,
+            c.active_idx,
+        )
+    });
+
+    let mut prefill_per_rank = [0usize; 16];
+    for c in &ordered_prefill {
+        let avail = if c.has_logit_constraint || !allow_sarathi_emit {
+            c.prompt_len.saturating_sub(c.prefill_idx + 1)
+        } else {
+            c.prompt_len.saturating_sub(c.prefill_idx)
+        };
+        if avail > 0 {
+            prefill_per_rank[c.seq_slot % ranks] += 1;
+        }
+    }
+
+    let base_prefill_local = local_scratch_cap.min(prefill_global_cap / ranks);
+    let mut prefill_rank_cap = [0usize; 16];
+    for rk in 0..ranks {
+        let reserve = decode_per_rank[rk].min(local_scratch_cap / 2);
+        prefill_rank_cap[rk] = base_prefill_local.min(local_scratch_cap.saturating_sub(reserve));
+    }
+
+    let mut rank_used = [0usize; 16];
+    let mut prefill_chunks = Vec::with_capacity(ordered_prefill.len());
+    let mut prefill_tokens = 0usize;
+    let mut emit_rows = Vec::new();
+    let mut emit_targets = Vec::new();
+
+    for c in &ordered_prefill {
+        let owner = c.seq_slot % ranks;
+        let rem_cap = prefill_rank_cap[owner]
+            .saturating_sub(rank_used[owner])
+            .min(dp_max_global_b.saturating_sub(prefill_tokens));
+        if rem_cap == 0 {
+            continue;
+        }
+        let can_finish = !c.has_logit_constraint && allow_sarathi_emit;
+        let avail = if can_finish {
+            c.prompt_len.saturating_sub(c.prefill_idx)
+        } else {
+            c.prompt_len.saturating_sub(c.prefill_idx + 1)
+        };
+        if avail == 0 {
+            continue;
+        }
+        let fair_k = (prefill_rank_cap[owner] / prefill_per_rank[owner].max(1)).clamp(1, 64);
+        let next_128 = ((c.prefill_idx / 128) + 1) * 128;
+        let to_128 = next_128.saturating_sub(c.prefill_idx).max(1);
+        let take = avail.min(fair_k).min(to_128).min(rem_cap);
+        if take > 0 {
+            let finishes_prefill = can_finish && c.prefill_idx + take >= c.prompt_len;
+            let row_end = prefill_tokens + take - 1;
+            rank_used[owner] += take;
+            prefill_tokens += take;
+            prefill_chunks.push(SarathiPrefillChunk {
+                active_idx: c.active_idx,
+                take,
+                finishes_prefill,
+            });
+            if finishes_prefill {
+                emit_rows.push(row_end);
+                emit_targets.push((c.active_idx, false));
+            }
+        }
+    }
+
+    let mut total_tokens = prefill_tokens;
+    let mut piggyback_decode_indices = Vec::new();
+    if allow_sarathi_emit && prefill_tokens > 0 && !decode_cands.is_empty() {
+        let mut ordered_decode: Vec<SarathiDecodeCand> = decode_cands.to_vec();
+        ordered_decode.sort_unstable_by_key(|d| {
+            (
+                normalize_prefix_group_id(d.prefix_group_id),
+                d.seq_slot,
+                d.active_idx,
+            )
+        });
+        let mut has_synced_dspark_rider = false;
+        let step_can_keep_dspark =
+            has_dspark && prefill_tokens < 2048 && (0..ranks).all(|rk| rank_used[rk] <= 1024);
+        for d in &ordered_decode {
+            let owner = d.seq_slot % ranks;
+            if total_tokens + 1 > dp_max_global_b || rank_used[owner] + 1 > local_scratch_cap {
+                continue;
+            }
+            if has_dspark && d.dspark_synced {
+                if !step_can_keep_dspark || total_tokens + 1 >= 2048 || rank_used[owner] + 1 > 1024
+                {
+                    continue;
+                }
+                has_synced_dspark_rider = true;
+            } else if has_synced_dspark_rider
+                && (total_tokens + 1 >= 2048 || rank_used[owner] + 1 > 1024)
+            {
+                continue;
+            }
+            let row = total_tokens;
+            rank_used[owner] += 1;
+            total_tokens += 1;
+            piggyback_decode_indices.push(d.active_idx);
+            emit_rows.push(row);
+            emit_targets.push((d.active_idx, true));
+        }
+    }
+
+    let max_local_tokens = rank_used[..ranks].iter().copied().max().unwrap_or(0);
+    SarathiBatchPlan {
+        prefill_chunks,
+        piggyback_decode_indices,
+        prefill_tokens,
+        total_tokens,
+        emit_rows,
+        emit_targets,
+        max_local_tokens,
+    }
 }
 
 /// Per-sequence snapshot used to partition a decode batch into unconstrained speculative
@@ -380,7 +810,13 @@ struct DecodeCandidate {
     active_idx: usize,
     seq_slot: usize,
     constraint_mode: DecodeConstraintMode,
+    /// True when `max_emit >= 2` and position has room for full speculative drafting.
     bounds_ok: bool,
+    /// True when `max_emit == 1` and position still satisfies draft/verify context bounds
+    /// (`pos > 0 && pos + 6 < GB300_ACTUAL_MAX_CONTEXT_TOKENS`), allowing a finishing stream
+    /// to ride inside a batched speculative verify pass with `max_extra = 0` (`vlen = 1`) at
+    /// zero extra weight read instead of knocking peers out of DSpark.
+    can_ride_vlen1: bool,
     dspark_sync: DsparkAvailability,
     pld_state: PldDecodeState,
 }
@@ -394,14 +830,16 @@ enum UnconstrainedSpecMode {
     Batched,
 }
 
-/// Partitioned decode-step execution plan enabling per-stream `llguidance` + DSpark/PLD coexistence.
+/// Partitioned decode-step execution plan enabling per-stream `llguidance` + DSpark/PLD coexistence
+/// and eliminating all-or-nothing continuous-batching cliffs on stream retirement or unsynced slots.
 ///
-/// When a decode step mixes constrained and unconstrained streams:
-/// - If the unconstrained subset is eligible for DSpark/PLD (`B=1` or `B=2..=8`), unconstrained
-///   peers run DSpark/PLD at full speed and constrained peer(s) run exact `llguidance`-masked
-///   batched decode in the same scheduler turn (zero starvation).
-/// - If the unconstrained subset is NOT eligible for DSpark/PLD, all streams remain in a single
-///   combined masked/unmasked batched decode pass to avoid paying two weight reads for no gain.
+/// When a decode step mixes constrained, unsynced, finishing, and active DSpark-ready streams:
+/// - Finishing synced streams (`max_emit == 1`, `can_ride_vlen1 == true`) ride inside the batched
+///   speculative verify pass at `vlen = 1` (`max_extra = 0`) with zero extra weight read.
+/// - Unsynced, context-boundary, constrained, or `B > 8` stochastic outlier streams partition into
+///   `plain_slots` and run exact plain/masked decode in the same turn (zero starvation) while all
+///   eligible peers keep running batched DSpark/PLD at full speed.
+/// - If no speculative subset is eligible, all streams coalesce into a single combined plain pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DecodeBatchPlan {
     /// Unconstrained active indices to run through DSpark/PLD first (empty if none eligible).
@@ -413,52 +851,129 @@ struct DecodeBatchPlan {
     plain_slots: Vec<usize>,
 }
 
+#[cfg(test)]
 fn plan_decode_batch(
     candidates: &[DecodeCandidate],
     scratch_max_batch: usize,
     dspark_loaded: DsparkAvailability,
 ) -> DecodeBatchPlan {
+    plan_decode_batch_with_prob_cap(
+        candidates,
+        scratch_max_batch,
+        dspark_loaded,
+        crate::model::DSPARK_MAX_PROB_BATCH_STREAMS,
+    )
+}
+
+fn plan_decode_batch_with_prob_cap(
+    candidates: &[DecodeCandidate],
+    scratch_max_batch: usize,
+    dspark_loaded: DsparkAvailability,
+    prob_dspark_max_streams: usize,
+) -> DecodeBatchPlan {
     let mut unconstrained: Vec<&DecodeCandidate> = Vec::with_capacity(candidates.len());
-    let mut constrained: Vec<&DecodeCandidate> = Vec::new();
     for c in candidates {
-        match c.constraint_mode {
-            DecodeConstraintMode::Constrained => constrained.push(c),
-            DecodeConstraintMode::Unconstrained => unconstrained.push(c),
+        if c.constraint_mode == DecodeConstraintMode::Unconstrained {
+            unconstrained.push(c);
         }
     }
     let has_dspark = dspark_loaded == DsparkAvailability::Ready;
 
-    let spec_mode = match unconstrained.len() {
-        1 if scratch_max_batch >= 6 => {
-            let u = unconstrained[0];
-            let synced = has_dspark && u.dspark_sync == DsparkAvailability::Ready;
-            let has_pld = u.pld_state == PldDecodeState::GreedyMatch;
-            (u.bounds_ok && (synced || has_pld)).then_some(UnconstrainedSpecMode::SingleStream)
-        }
-        2..=crate::model::DSPARK_MAX_BATCH_STREAMS if scratch_max_batch >= 16 => {
-            let all_bounds_ok = unconstrained.iter().all(|u| u.bounds_ok);
-            let all_dspark_synced = has_dspark
-                && unconstrained
+    // 1. Try DSpark speculative path over synced, context-safe unconstrained streams.
+    //    Finishing synced streams (`can_ride_vlen1`) ride at `vlen = 1` alongside active peers;
+    //    unsynced / boundary / `top_p < 1` (>8) / `> prob_dspark_max_streams` stochastic outliers
+    //    partition cleanly to `plain_slots`.
+    let mut selected: Option<(UnconstrainedSpecMode, Vec<&DecodeCandidate>)> = None;
+    if has_dspark {
+        let dspark_raw: Vec<&DecodeCandidate> = unconstrained
+            .iter()
+            .copied()
+            .filter(|u| u.dspark_sync == DsparkAvailability::Ready && (u.bounds_ok || u.can_ride_vlen1))
+            .collect();
+        let after_top_p: Vec<&DecodeCandidate> =
+            if dspark_raw.len() > crate::model::DSPARK_MAX_PROB_BATCH_STREAMS {
+                dspark_raw
                     .iter()
-                    .all(|u| u.dspark_sync == DsparkAvailability::Ready);
-            let all_greedy = unconstrained
+                    .copied()
+                    .filter(|u| u.pld_state != PldDecodeState::NonGreedyTopP)
+                    .collect()
+            } else {
+                dspark_raw
+            };
+        let eff_prob_cap = prob_dspark_max_streams.max(crate::model::DSPARK_MAX_PROB_BATCH_STREAMS);
+        let dspark_group: Vec<&DecodeCandidate> = if after_top_p.len() > eff_prob_cap {
+            after_top_p
                 .iter()
-                .all(|u| u.pld_state != PldDecodeState::NonGreedy);
-            let any_pld = all_greedy
-                && unconstrained
-                    .iter()
-                    .any(|u| u.pld_state == PldDecodeState::GreedyMatch);
-            (all_bounds_ok && (all_dspark_synced || any_pld))
-                .then_some(UnconstrainedSpecMode::Batched)
+                .copied()
+                .filter(|u| {
+                    !matches!(
+                        u.pld_state,
+                        PldDecodeState::NonGreedy | PldDecodeState::NonGreedyTopP
+                    )
+                })
+                .collect()
+        } else {
+            after_top_p
+        };
+        let has_active_drafter = dspark_group.iter().any(|u| u.bounds_ok);
+        if has_active_drafter {
+            let mode = match dspark_group.len() {
+                1 if scratch_max_batch >= 6 => Some(UnconstrainedSpecMode::SingleStream),
+                2..=crate::model::DSPARK_MAX_BATCH_STREAMS if scratch_max_batch >= 16 => {
+                    Some(UnconstrainedSpecMode::Batched)
+                }
+                _ => None,
+            };
+            if let Some(m) = mode {
+                selected = Some((m, dspark_group));
+            }
         }
-        _ => None,
-    };
+    }
 
-    if let Some(mode) = spec_mode {
+    // 2. Fall back to CPU suffix PLD over greedy unconstrained streams when DSpark is not selected.
+    if selected.is_none() {
+        let pld_group: Vec<&DecodeCandidate> = unconstrained
+            .iter()
+            .copied()
+            .filter(|u| {
+                !matches!(
+                    u.pld_state,
+                    PldDecodeState::NonGreedy | PldDecodeState::NonGreedyTopP
+                ) && (u.bounds_ok || u.can_ride_vlen1)
+            })
+            .collect();
+        let has_pld_drafter = pld_group
+            .iter()
+            .any(|u| u.bounds_ok && u.pld_state == PldDecodeState::GreedyMatch);
+        if has_pld_drafter {
+            let mode = match pld_group.len() {
+                1 if scratch_max_batch >= 6 => Some(UnconstrainedSpecMode::SingleStream),
+                2..=crate::model::DSPARK_MAX_BATCH_STREAMS if scratch_max_batch >= 16 => {
+                    Some(UnconstrainedSpecMode::Batched)
+                }
+                _ => None,
+            };
+            if let Some(m) = mode {
+                selected = Some((m, pld_group));
+            }
+        }
+    }
+
+    if let Some((mode, spec_group)) = selected {
+        let mut plain_slots =
+            Vec::with_capacity(candidates.len().saturating_sub(spec_group.len()));
+        let mut si = 0usize;
+        for c in candidates {
+            if si < spec_group.len() && spec_group[si].active_idx == c.active_idx {
+                si += 1;
+            } else {
+                plain_slots.push(c.seq_slot);
+            }
+        }
         DecodeBatchPlan {
-            speculative_indices: unconstrained.iter().map(|u| u.active_idx).collect(),
+            speculative_indices: spec_group.iter().map(|u| u.active_idx).collect(),
             speculative_mode: Some(mode),
-            plain_slots: constrained.iter().map(|c| c.seq_slot).collect(),
+            plain_slots,
         }
     } else {
         DecodeBatchPlan {
@@ -901,6 +1416,7 @@ impl EngineHandle {
                 let mut active: Vec<ActiveSeq> = Vec::with_capacity(max_batch);
                 let mut free_slots: VecDeque<usize> = (0..max_batch).collect();
                 let mut slot_kv_dirty: Vec<bool> = vec![false; max_batch];
+                let mut slot_gpu_dec_min_win_pos: Vec<usize> = vec![0; max_batch];
                 let mut reserved_decode_blocks: usize = 0;
                 let mut step_arena = BumpArena::new(4 * 1024 * 1024);
                 let mut slot_dspark_win = vec![DsparkSlotWindowState::new(); max_batch];
@@ -1021,6 +1537,12 @@ impl EngineHandle {
                     if let Some(ref mut r) = runner {
                         for &slot in &free_slots {
                             if slot_kv_dirty[slot] {
+                                let _ = sync_slot_dec_min_win_pos(
+                                    r,
+                                    &mut slot_gpu_dec_min_win_pos,
+                                    slot,
+                                    0,
+                                );
                                 r.release_idle_slot_kv_if_held(slot);
                                 slot_kv_dirty[slot] = false;
                             }
@@ -1037,6 +1559,9 @@ impl EngineHandle {
                     );
 
                     if active.is_empty() {
+                        if !deferred_sends.is_empty() {
+                            flush_deferred_sends(&mut deferred_sends, &metrics_thread);
+                        }
                         if let Some(ref mut r) = runner {
                             let _ = r.poll_pending_prefix_save();
                         }
@@ -1065,6 +1590,12 @@ impl EngineHandle {
                                 for &i in &newly_admitted {
                                     active[i].last_prefix_check_snaps = snaps;
                                     let slot = active[i].seq_slot;
+                                    let _ = sync_slot_dec_min_win_pos(
+                                        r,
+                                        &mut slot_gpu_dec_min_win_pos,
+                                        slot,
+                                        0,
+                                    );
                                     slot_dspark_win[slot].reset();
                                     slot_dspark_steps[slot] = 0;
                                     slot_dspark_accepted[slot] = 0;
@@ -1252,9 +1783,12 @@ impl EngineHandle {
                                 // and KvPark persistence!
                                 if r.dp_attn_enabled() && r.dp_world_size() > 1 && !has_peer_shared {
                                     let ep_n = r.dp_world_size().max(1);
-                                    let local_cap = r
-                                        .local_max_batch()
-                                        .min(r.scratch_max_batch() / ep_n);
+                                    let (dp_global_cap, local_cap) = effective_dp_prefill_caps(
+                                        r.dp_max_global_b(),
+                                        r.max_local_prefill_chunk(),
+                                        ep_n,
+                                        dp_prefill_max_b(),
+                                    );
                                     let yoco_candidates: Vec<usize> = active
                                         .iter()
                                         .enumerate()
@@ -1276,16 +1810,13 @@ impl EngineHandle {
                                         rank_seqs[active[idx].seq_slot % ep_n] += 1;
                                     }
                                     let distinct_ranks = (0..ep_n).filter(|&rk| rank_seqs[rk] > 0).count();
-                                    if distinct_ranks >= 2 {
-                                        // Wave 23A / 28A: 2-Wave Sequential-Chunk YOCO (`fair_k <= 256`,
-                                        // `b_global = 4096` at `local_cap = 1024`, up to `8192` at `local_cap = 2048`
-                                        // across 32 concurrent long prompts = 8 seqs/GPU × 256):
-                                        // When all ranks are active and 100% GDDR7 (`loaded_uva_experts == 0`), pack
-                                        // up to 256 tok/seq (multiple of 4) emitted as Wave 0 (first half <= 128) then
-                                        // Wave 1 (second half <= 128). `dp_use_attn_ag_overlap` executes Wave 0's full
-                                        // attention+KV scatter before Wave 1 touches `window_kv` (100% causal inside
-                                        // `WINDOW_RING_CAP = 256`), then sends ALL tokens through ONE 1.0x-weight
-                                        // SM120 MoE pass + 4-slice W2||Q8-RS + CUDA Graph (4.0x fewer MoE weight reads!).
+                                    if distinct_ranks >= 2 && local_cap >= 4 {
+                                        // Wave 23A / 28A / 35B: 2-Wave Sequential-Chunk YOCO scaled up to
+                                        // `dp_max_global_b().min(SAGE_DP_PREFILL_MAX_B)` (default `8192`,
+                                        // ready for `16384`) while strictly respecting per-GPU local scratch
+                                        // capacity `max_local_prefill_chunk()`. Each sequence packs up to 256
+                                        // tok/step (`half <= 128` inside `WINDOW_RING_CAP = 256`) through ONE
+                                        // 1.0x-weight SM120 MoE pass + 4-slice W2||Q8-RS + CUDA Graph!
                                         let yoco_2wave_env = {
                                             static Y2W: std::sync::OnceLock<bool> =
                                                 std::sync::OnceLock::new();
@@ -1295,7 +1826,8 @@ impl EngineHandle {
                                             })
                                         };
                                         let can_2wave = yoco_2wave_env
-                                            && local_cap >= 1024
+                                            && local_cap >= 256
+                                            && dp_global_cap >= 1024
                                             && distinct_ranks == ep_n
                                             && r.loaded_uva_experts() == 0
                                             && ds41::HIDDEN_SIZE == 5120
@@ -1487,103 +2019,195 @@ impl EngineHandle {
                                 }
 
                                 let max_pack_rem = if r.dp_attn_enabled() { 512 } else { 64 };
+                                // Wave 35A + 35B + 35C: Per-slot GPU `d_slot_dec_min_win_pos` masking
+                                // makes `yoco_dec_min_win_pos > 0` 256-tok YOCO decoder tails 100% lossless
+                                // inside packed 4-GPU DP prefill and Sarathi-Serve mixed prefill+decode!
                                 if !has_peer_shared
-                                    && p_rem <= max_pack_rem
-                                    && active[p_idx].yoco_dec_min_win_pos == 0
-                                    && active[p_idx].cache_slide_jump.is_none()
+                                    && is_dp_pack_prefill_eligible(
+                                        active[p_idx].req.prompt_tokens.len(),
+                                        active[p_idx].prefill_idx,
+                                        max_pack_rem,
+                                        active[p_idx].cache_slide_jump.is_some(),
+                                        !active[p_idx].req.images.is_empty()
+                                            || !active[p_idx].encoded_images.is_empty(),
+                                    )
                                 {
                                     let max_pack = r.scratch_max_batch();
                                     let pack_indices: Vec<usize> = active
                                         .iter()
                                         .enumerate()
                                         .filter(|(_, s)| {
-                                            let pl = s.req.prompt_tokens.len();
-                                            let rlen = pl.saturating_sub(s.prefill_idx);
-                                            rlen > 0
-                                                && rlen <= max_pack_rem
-                                                && s.yoco_dec_min_win_pos == 0
-                                                && s.cache_slide_jump.is_none()
-                                                && s.req.images.is_empty()
-                                                && s.encoded_images.is_empty()
+                                            is_dp_pack_prefill_eligible(
+                                                s.req.prompt_tokens.len(),
+                                                s.prefill_idx,
+                                                max_pack_rem,
+                                                s.cache_slide_jump.is_some(),
+                                                !s.req.images.is_empty()
+                                                    || !s.encoded_images.is_empty(),
+                                            )
                                         })
                                         .map(|(i, _)| i)
                                         .take(max_pack)
                                         .collect();
 
-                                    // Fast multi-token chunked prefill path (DP=N): pack multiple contiguous
-                                    // tokens per sequence (`cur .. cur + take`, stopping before `plen - 1`)
-                                    // to saturate all `N` GPUs at `local_max_batch` tokens/GPU with zero LM head!
-                                    let multi_tok_candidates: Vec<usize> = if r.dp_attn_enabled() {
-                                        pack_indices
-                                            .iter()
-                                            .copied()
-                                            .filter(|&idx| {
-                                                active[idx].req.prompt_tokens.len().saturating_sub(active[idx].prefill_idx) > 1
-                                            })
-                                            .collect()
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    if !multi_tok_candidates.is_empty()
-                                        && (multi_tok_candidates.len() >= 2
-                                            || active[multi_tok_candidates[0]]
-                                                .req
-                                                .prompt_tokens
-                                                .len()
-                                                .saturating_sub(active[multi_tok_candidates[0]].prefill_idx)
-                                                <= 64)
-                                    {
+                                    // Fast multi-token chunked prefill + YOCO tail packing + Sarathi-Serve
+                                    // Decode MoE Piggybacking (DP=N, full 40-layer step ONLY):
+                                    // Packs contiguous prefill / YOCO tail tokens across all `N` GPUs AND
+                                    // appends eligible active decode tokens to share ONE 70 GB MoE weight sweep!
+                                    if r.dp_attn_enabled() && !pack_indices.is_empty() {
                                         let ep_n = r.dp_world_size().max(1);
-                                        let local_cap = r
-                                            .local_max_batch()
-                                            .min(r.scratch_max_batch() / ep_n);
-                                        let mut rank_seqs = [0usize; 16];
-                                        for &idx in &multi_tok_candidates {
-                                            let owner = active[idx].seq_slot % ep_n;
-                                            rank_seqs[owner] += 1;
-                                        }
-                                        let mut rank_used = [0usize; 16];
-                                        let mut chunk_plan: Vec<(usize, usize)> = Vec::with_capacity(multi_tok_candidates.len());
-                                        let mut total_toks = 0usize;
-                                        for &idx in &multi_tok_candidates {
-                                            let s = &active[idx];
-                                            let owner = s.seq_slot % ep_n;
-                                            let rem_cap = local_cap.saturating_sub(rank_used[owner]);
-                                            if rem_cap == 0 {
-                                                continue;
-                                            }
-                                            let cur = s.prefill_idx;
-                                            let plen = s.req.prompt_tokens.len();
-                                            let non_final_rem = plen.saturating_sub(cur + 1);
-                                            if non_final_rem == 0 {
-                                                continue;
-                                            }
-                                            let fair_k = (local_cap / rank_seqs[owner].max(1)).clamp(1, 64);
-                                            let next_128 = ((cur / 128) + 1) * 128;
-                                            let to_128 = next_128.saturating_sub(cur).max(1);
-                                            let take = non_final_rem.min(fair_k).min(to_128).min(rem_cap);
-                                            if take > 0 {
-                                                rank_used[owner] += take;
-                                                total_toks += take;
-                                                chunk_plan.push((idx, take));
-                                            }
-                                        }
-                                        if total_toks >= 2
-                                            && (chunk_plan.iter().any(|&(_, t)| t > 1) || chunk_plan.len() >= 4)
+                                        let dp_max_b = r.dp_max_global_b();
+                                        let (raw_prefill_global_cap, _) = effective_dp_prefill_caps(
+                                            dp_max_b,
+                                            r.max_local_prefill_chunk(),
+                                            ep_n,
+                                            dp_prefill_max_b(),
+                                        );
+                                        // Keep 40-layer DSpark-eligible packed prefills (`<= 1024`
+                                        // seqs) strictly below the `b_global >= 2048` DBO threshold
+                                        // so Layer 39 always overlaps `dspark_seed_kv` on `aux_stream`!
+                                        // (21-layer YOCO `encoder_only` cold prefill stays at full 8,192.)
+                                        let prefill_global_cap = if r.has_dspark()
+                                            && pack_indices.len() <= 1024
+                                        {
+                                            raw_prefill_global_cap.min(2_040)
+                                        } else {
+                                            raw_prefill_global_cap
+                                        };
+                                        let local_scratch_cap = r.max_local_prefill_chunk();
+                                        let total_pack_rem_tokens: usize = pack_indices
+                                            .iter()
+                                            .map(|&idx| {
+                                                active[idx]
+                                                    .req
+                                                    .prompt_tokens
+                                                    .len()
+                                                    .saturating_sub(active[idx].prefill_idx)
+                                            })
+                                            .sum();
+                                        // Activate Sarathi decode piggybacking for true heavy
+                                        // chunked prefills (`>= 512` tokens, `<= 64` prefill seqs)
+                                        // so tiny burst arrivals drain directly into cached CUDA graphs.
+                                        let sarathi_on = sarathi_piggyback_enabled()
+                                            && total_pack_rem_tokens >= 512
+                                            && pack_indices.len() <= 64;
+                                        let prefill_cands: Vec<SarathiPrefillCand> = pack_indices
+                                            .iter()
+                                            .map(|&idx| {
+                                                let s = &active[idx];
+                                                SarathiPrefillCand {
+                                                    active_idx: idx,
+                                                    seq_slot: s.seq_slot,
+                                                    prefill_idx: s.prefill_idx,
+                                                    prompt_len: s.req.prompt_tokens.len(),
+                                                    has_logit_constraint: s.has_logit_constraint(),
+                                                    prefix_group_id: r
+                                                        .slot_prefix_group_id(s.seq_slot),
+                                                }
+                                            })
+                                            .collect();
+                                        let decode_cands: Vec<SarathiDecodeCand> =
+                                            if sarathi_on && has_decode {
+                                                active
+                                                    .iter()
+                                                    .enumerate()
+                                                    .filter(|(_, s)| {
+                                                        is_sarathi_decode_piggyback_eligible(s)
+                                                    })
+                                                    .map(|(idx, s)| SarathiDecodeCand {
+                                                        active_idx: idx,
+                                                        seq_slot: s.seq_slot,
+                                                        dspark_synced: slot_dspark_win[s.seq_slot]
+                                                            .is_decode_ready(s.pos),
+                                                        prefix_group_id: r
+                                                            .slot_prefix_group_id(s.seq_slot),
+                                                    })
+                                                    .collect()
+                                            } else {
+                                                Vec::new()
+                                            };
+                                        let plan = plan_sarathi_piggyback_batch(
+                                            &prefill_cands,
+                                            &decode_cands,
+                                            ep_n,
+                                            dp_max_b,
+                                            prefill_global_cap,
+                                            local_scratch_cap,
+                                            r.has_dspark(),
+                                            sarathi_on,
+                                        );
+                                        let has_piggyback =
+                                            !plan.piggyback_decode_indices.is_empty();
+                                        let standalone_pack_ok = plan.prefill_tokens >= 2
+                                            && (plan.prefill_chunks.len() >= 2
+                                                || plan
+                                                    .prefill_chunks
+                                                    .first()
+                                                    .is_some_and(|c| {
+                                                        active[c.active_idx]
+                                                            .req
+                                                            .prompt_tokens
+                                                            .len()
+                                                            .saturating_sub(
+                                                                active[c.active_idx].prefill_idx,
+                                                            )
+                                                            <= 64
+                                                    }))
+                                            && (plan.prefill_chunks.iter().any(|c| c.take > 1)
+                                                || plan.prefill_chunks.len() >= 4);
+                                        if plan.prefill_tokens > 0
+                                            && (has_piggyback || standalone_pack_ok)
                                         {
                                             if !deferred_sends.is_empty() {
-                                                flush_deferred_sends(&mut deferred_sends, &metrics_thread);
+                                                flush_deferred_sends(
+                                                    &mut deferred_sends,
+                                                    &metrics_thread,
+                                                );
                                             }
-                                            let mut batch_tids = Vec::with_capacity(total_toks);
-                                            let mut batch_pos = Vec::with_capacity(total_toks);
-                                            let mut batch_slots = Vec::with_capacity(total_toks);
-                                            let mut batch_hist = Vec::with_capacity(total_toks);
-                                            let mut end_hists: Vec<[i64; 3]> = Vec::with_capacity(chunk_plan.len());
-                                            for &(idx, take) in &chunk_plan {
-                                                let s = &active[idx];
+                                            // Sync per-slot GPU `d_slot_dec_min_win_pos` before the
+                                            // step: YOCO tail slots carry their mask, decode slots = 0!
+                                            let mut mask_sync_err: Option<anyhow::Error> = None;
+                                            for c in &plan.prefill_chunks {
+                                                let s = &active[c.active_idx];
+                                                if let Err(e) = sync_slot_dec_min_win_pos(
+                                                    r,
+                                                    &mut slot_gpu_dec_min_win_pos,
+                                                    s.seq_slot,
+                                                    s.yoco_dec_min_win_pos,
+                                                ) {
+                                                    mask_sync_err = Some(e);
+                                                    break;
+                                                }
+                                            }
+                                            if mask_sync_err.is_none() {
+                                                for &d_idx in &plan.piggyback_decode_indices {
+                                                    let slot = active[d_idx].seq_slot;
+                                                    if let Err(e) = sync_slot_dec_min_win_pos(
+                                                        r,
+                                                        &mut slot_gpu_dec_min_win_pos,
+                                                        slot,
+                                                        0,
+                                                    ) {
+                                                        mask_sync_err = Some(e);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            let mut batch_tids =
+                                                Vec::with_capacity(plan.total_tokens);
+                                            let mut batch_pos =
+                                                Vec::with_capacity(plan.total_tokens);
+                                            let mut batch_slots =
+                                                Vec::with_capacity(plan.total_tokens);
+                                            let mut batch_hist =
+                                                Vec::with_capacity(plan.total_tokens);
+                                            let mut end_hists: Vec<[i64; 3]> =
+                                                Vec::with_capacity(plan.prefill_chunks.len());
+                                            for c in &plan.prefill_chunks {
+                                                let s = &active[c.active_idx];
                                                 let cur = s.prefill_idx;
                                                 let mut h = s.engram_hist;
-                                                for k in 0..take {
+                                                for k in 0..c.take {
                                                     let tok = s.req.prompt_tokens[cur + k];
                                                     batch_tids.push(tok);
                                                     batch_pos.push(count_i32(cur + k));
@@ -1596,46 +2220,97 @@ impl EngineHandle {
                                                 }
                                                 end_hists.push(h);
                                             }
-                                            match r.forward_real_prefill_step(
-                                                &batch_tids,
-                                                &batch_pos,
-                                                &batch_slots,
-                                                &batch_hist,
-                                            ) {
-                                                Ok(()) => {
-                                                    // When DP=N packed prefill has `<= 384` local tokens per rank,
-                                                    // Layer 39 seeds `dspark_window_kv` on `aux_stream` for all tokens!
-                                                    let ep_n = r.ep_size.max(1);
-                                                    let mut per_rank_toks = [0usize; 16];
-                                                    for &(idx, take) in &chunk_plan {
-                                                        let owner = active[idx].seq_slot % ep_n;
-                                                        if owner < 16 {
-                                                            per_rank_toks[owner] += take;
-                                                        }
+                                            for &d_idx in &plan.piggyback_decode_indices {
+                                                let s = &active[d_idx];
+                                                batch_tids.push(s.last_token);
+                                                batch_pos.push(count_i32(s.pos));
+                                                batch_slots.push(count_i32(s.seq_slot));
+                                                batch_hist.push(s.engram_hist);
+                                            }
+                                            let step_res: Result<Option<Vec<u32>>> =
+                                                if let Some(e) = mask_sync_err {
+                                                    Err(e)
+                                                } else if plan.emit_rows.is_empty() {
+                                                    r.forward_real_prefill_step(
+                                                        &batch_tids,
+                                                        &batch_pos,
+                                                        &batch_slots,
+                                                        &batch_hist,
+                                                    )
+                                                    .map(|()| None)
+                                                } else {
+                                                    let mut emit_temps =
+                                                        Vec::with_capacity(plan.emit_rows.len());
+                                                    let mut emit_top_ps =
+                                                        Vec::with_capacity(plan.emit_rows.len());
+                                                    let mut emit_rng_seeds =
+                                                        Vec::with_capacity(plan.emit_rows.len());
+                                                    for &(a_idx, _) in &plan.emit_targets {
+                                                        let seq = &mut active[a_idx];
+                                                        emit_temps.push(seq.req.temperature);
+                                                        emit_top_ps.push(seq.req.top_p);
+                                                        emit_rng_seeds.push(next_step_rng_seed(
+                                                            &mut seq.rng_state,
+                                                        ));
                                                     }
-                                                    let max_local_toks = per_rank_toks[..ep_n.min(16)]
-                                                        .iter()
-                                                        .copied()
-                                                        .max()
-                                                        .unwrap_or(0);
-                                                    let seeded_this_chunk = r.has_dspark()
+                                                    r.forward_dp_step_skip_lm_head_and_sample_rows(
+                                                        &batch_tids,
+                                                        &batch_pos,
+                                                        &batch_slots,
+                                                        &plan.emit_rows,
+                                                        &emit_temps,
+                                                        &emit_top_ps,
+                                                        &emit_rng_seeds,
+                                                    )
+                                                    .map(Some)
+                                                };
+                                            match step_res {
+                                                Ok(emitted_opt) => {
+                                                    // Layer 39 overlaps `dspark_seed_kv` on `aux_stream`
+                                                    // when DBO is not triggered (`total_tokens < 2048`)
+                                                    // and per-rank local tokens <= 1024.
+                                                    let seeded_this_step = r.has_dspark()
                                                         && r.dp_attn_enabled()
+                                                        && plan.total_tokens < 2048
                                                         && crate::model::batch_size_overlaps_dspark_seed(
-                                                            max_local_toks,
+                                                            plan.max_local_tokens,
                                                         );
-                                                    for (pi, &(idx, take)) in chunk_plan.iter().enumerate() {
-                                                        let seq = &mut active[idx];
+                                                    for (pi, c) in
+                                                        plan.prefill_chunks.iter().enumerate()
+                                                    {
+                                                        let seq = &mut active[c.active_idx];
                                                         let slot_u = seq.seq_slot;
-                                                        let new_pos = seq.prefill_idx + take;
+                                                        let new_pos = seq.prefill_idx + c.take;
                                                         let plen = seq.req.prompt_tokens.len();
                                                         seq.prefill_idx = new_pos;
                                                         seq.pos = new_pos;
                                                         seq.engram_hist = end_hists[pi];
-                                                        let seeded_tail = if seeded_this_chunk { take } else { 0 };
-                                                        slot_dspark_win[slot_u].on_prefill_chunk(take, seeded_tail);
-                                                        if new_pos.is_multiple_of(128) && new_pos < plen {
-                                                            let capture_mtp = slot_dspark_win[slot_u]
-                                                                .can_capture_window_block(new_pos);
+                                                        let seeded_tail =
+                                                            if seeded_this_step { c.take } else { 0 };
+                                                        slot_dspark_win[slot_u]
+                                                            .on_prefill_chunk(c.take, seeded_tail);
+                                                        if should_clear_yoco_dec_min_win_pos(
+                                                            seq.yoco_dec_min_win_pos,
+                                                            new_pos,
+                                                            plen,
+                                                        ) {
+                                                            seq.yoco_dec_min_win_pos = 0;
+                                                            let _ = sync_slot_dec_min_win_pos(
+                                                                r,
+                                                                &mut slot_gpu_dec_min_win_pos,
+                                                                slot_u,
+                                                                0,
+                                                            );
+                                                        }
+                                                        if !c.finishes_prefill
+                                                            && new_pos.is_multiple_of(128)
+                                                            && new_pos < plen
+                                                        {
+                                                            let capture_mtp =
+                                                                slot_dspark_win[slot_u]
+                                                                    .can_capture_window_block(
+                                                                        new_pos,
+                                                                    );
                                                             let _ = r.capture_prefill_window_block(
                                                                 slot_u,
                                                                 new_pos,
@@ -1643,24 +2318,81 @@ impl EngineHandle {
                                                             );
                                                         }
                                                     }
+                                                    let decode_dspark_avail = if seeded_this_step {
+                                                        DsparkAvailability::Ready
+                                                    } else {
+                                                        DsparkAvailability::Unavailable
+                                                    };
+                                                    for &d_idx in &plan.piggyback_decode_indices {
+                                                        let consumed_tok = active[d_idx].last_token;
+                                                        let cid = engram_hasher_for_thread
+                                                            .as_deref()
+                                                            .map_or(pad_cid, |eh| {
+                                                                eh.compress_id(consumed_tok)
+                                                            });
+                                                        let seq = &mut active[d_idx];
+                                                        let slot_u = seq.seq_slot;
+                                                        seq.engram_hist[0] = seq.engram_hist[1];
+                                                        seq.engram_hist[1] = seq.engram_hist[2];
+                                                        seq.engram_hist[2] = cid;
+                                                        seq.pos += 1;
+                                                        slot_dspark_win[slot_u].on_decode_step(
+                                                            plan.max_local_tokens,
+                                                            1,
+                                                            decode_dspark_avail,
+                                                        );
+                                                    }
+                                                    if let Some(toks) = emitted_opt {
+                                                        let emit_active_indices: Vec<usize> = plan
+                                                            .emit_targets
+                                                            .iter()
+                                                            .map(|&(a_idx, _)| a_idx)
+                                                            .collect();
+                                                        for ei in descending_active_retire_order(
+                                                            &emit_active_indices,
+                                                        ) {
+                                                            let a_idx = emit_active_indices[ei];
+                                                            let pred_tok = toks[ei];
+                                                            emit_gb300_tokens_and_retire(
+                                                                &mut active,
+                                                                a_idx,
+                                                                &[pred_tok],
+                                                                &mut kv,
+                                                                &mut free_slots,
+                                                                &mut reserved_decode_blocks,
+                                                                &slot_dspark_steps,
+                                                                &slot_dspark_accepted,
+                                                                &slot_dspark_us,
+                                                                &stats_tx_thread,
+                                                                &metrics_thread,
+                                                            );
+                                                        }
+                                                    }
                                                     let _ = r.poll_pending_prefix_save();
                                                 }
                                                 Err(e) => {
                                                     let msg = format!("{e:#}");
-                                                    error!(error = %msg, "GPU chunked multi-token prefill step failed");
+                                                    error!(
+                                                        error = %msg,
+                                                        "GPU chunked multi-token / Sarathi prefill step failed"
+                                                    );
                                                     for seq in active.drain(..) {
                                                         kv.release_blocks(&seq.kv_blocks);
-                                                        reserved_decode_blocks = reserved_decode_blocks
-                                                            .saturating_sub(seq.reserved_decode_blocks);
+                                                        reserved_decode_blocks =
+                                                            reserved_decode_blocks.saturating_sub(
+                                                                seq.reserved_decode_blocks,
+                                                            );
                                                         free_slots.push_back(seq.seq_slot);
-                                                        let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                                                        let _ = seq
+                                                            .tx
+                                                            .send(StreamEvent::Error(msg.clone()));
                                                     }
                                                 }
                                             }
                                             lane_state = lane::record_elapsed_with_tokens(
                                                 lane_state,
                                                 total_u64(lane_t0.elapsed().as_micros()),
-                                                total_toks,
+                                                plan.prefill_tokens,
                                             );
                                             continue;
                                         }
@@ -1674,6 +2406,28 @@ impl EngineHandle {
                                             flush_deferred_sends(&mut deferred_sends, &metrics_thread);
                                         }
                                         let nb = pack_indices.len();
+                                        let ordered_pack: Vec<usize> = if r.dp_attn_enabled() {
+                                            let order = prefix_group_sort_order(nb, |i| {
+                                                let slot = active[pack_indices[i]].seq_slot;
+                                                (r.slot_prefix_group_id(slot), slot)
+                                            });
+                                            order.into_iter().map(|i| pack_indices[i]).collect()
+                                        } else {
+                                            pack_indices
+                                        };
+                                        let mut mask_sync_err: Option<anyhow::Error> = None;
+                                        for &idx in &ordered_pack {
+                                            let s = &active[idx];
+                                            if let Err(e) = sync_slot_dec_min_win_pos(
+                                                r,
+                                                &mut slot_gpu_dec_min_win_pos,
+                                                s.seq_slot,
+                                                s.yoco_dec_min_win_pos,
+                                            ) {
+                                                mask_sync_err = Some(e);
+                                                break;
+                                            }
+                                        }
                                         let mut any_final = false;
                                         let mut batch_tids = Vec::with_capacity(nb);
                                         let mut batch_pos = Vec::with_capacity(nb);
@@ -1682,7 +2436,7 @@ impl EngineHandle {
                                         let mut batch_temps = Vec::with_capacity(nb);
                                         let mut batch_top_ps = Vec::with_capacity(nb);
                                         let mut batch_rngs = Vec::with_capacity(nb);
-                                        for &idx in &pack_indices {
+                                        for &idx in &ordered_pack {
                                             let cur = active[idx].prefill_idx;
                                             let plen = active[idx].req.prompt_tokens.len();
                                             let is_fin = cur + 1 >= plen;
@@ -1700,9 +2454,12 @@ impl EngineHandle {
                                             batch_rngs.push(s.rng_state);
                                         }
                                         let use_full_step = any_final || (nb <= 16 && r.has_dspark());
-                                        let pack_res: anyhow::Result<Option<Vec<u32>>> = if use_full_step {
+                                        let pack_res: anyhow::Result<Option<Vec<u32>>> =
+                                            if let Some(e) = mask_sync_err {
+                                                Err(e)
+                                            } else if use_full_step {
                                             let mut owned_masks: Vec<Option<Vec<u32>>> = Vec::with_capacity(nb);
-                                            for &idx in &pack_indices {
+                                            for &idx in &ordered_pack {
                                                 let cur = active[idx].prefill_idx;
                                                 let plen = active[idx].req.prompt_tokens.len();
                                                 if cur + 1 >= plen {
@@ -1745,7 +2502,7 @@ impl EngineHandle {
                                                 } else {
                                                     crate::dspark_control::DsparkAvailability::Unavailable
                                                 };
-                                                for (bi, &idx) in pack_indices.iter().enumerate() {
+                                                for (bi, &idx) in ordered_pack.iter().enumerate() {
                                                     let consumed_tok = batch_tids[bi];
                                                     let cid = engram_hasher_for_thread
                                                         .as_deref()
@@ -1760,6 +2517,19 @@ impl EngineHandle {
                                                     seq.engram_hist[1] = seq.engram_hist[2];
                                                     seq.engram_hist[2] = cid;
                                                     seq.rng_state = batch_rngs[bi];
+                                                    if should_clear_yoco_dec_min_win_pos(
+                                                        seq.yoco_dec_min_win_pos,
+                                                        new_pos,
+                                                        plen,
+                                                    ) {
+                                                        seq.yoco_dec_min_win_pos = 0;
+                                                        let _ = sync_slot_dec_min_win_pos(
+                                                            r,
+                                                            &mut slot_gpu_dec_min_win_pos,
+                                                            slot_u,
+                                                            0,
+                                                        );
+                                                    }
                                                     let ep_n = r.ep_size.max(1);
                                                     let max_local_pack = (nb + ep_n - 1) / ep_n;
                                                     if use_full_step {
@@ -1785,9 +2555,13 @@ impl EngineHandle {
                                                         );
                                                     }
                                                 }
-                                                // Emit first token and retire any completed sequences in reverse active order!
+                                                // Emit first token and retire any completed sequences
+                                                // in strictly descending active index order!
                                                 if let Some(toks) = toks_opt {
-                                                    for (bi, &idx) in pack_indices.iter().enumerate().rev() {
+                                                    for bi in
+                                                        descending_active_retire_order(&ordered_pack)
+                                                    {
+                                                        let idx = ordered_pack[bi];
                                                         let plen = active[idx].req.prompt_tokens.len();
                                                         if active[idx].prefill_idx >= plen {
                                                             let pred_tok = toks[bi];
@@ -1897,11 +2671,13 @@ impl EngineHandle {
                                 }
                                 .min(plen.saturating_sub(cur));
                                 let is_final = cur + k >= plen;
-                                if active[p_idx].yoco_dec_min_win_pos > 0 {
-                                    let dmin = active[p_idx].yoco_dec_min_win_pos;
-                                    let _ = r.set_slot_dec_min_win_pos(active[p_idx].seq_slot, dmin);
-                                    active[p_idx].yoco_dec_min_win_pos = 0;
-                                }
+                                let dmin = active[p_idx].yoco_dec_min_win_pos;
+                                let _ = sync_slot_dec_min_win_pos(
+                                    r,
+                                    &mut slot_gpu_dec_min_win_pos,
+                                    active[p_idx].seq_slot,
+                                    dmin,
+                                );
                                 let prefill_mask: Option<&[u32]> = if is_final {
                                     active[p_idx].resolve_constraint();
                                     active[p_idx].compute_step_logit_mask()
@@ -2016,6 +2792,19 @@ impl EngineHandle {
                                         active[p_idx].prefill_idx = new_pos;
                                         active[p_idx].pos = new_pos;
                                         active[p_idx].engram_hist = new_hist;
+                                        if should_clear_yoco_dec_min_win_pos(
+                                            active[p_idx].yoco_dec_min_win_pos,
+                                            new_pos,
+                                            plen,
+                                        ) {
+                                            active[p_idx].yoco_dec_min_win_pos = 0;
+                                            let _ = sync_slot_dec_min_win_pos(
+                                                r,
+                                                &mut slot_gpu_dec_min_win_pos,
+                                                slot_u,
+                                                0,
+                                            );
+                                        }
                                         // Update exact contiguous trailing DSpark KV window coverage
                                         // from the chunks actually executed by the runner.
                                         let has_ps = r.has_prefill_scratch();
@@ -2179,6 +2968,12 @@ impl EngineHandle {
                                                         "Wave 25 CacheSlide jump completion failed"
                                                     );
                                                     let seq = active.remove(p_idx);
+                                                    let _ = sync_slot_dec_min_win_pos(
+                                                        r,
+                                                        &mut slot_gpu_dec_min_win_pos,
+                                                        seq.seq_slot,
+                                                        0,
+                                                    );
                                                     r.reset_slot_prefix_blocks(seq.seq_slot);
                                                     release_prefill_resources(
                                                         &seq,
@@ -2261,29 +3056,12 @@ impl EngineHandle {
                                 for &d_idx in &decode_indices {
                                     active[d_idx].resolve_constraint();
                                 }
-                                let all_greedy_decode = decode_indices
-                                    .iter()
-                                    .all(|&i| active[i].req.temperature <= 1e-4);
-                                let dp_rank_balanced = if r.dp_attn_enabled() {
-                                    let ep_n = r.ep_size.max(1);
-                                    let mut rcnt = [0usize; 16];
-                                    for &i in &decode_indices {
-                                        let owner = active[i].seq_slot % ep_n;
-                                        if owner < 16 {
-                                            rcnt[owner] += 1;
-                                        }
-                                    }
-                                    let max_per_rank = 64usize.min(r.local_max_batch() / 6);
-                                    rcnt[..ep_n.min(16)].iter().copied().max().unwrap_or(0)
-                                        <= max_per_rank
-                                } else {
-                                    true
-                                };
                                 // Restrict CPU suffix PLD lookup to small batches (`<= 8`).
-                                // At higher concurrency (`9..=256`), letting even a single stray
-                                // suffix hit pull the whole batch into `BatchDraftChoice::Pld`
-                                // starves batched DSpark-5 (and aliases `MAX_TRACKED_BATCH = 8`
-                                // cost medians), collapsing `C=128` / `WARM 128x71k` to 1 tok/step.
+                                // At higher concurrency (`9..=DSPARK_MAX_BATCH_STREAMS`), letting even
+                                // a single stray suffix hit pull the whole batch into
+                                // `BatchDraftChoice::Pld` starves batched DSpark-5 (and aliases
+                                // `MAX_TRACKED_BATCH = 8` cost medians), collapsing `C=128` /
+                                // `WARM 128x71k` to 1 tok/step.
                                 let pld_lookup_enabled = decode_indices.len() <= 8;
                                 let pld_by_decode_pos: Vec<Option<crate::suffix_draft::SuffixMatch>> =
                                     if pld_lookup_enabled {
@@ -2324,19 +3102,24 @@ impl EngineHandle {
                                                 DsparkAvailability::Unavailable
                                             };
                                         let pld_state = if s.req.temperature > 1e-4 {
-                                            PldDecodeState::NonGreedy
+                                            if s.req.top_p >= 0.9999 {
+                                                PldDecodeState::NonGreedy
+                                            } else {
+                                                PldDecodeState::NonGreedyTopP
+                                            }
                                         } else if pld_by_decode_pos[di].is_some() {
                                             PldDecodeState::GreedyMatch
                                         } else {
                                             PldDecodeState::GreedyNoMatch
                                         };
+                                        let ctx_bounds_ok = s.pos > 0
+                                            && s.pos + 6 < GB300_ACTUAL_MAX_CONTEXT_TOKENS;
                                         DecodeCandidate {
                                             active_idx: idx,
                                             seq_slot: s.seq_slot,
                                             constraint_mode,
-                                            bounds_ok: max_emit >= 2
-                                                && s.pos > 0
-                                                && s.pos + 6 < GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+                                            bounds_ok: max_emit >= 2 && ctx_bounds_ok,
+                                            can_ride_vlen1: max_emit == 1 && ctx_bounds_ok,
                                             dspark_sync,
                                             pld_state,
                                         }
@@ -2362,29 +3145,67 @@ impl EngineHandle {
                                         true
                                     }
                                 };
-                                let dspark_batch_ok = if r.dp_attn_enabled() {
-                                    dp_rank_balanced
-                                        && decode_indices.len().saturating_mul(6)
-                                            <= r.scratch_max_batch()
-                                        && ((1..=8).contains(&decode_indices.len())
-                                            || ((9..=crate::model::DSPARK_MAX_BATCH_STREAMS)
-                                                .contains(&decode_indices.len())
-                                                && all_greedy_decode))
+                                let dspark_avail = if r.has_dspark() && uva_dspark_ok {
+                                    DsparkAvailability::Ready
                                 } else {
-                                    (1..=crate::model::DSPARK_MAX_PROB_BATCH_STREAMS)
-                                        .contains(&decode_indices.len())
+                                    DsparkAvailability::Unavailable
                                 };
-                                let dspark_avail =
-                                    if r.has_dspark() && uva_dspark_ok && dspark_batch_ok {
-                                        DsparkAvailability::Ready
-                                    } else {
-                                        DsparkAvailability::Unavailable
-                                    };
-                                let decode_plan = plan_decode_batch(
+                                let mut decode_plan = plan_decode_batch_with_prob_cap(
                                     &decode_candidates,
                                     r.scratch_max_batch(),
                                     dspark_avail,
+                                    r.prob_dspark_max_streams(),
                                 );
+                                // Validate DP rank & scratch capacity on the chosen speculative
+                                // batch, selecting `k=5` up to `C=512` and stepping down to `k=3`
+                                // for `C=513..=1024` so `C * (k + 1) <= scratch_max_batch`.
+                                let batched_dspark_k: usize = if decode_plan.speculative_mode
+                                    == Some(UnconstrainedSpecMode::Batched)
+                                {
+                                    let spec = &decode_plan.speculative_indices;
+                                    let chosen_k = if r.dp_attn_enabled() {
+                                        let ep_n = r.ep_size.max(1);
+                                        let mut rcnt = [0usize; 16];
+                                        for &i in spec {
+                                            let owner = active[i].seq_slot % ep_n;
+                                            if owner < 16 {
+                                                rcnt[owner] += 1;
+                                            }
+                                        }
+                                        let max_rank_cnt = rcnt[..ep_n.min(16)]
+                                            .iter()
+                                            .copied()
+                                            .max()
+                                            .unwrap_or(0);
+                                        choose_dp_batched_dspark_k(
+                                            spec.len(),
+                                            max_rank_cnt,
+                                            ep_n,
+                                            r.local_max_batch(),
+                                            r.scratch_max_batch(),
+                                            crate::model::DSPARK_MAX_BATCH_STREAMS,
+                                        )
+                                    } else if spec.len()
+                                        <= crate::model::DSPARK_MAX_PROB_BATCH_STREAMS
+                                    {
+                                        Some(5)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(k) = chosen_k {
+                                        k
+                                    } else {
+                                        decode_plan.speculative_indices.clear();
+                                        decode_plan.speculative_mode = None;
+                                        decode_plan.plain_slots = decode_indices
+                                            .iter()
+                                            .map(|&i| active[i].seq_slot)
+                                            .collect();
+                                        0
+                                    }
+                                } else {
+                                    5
+                                };
 
                                 if decode_plan.speculative_mode
                                     == Some(UnconstrainedSpecMode::SingleStream)
@@ -2603,15 +3424,35 @@ impl EngineHandle {
                                     }
                                     let spec_indices = &decode_plan.speculative_indices;
                                     let nb = spec_indices.len();
+                                    // Wave 35B: Sort DP batched DSpark streams by
+                                    // `(slot_prefix_group_id, seq_slot)` so prefix-sharing sequences
+                                    // on each GPU sit consecutively inside `Q_TILE = 8` Cascade CTAs.
+                                    let ordered_spec: Vec<usize> = if r.dp_attn_enabled() && nb >= 2 {
+                                        let order = prefix_group_sort_order(nb, |i| {
+                                            let slot = active[spec_indices[i]].seq_slot;
+                                            (r.slot_prefix_group_id(slot), slot)
+                                        });
+                                        order.into_iter().map(|i| spec_indices[i]).collect()
+                                    } else {
+                                        spec_indices.clone()
+                                    };
+                                    for &idx in &ordered_spec {
+                                        let _ = sync_slot_dec_min_win_pos(
+                                            r,
+                                            &mut slot_gpu_dec_min_win_pos,
+                                            active[idx].seq_slot,
+                                            0,
+                                        );
+                                    }
                                     let all_dspark_synced = r.has_dspark()
-                                        && spec_indices.iter().all(|&idx| {
+                                        && ordered_spec.iter().all(|&idx| {
                                             let s = &active[idx];
                                             slot_dspark_win[s.seq_slot].is_decode_ready(s.pos)
                                         });
-                                    let all_greedy = spec_indices
+                                    let all_greedy = ordered_spec
                                         .iter()
                                         .all(|&idx| active[idx].req.temperature <= 1e-4);
-                                    let mut batch_items: Vec<DsparkBatchItem> = spec_indices
+                                    let mut batch_items: Vec<DsparkBatchItem> = ordered_spec
                                         .iter()
                                         .map(|&idx| {
                                             let s = &active[idx];
@@ -2631,7 +3472,8 @@ impl EngineHandle {
                                                 max_emit: s
                                                     .req
                                                     .max_output_tokens
-                                                    .saturating_sub(s.generated),
+                                                    .saturating_sub(s.generated)
+                                                    .min(batched_dspark_k.saturating_add(1)),
                                                 ignore_eos: s.req.ignore_eos,
                                                 temperature: s.req.temperature,
                                                 top_p: s.req.top_p,
@@ -2668,7 +3510,7 @@ impl EngineHandle {
                                             } else {
                                                 DsparkAvailability::Unavailable
                                             };
-                                            for (bi, &d_idx) in spec_indices.iter().enumerate() {
+                                            for (bi, &d_idx) in ordered_spec.iter().enumerate() {
                                                 active[d_idx].rng_state = batch_items[bi].rng_state;
                                                 let su = active[d_idx].seq_slot;
                                                 // Batch verify per-rank tokens <= 384 (Plain k=0,
@@ -2688,7 +3530,7 @@ impl EngineHandle {
                                                 let (d_us, v_us) = batch_out
                                                     .first()
                                                     .map_or((0, 0), |r| (r.3[0], r.3[1]));
-                                                let synced_cnt = spec_indices
+                                                let synced_cnt = ordered_spec
                                                     .iter()
                                                     .enumerate()
                                                     .filter(|&(bi, &i)| {
@@ -2743,9 +3585,10 @@ impl EngineHandle {
                                                     },
                                                 );
                                             }
-                                            // Retire in descending index order so removals never shift lower indices!
-                                            for bi in (0..nb).rev() {
-                                                let d_idx = spec_indices[bi];
+                                            // Retire in strictly descending `active` index order
+                                            // so `swap_remove` never shifts unprocessed rows!
+                                            for bi in descending_active_retire_order(&ordered_spec) {
+                                                let d_idx = ordered_spec[bi];
                                                 let slot_u = active[d_idx].seq_slot;
                                                 let (ref emitted, new_hist, n_acc, step_us) =
                                                     batch_out[bi];
@@ -2829,14 +3672,33 @@ impl EngineHandle {
                                     continue;
                                 }
 
-                                // Batched decode step for plain / llguidance / logit_bias-constrained sequences
+                                // Batched decode step for plain / llguidance / logit_bias-constrained sequences.
+                                // Wave 35B: Order DP decode batches by `(slot_prefix_group_id, seq_slot)`
+                                // so prefix-sharing sequences sit consecutively in `Q_TILE = 8` Cascade CTAs.
                                 let nb = plain_indices.len();
-                                let plain_has_constrained = plain_indices
+                                let ordered_plain: Vec<usize> = if r.dp_attn_enabled() && nb >= 2 {
+                                    let order = prefix_group_sort_order(nb, |i| {
+                                        let slot = active[plain_indices[i]].seq_slot;
+                                        (r.slot_prefix_group_id(slot), slot)
+                                    });
+                                    order.into_iter().map(|i| plain_indices[i]).collect()
+                                } else {
+                                    plain_indices
+                                };
+                                for &idx in &ordered_plain {
+                                    let _ = sync_slot_dec_min_win_pos(
+                                        r,
+                                        &mut slot_gpu_dec_min_win_pos,
+                                        active[idx].seq_slot,
+                                        0,
+                                    );
+                                }
+                                let plain_has_constrained = ordered_plain
                                     .iter()
                                     .any(|&i| active[i].has_logit_constraint());
                                 let trace_on = crate::trace_dump::is_trace_active();
                                 let trace_t0 = if trace_on { Some(Instant::now()) } else { None };
-                                let trace_dspark_synced = plain_indices
+                                let trace_dspark_synced = ordered_plain
                                     .iter()
                                     .filter(|&&idx| {
                                         let s = &active[idx];
@@ -2864,7 +3726,7 @@ impl EngineHandle {
                                 let mut batch_temps = step_arena.new_vec_with_capacity::<f32>(nb);
                                 let mut batch_top_ps = step_arena.new_vec_with_capacity::<f32>(nb);
                                 let mut batch_rngs = step_arena.new_vec_with_capacity::<u64>(nb);
-                                for &idx in &plain_indices {
+                                for &idx in &ordered_plain {
                                     let seq = &active[idx];
                                     batch_tids.push(seq.last_token);
                                     batch_pos.push(count_i32(seq.pos));
@@ -2879,7 +3741,7 @@ impl EngineHandle {
                                     } else {
                                         DsparkAvailability::Unavailable
                                     };
-                                    let nb_dspark_eff = if !r.dp_attn_enabled() || nb <= 768 {
+                                    let nb_dspark_eff = if !r.dp_attn_enabled() || nb <= 2048 {
                                         nb.div_ceil(r.dp_world_size())
                                     } else {
                                         usize::MAX
@@ -2895,13 +3757,13 @@ impl EngineHandle {
                                 {
                                     let mut mask_sources =
                                         step_arena.new_vec_with_capacity::<StepMaskSource>(nb);
-                                    for &d_idx in &plain_indices {
+                                    for &d_idx in &ordered_plain {
                                         mask_sources
                                             .push(active[d_idx].prepare_step_logit_mask());
                                     }
                                     let mut mask_refs =
                                         step_arena.new_vec_with_capacity::<Option<&[u32]>>(nb);
-                                    for (row, &d_idx) in plain_indices.iter().enumerate() {
+                                    for (row, &d_idx) in ordered_plain.iter().enumerate() {
                                         mask_refs.push(
                                             active[d_idx].step_logit_mask(mask_sources[row]),
                                         );
@@ -2953,7 +3815,7 @@ impl EngineHandle {
                                 }
                                 match res {
                                     Ok(toks) => {
-                                        for (bi, &idx) in plain_indices.iter().enumerate() {
+                                        for (bi, &idx) in ordered_plain.iter().enumerate() {
                                             let consumed_tok = batch_tids[bi];
                                             let cid = engram_hasher_for_thread
                                                 .as_deref()
@@ -2973,28 +3835,31 @@ impl EngineHandle {
                                         drop(batch_top_ps);
                                         drop(batch_rngs);
                                         step_arena.reset();
-                                        // Zero-overhead async decode overlap: when all sequences continue
-                                        // without retiring/constrained-EOS and no prefill is waiting, defer
-                                        // channel sends + metrics into next step's GPU execution window!
-                                        let can_defer_all = !plain_has_constrained
-                                            && active.len() == plain_indices.len()
-                                            && waiting.is_empty()
-                                            && plain_indices.iter().enumerate().all(|(bi, &idx)| {
-                                                let seq = &active[idx];
-                                                let tok = toks[bi];
-                                                let is_eos = !seq.req.ignore_eos && tok == ds41::EOS_TOKEN_ID;
-                                                let next_gen = seq.generated + 1;
-                                                let needs_new_block = next_gen.is_multiple_of(KV_BLOCK_TOKENS);
-                                                !is_eos
-                                                    && next_gen < seq.req.max_output_tokens
-                                                    && !needs_new_block
-                                                    && (seq.cached_tokens == 0 || seq.prompt_stats_sent)
-                                                    && !seq.tx.is_disconnected()
-                                            });
-                                        if can_defer_all {
-                                            let now = Instant::now();
-                                            for (bi, &idx) in plain_indices.iter().enumerate() {
-                                                let tok = toks[bi];
+                                        // Zero-overhead async decode overlap: defer channel sends +
+                                        // metrics per continuing unconstrained sequence into the
+                                        // next step's GPU window, even when a peer finishes, hits
+                                        // a logical KV block boundary, or `waiting` is non-empty!
+                                        // Iterate in strictly descending `active` index order so
+                                        // synchronous `swap_remove` retirement never shifts lower indices.
+                                        let now = Instant::now();
+                                        for bi in descending_active_retire_order(&ordered_plain) {
+                                            let idx = ordered_plain[bi];
+                                            let tok = toks[bi];
+                                            let defer_ok = can_defer_plain_decode_seq(&active[idx], tok)
+                                                && {
+                                                    let logical_tokens = active[idx]
+                                                        .req
+                                                        .prompt_tokens
+                                                        .len()
+                                                        .saturating_add(active[idx].generated + 1);
+                                                    ensure_decode_kv_blocks_chunked(
+                                                        &mut active[idx],
+                                                        logical_tokens,
+                                                        &mut kv,
+                                                        &mut reserved_decode_blocks,
+                                                    )
+                                                };
+                                            if defer_ok {
                                                 let seq = &mut active[idx];
                                                 if seq.first_token_at.is_none() {
                                                     seq.first_token_at = Some(now);
@@ -3013,11 +3878,7 @@ impl EngineHandle {
                                                     token_id: tok,
                                                     itl_s,
                                                 });
-                                            }
-                                        } else {
-                                            // Emit & retire in reverse active index order so swap_remove is safe!
-                                            for (bi, &idx) in plain_indices.iter().enumerate().rev() {
-                                                let tok = toks[bi];
+                                            } else {
                                                 let mut forced_eos = false;
                                                 if let Some(ref mut c) = active[idx].constraint {
                                                     let _ = c.on_token(tok);
@@ -4262,18 +5123,8 @@ fn emit_gb300_tokens_and_retire(
     let mut decode_oom = false;
     if generated_any && finished_reason.is_none() {
         let logical_tokens = seq.req.prompt_tokens.len().saturating_add(seq.generated);
-        let needed_blocks = logical_tokens.div_ceil(KV_BLOCK_TOKENS);
-        while seq.kv_blocks.len() < needed_blocks {
-            if seq.reserved_decode_blocks > 0 {
-                seq.reserved_decode_blocks -= 1;
-                *reserved_decode_blocks = reserved_decode_blocks.saturating_sub(1);
-            }
-            if let Some(bid) = kv.alloc_block(None) {
-                seq.kv_blocks.push(bid);
-            } else {
-                decode_oom = true;
-                break;
-            }
+        if !ensure_decode_kv_blocks_chunked(seq, logical_tokens, kv, reserved_decode_blocks) {
+            decode_oom = true;
         }
     }
 
@@ -5604,6 +6455,7 @@ mod tests {
             seq_slot,
             constraint_mode,
             bounds_ok: true,
+            can_ride_vlen1: false,
             dspark_sync,
             pld_state,
         };
@@ -5707,6 +6559,7 @@ mod tests {
                         DecodeConstraintMode::Unconstrained
                     },
                     bounds_ok: true,
+                    can_ride_vlen1: false,
                     dspark_sync: DsparkAvailability::Ready,
                     pld_state: PldDecodeState::GreedyNoMatch,
                 })
@@ -5768,6 +6621,7 @@ mod tests {
                 DecodeConstraintMode::Unconstrained
             },
             bounds_ok: true,
+            can_ride_vlen1: false,
             dspark_sync: DsparkAvailability::Ready,
             pld_state: PldDecodeState::GreedyNoMatch,
         };
@@ -5993,5 +6847,578 @@ mod tests {
             wide_out, target_stream,
             "k=15/31 Copy-Draft verify must be 100% bit-identical to plain greedy decode"
         );
+    }
+
+    #[test]
+    fn batched_dspark_finishing_peer_rides_at_vlen1() {
+        use DecodeConstraintMode::Unconstrained;
+        use DsparkAvailability::Ready;
+        use PldDecodeState::GreedyNoMatch;
+
+        let mk = |i, bounds_ok, can_ride_vlen1| DecodeCandidate {
+            active_idx: i,
+            seq_slot: i,
+            constraint_mode: Unconstrained,
+            bounds_ok,
+            can_ride_vlen1,
+            dspark_sync: Ready,
+            pld_state: GreedyNoMatch,
+        };
+
+        // Finishing synced peer (`max_emit == 1`, `can_ride_vlen1 == true`) rides inside
+        // batched DSpark alongside active peers with zero extra plain pass.
+        let plan_fin = plan_decode_batch(&[mk(0, true, false), mk(1, false, true), mk(2, true, false)], 4096, Ready);
+        assert_eq!(
+            plan_fin.speculative_mode,
+            Some(UnconstrainedSpecMode::Batched),
+            "single finishing peer must not knock active batch out of DSpark"
+        );
+        assert_eq!(
+            plan_fin.speculative_indices,
+            vec![0, 1, 2],
+            "finishing synced peer rides at vlen=1 inside the batched verify pass"
+        );
+        assert!(
+            plan_fin.plain_slots.is_empty(),
+            "no extra plain pass needed when finishing peer rides inside verify"
+        );
+
+        // All-finishing batch (`bounds_ok == false` for all) must NOT waste a DSpark draft pass.
+        let all_fin: Vec<DecodeCandidate> = (0..4).map(|i| mk(i, false, true)).collect();
+        let plan_all_fin = plan_decode_batch(&all_fin, 4096, Ready);
+        assert_eq!(
+            plan_all_fin.speculative_mode, None,
+            "all-finishing batch must fall back to one plain pass"
+        );
+        assert_eq!(plan_all_fin.plain_slots, vec![0, 1, 2, 3], "all slots run plain");
+    }
+
+    #[test]
+    fn batched_dspark_partitions_unsynced_and_stochastic_outliers() {
+        use DecodeConstraintMode::Unconstrained;
+        use DsparkAvailability::{Ready, Unavailable};
+        use PldDecodeState::{GreedyNoMatch, NonGreedy};
+
+        // Single unsynced peer among 128 streams partitions to `plain_slots` instead of
+        // disabling DSpark for all 127 synced peers.
+        let mut cands: Vec<DecodeCandidate> = (0..128)
+            .map(|i| DecodeCandidate {
+                active_idx: i,
+                seq_slot: i,
+                constraint_mode: Unconstrained,
+                bounds_ok: true,
+                can_ride_vlen1: false,
+                dspark_sync: if i == 42 { Unavailable } else { Ready },
+                pld_state: GreedyNoMatch,
+            })
+            .collect();
+        let plan_unsync = plan_decode_batch(&cands, 4096, Ready);
+        assert_eq!(
+            plan_unsync.speculative_mode,
+            Some(UnconstrainedSpecMode::Batched),
+            "127 synced peers must stay in batched DSpark when 1 peer is unsynced"
+        );
+        assert_eq!(plan_unsync.speculative_indices.len(), 127, "all 127 synced peers stay speculative");
+        assert_eq!(plan_unsync.plain_slots, vec![42], "only the unsynced peer partitions to plain");
+
+        // Single stochastic outlier at C=128 partitions to `plain_slots` while 127 greedy
+        // synced peers keep running batched DSpark (under legacy prob cap = 8).
+        cands[42].dspark_sync = Ready;
+        cands[42].pld_state = NonGreedy;
+        let plan_stoch = plan_decode_batch(&cands, 4096, Ready);
+        assert_eq!(
+            plan_stoch.speculative_mode,
+            Some(UnconstrainedSpecMode::Batched),
+            "127 greedy synced peers must keep batched DSpark despite 1 stochastic outlier"
+        );
+        assert_eq!(plan_stoch.speculative_indices.len(), 127, "127 greedy peers");
+        assert_eq!(plan_stoch.plain_slots, vec![42], "stochastic outlier routed to plain");
+    }
+
+    #[test]
+    fn dp_sharded_stochastic_batched_dspark_scales_to_256_and_partitions_top_p() {
+        use DecodeConstraintMode::Unconstrained;
+        use DsparkAvailability::Ready;
+        use PldDecodeState::{GreedyNoMatch, NonGreedy, NonGreedyTopP};
+
+        let mk = |i, bounds_ok, can_ride_vlen1, pld_state| DecodeCandidate {
+            active_idx: i,
+            seq_slot: i,
+            constraint_mode: Unconstrained,
+            bounds_ok,
+            can_ride_vlen1,
+            dspark_sync: Ready,
+            pld_state,
+        };
+
+        // 1. Pure stochastic C=256 (temp > 0, top_p == 1.0) with 1 finishing peer rides in Batched DSpark!
+        let cands_256: Vec<DecodeCandidate> = (0..256)
+            .map(|i| mk(i, i != 7, i == 7, NonGreedy))
+            .collect();
+        let plan_256 = plan_decode_batch_with_prob_cap(&cands_256, 4096, Ready, 256);
+        assert_eq!(
+            plan_256.speculative_mode,
+            Some(UnconstrainedSpecMode::Batched),
+            "C=256 stochastic batch must stay in Batched DSpark under DP sharded prob cap=256"
+        );
+        assert_eq!(
+            plan_256.speculative_indices.len(),
+            256,
+            "all 256 stochastic streams (including finishing vlen=1 peer) stay speculative"
+        );
+        assert!(plan_256.plain_slots.is_empty(), "no extra plain pass needed");
+
+        // 2. Mixed C=128 (64 greedy + 62 top_p==1.0 stochastic + 2 top_p<1.0 nucleus outliers):
+        //    the 126 full-vocab streams stay in zero-gather sharded Batched DSpark while only the
+        //    2 top_p<1.0 streams partition to exact plain decode.
+        let cands_mixed: Vec<DecodeCandidate> = (0..128)
+            .map(|i| {
+                let st = if i == 10 || i == 99 {
+                    NonGreedyTopP
+                } else if i % 2 == 0 {
+                    GreedyNoMatch
+                } else {
+                    NonGreedy
+                };
+                mk(i, true, false, st)
+            })
+            .collect();
+        let plan_mixed = plan_decode_batch_with_prob_cap(&cands_mixed, 4096, Ready, 256);
+        assert_eq!(
+            plan_mixed.speculative_mode,
+            Some(UnconstrainedSpecMode::Batched),
+            "mixed greedy + full-vocab stochastic C=126 must stay in Batched DSpark"
+        );
+        assert_eq!(plan_mixed.speculative_indices.len(), 126, "126 full-vocab peers");
+        assert_eq!(
+            plan_mixed.plain_slots,
+            vec![10, 99],
+            "only top_p < 1.0 outliers route to plain decode"
+        );
+
+        // 3. C=300 mixed (290 greedy + 10 stochastic) with prob cap=256:
+        //    290 greedy streams keep Batched DSpark while 10 stochastic outliers route to plain.
+        let cands_300: Vec<DecodeCandidate> = (0..300)
+            .map(|i| mk(i, true, false, if i < 10 { NonGreedy } else { GreedyNoMatch }))
+            .collect();
+        let plan_300 = plan_decode_batch_with_prob_cap(&cands_300, 4096, Ready, 256);
+        assert_eq!(
+            plan_300.speculative_mode,
+            Some(UnconstrainedSpecMode::Batched),
+            "290 greedy peers keep Batched DSpark when total > 256"
+        );
+        assert_eq!(plan_300.speculative_indices.len(), 290, "290 greedy peers");
+        assert_eq!(plan_300.plain_slots.len(), 10, "10 stochastic peers routed to plain");
+    }
+
+    #[test]
+    fn dp_batched_dspark_k_scales_to_1024_streams_with_k5_to_k3_stepdown() {
+        // 4-GPU DP=4 (`local_max_batch = 1024`, `scratch_max_batch = 4096`, `max_streams = 1024`).
+        assert_eq!(
+            choose_dp_batched_dspark_k(256, 64, 4, 1024, 4096, 1024),
+            Some(5),
+            "C=256 uses full k=5"
+        );
+        assert_eq!(
+            choose_dp_batched_dspark_k(512, 128, 4, 1024, 4096, 1024),
+            Some(5),
+            "C=512 uses full k=5 (512 * 6 = 3072 <= 4096)"
+        );
+        assert_eq!(
+            choose_dp_batched_dspark_k(513, 129, 4, 1024, 4096, 1024),
+            Some(3),
+            "C=513 steps down cleanly to k=3"
+        );
+        assert_eq!(
+            choose_dp_batched_dspark_k(1024, 256, 4, 1024, 4096, 1024),
+            Some(3),
+            "C=1024 fits exactly in 4096 scratch at k=3 (1024 * 4 = 4096)"
+        );
+        assert_eq!(
+            choose_dp_batched_dspark_k(1025, 257, 4, 1024, 4096, 1024),
+            None,
+            "C=1025 exceeds 1024 stream cap"
+        );
+        // Slightly imbalanced C=512 (rank has 180 > 1024/6=170, <= 1024/4=256) steps down to k=3!
+        assert_eq!(
+            choose_dp_batched_dspark_k(512, 180, 4, 1024, 4096, 1024),
+            Some(3),
+            "rank imbalance between local/6 and local/4 steps down to k=3"
+        );
+    }
+
+    #[test]
+    fn chunked_decode_kv_blocks_and_per_seq_deferral_preserve_invariants() {
+        // 64 blocks (1024 tokens): prompt=16 (1 block) + max_out=512 (32 reserved decode blocks).
+        let mut kv = PagedKvAllocator::new(64);
+        let mut free_slots: VecDeque<usize> = (0..2).collect();
+        let mut waiting: VecDeque<PendingJob> = VecDeque::new();
+        let mut active: Vec<ActiveSeq> = Vec::new();
+        let mut reserved_decode_blocks = 0usize;
+        let (tx, _rx) = flume::unbounded();
+        waiting.push_back(PendingJob {
+            images: Vec::new(),
+            req: GenerationRequest {
+                request_id: "chunk-kv".to_string(),
+                prompt_tokens: vec![1; 16],
+                max_output_tokens: 512,
+                temperature: 0.0,
+                top_p: 1.0,
+                seed: None,
+                ignore_eos: false,
+                has_tools: false,
+                thinking_enabled: false,
+                images: Vec::new(),
+                structured_output: None,
+                cache_salt: None,
+                suppressed_tokens: Vec::new(),
+                prediction_tokens: None,
+            },
+            tx,
+            queued_at: Instant::now(),
+            pending_constraint: None,
+        });
+        admit_waiting_sequences(
+            &mut waiting,
+            &mut active,
+            &mut kv,
+            &mut free_slots,
+            &mut reserved_decode_blocks,
+            2,
+            EngineMode::Gb300Full,
+            2,
+        );
+        let seq = &mut active[0];
+        let avail_before = kv.free_blocks() - reserved_decode_blocks;
+        assert!(can_defer_plain_decode_seq(seq, 42), "continuing unconstrained stream defers");
+        assert!(!can_defer_plain_decode_seq(seq, ds41::EOS_TOKEN_ID), "EOS must not defer");
+
+        assert!(
+            ensure_decode_kv_blocks_chunked(seq, 17, &mut kv, &mut reserved_decode_blocks),
+            "chunk allocation must succeed"
+        );
+        assert_eq!(seq.kv_blocks.len(), 1 + KV_DECODE_CHUNK_BLOCKS, "allocates 16-block chunk");
+        assert_eq!(seq.reserved_decode_blocks, 16, "reserved decremented by 16");
+        assert_eq!(reserved_decode_blocks, 16, "global reserved decremented by 16");
+        assert_eq!(
+            kv.free_blocks() - reserved_decode_blocks,
+            avail_before,
+            "available unreserved blocks invariant remains exact"
+        );
+
+        let blocks_after_first = seq.kv_blocks.len();
+        for logical in 18..=272 {
+            assert!(
+                ensure_decode_kv_blocks_chunked(seq, logical, &mut kv, &mut reserved_decode_blocks),
+                "headroom covers logical={logical}"
+            );
+            assert_eq!(seq.kv_blocks.len(), blocks_after_first, "zero alloc inside 256-tok chunk");
+        }
+
+        kv.release_blocks(&seq.kv_blocks);
+        reserved_decode_blocks = reserved_decode_blocks.saturating_sub(seq.reserved_decode_blocks);
+        assert_eq!(kv.free_blocks(), 64, "all blocks reclaimed");
+        assert_eq!(reserved_decode_blocks, 0, "all reservations reclaimed");
+    }
+
+    #[test]
+    fn yoco_tail_packing_eligibility_mask_clearing_and_dp_prefill_caps() {
+        // 1. YOCO 256-tok tails are eligible for DP packed prefill (`max_pack_rem = 512`),
+        //    regardless of `yoco_dec_min_win_pos > 0` (handled on GPU by `d_slot_dec_min_win_pos`).
+        assert!(is_dp_pack_prefill_eligible(10_256, 10_000, 512, false, false));
+        assert!(is_dp_pack_prefill_eligible(10_256, 10_255, 512, false, false));
+        assert!(!is_dp_pack_prefill_eligible(10_256, 10_256, 512, false, false));
+        assert!(!is_dp_pack_prefill_eligible(10_256, 9_500, 512, false, false));
+        assert!(!is_dp_pack_prefill_eligible(10_256, 10_000, 512, true, false));
+        assert!(!is_dp_pack_prefill_eligible(10_256, 10_000, 512, false, true));
+
+        // 2. Multi-chunk YOCO tail mask clearing: stays active until >= SLIDING_WINDOW (128)
+        //    fresh 40-layer tokens past `yoco_dec_min_win_pos` OR prefill completion.
+        let dmin = 10_000usize;
+        let plen = 10_256usize;
+        assert!(!should_clear_yoco_dec_min_win_pos(0, 10_256, plen));
+        assert!(!should_clear_yoco_dec_min_win_pos(dmin, dmin + 64, plen));
+        assert!(!should_clear_yoco_dec_min_win_pos(
+            dmin,
+            dmin + ds41::SLIDING_WINDOW - 1,
+            plen
+        ));
+        assert!(should_clear_yoco_dec_min_win_pos(
+            dmin,
+            dmin + ds41::SLIDING_WINDOW,
+            plen
+        ));
+        assert!(should_clear_yoco_dec_min_win_pos(dmin, plen, plen));
+        // Short tail finishing before +128 still clears on prefill completion.
+        assert!(should_clear_yoco_dec_min_win_pos(10_000, 10_064, 10_064));
+
+        // 3. Cross-rank 2-Wave YOCO cap scaling respects both `dp_max_global_b` and local scratch.
+        assert_eq!(effective_dp_prefill_caps(8_192, 2_048, 4, 8_192), (8_192, 2_048));
+        assert_eq!(effective_dp_prefill_caps(16_384, 4_096, 4, 16_384), (16_384, 4_096));
+        assert_eq!(effective_dp_prefill_caps(16_384, 2_048, 4, 16_384), (16_384, 2_048));
+        assert_eq!(effective_dp_prefill_caps(8_192, 2_048, 4, 4_096), (4_096, 1_024));
+        assert_eq!(effective_dp_prefill_caps(4_096, 1_024, 4, 8_192), (4_096, 1_024));
+    }
+
+    #[test]
+    fn prefix_group_ordering_groups_shared_prefixes_and_retires_safely() {
+        // 8 active sequences across 2 prefix groups (page 10 and page 42) + 2 unmapped (`0` and `u64::MAX`),
+        // interleaved in arbitrary `active` index order.
+        let slots = [12usize, 4, 8, 16, 0, 20, 24, 28];
+        let gids = [42u64, 10, 0, 10, 42, 10, u64::MAX, 42];
+        let order = prefix_group_sort_order(slots.len(), |i| (gids[i], slots[i]));
+        let ordered_gids: Vec<u64> = order
+            .iter()
+            .map(|&i| normalize_prefix_group_id(gids[i]))
+            .collect();
+        let ordered_slots: Vec<usize> = order.iter().map(|&i| slots[i]).collect();
+        assert_eq!(
+            ordered_gids,
+            vec![10, 10, 10, 42, 42, 42, u64::MAX, u64::MAX],
+            "mapped prefix groups must pack first and consecutively, with unmapped (0 / u64::MAX) last"
+        );
+        assert_eq!(
+            ordered_slots,
+            vec![4, 16, 20, 0, 12, 28, 8, 24],
+            "slots within each prefix group must sort ascending by seq_slot"
+        );
+
+        // Simulate permuted model outputs + mid-batch `swap_remove` retirements using
+        // `descending_active_retire_order` and verify every survivor receives its exact token.
+        let mut active_ids: Vec<(usize, u32)> = slots.iter().map(|&s| (s, 0u32)).collect();
+        let ordered_active: Vec<usize> = order.clone();
+        // Model returns `1000 + slot` for each row in `ordered_active`.
+        let model_toks: Vec<u32> = ordered_active
+            .iter()
+            .map(|&a_idx| u32::try_from(1000 + slots[a_idx]).expect("fits u32"))
+            .collect();
+        let retire_slots = [4usize, 12, 20];
+        let mut retired = Vec::new();
+        for oi in descending_active_retire_order(&ordered_active) {
+            let a_idx = ordered_active[oi];
+            let tok = model_toks[oi];
+            active_ids[a_idx].1 = tok;
+            if retire_slots.contains(&active_ids[a_idx].0) {
+                retired.push(active_ids.swap_remove(a_idx));
+            }
+        }
+        for &(slot, tok) in &active_ids {
+            assert_eq!(
+                tok,
+                u32::try_from(1000 + slot).expect("fits u32"),
+                "surviving slot {slot} must receive its own unpacked token"
+            );
+        }
+        for &(slot, tok) in &retired {
+            assert_eq!(
+                tok,
+                u32::try_from(1000 + slot).expect("fits u32"),
+                "retired slot {slot} must receive its own unpacked token"
+            );
+        }
+        assert_eq!(active_ids.len() + retired.len(), slots.len());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end Sarathi-Serve planner test covers emit_rows, DBO DSpark guard, caps, and eligibility"
+    )]
+    fn sarathi_piggyback_plan_maps_emit_rows_respects_caps_and_preserves_dspark_sync() {
+        // 1. Mixed prefill (1 finishing unconstrained, 1 multi-chunk YOCO tail, 1 constrained
+        //    seq at rlen==1 that must NOT emit via unconstrained Sarathi) + 4 decode seqs.
+        let prefill_cands = vec![
+            SarathiPrefillCand {
+                active_idx: 0,
+                seq_slot: 0,
+                prefill_idx: 100,
+                prompt_len: 120, // 20 tokens -> finishes prefill in this step!
+                has_logit_constraint: false,
+                prefix_group_id: 7,
+            },
+            SarathiPrefillCand {
+                active_idx: 1,
+                seq_slot: 1,
+                prefill_idx: 10_000,
+                prompt_len: 10_256, // 256-tok YOCO tail -> takes 64 tokens, does not finish
+                has_logit_constraint: false,
+                prefix_group_id: 99,
+            },
+            SarathiPrefillCand {
+                active_idx: 2,
+                seq_slot: 2,
+                prefill_idx: 50,
+                prompt_len: 51, // constrained rlen==1 -> must be skipped (avail == 0)
+                has_logit_constraint: true,
+                prefix_group_id: 7,
+            },
+        ];
+        let decode_cands = vec![
+            SarathiDecodeCand {
+                active_idx: 3,
+                seq_slot: 4,
+                dspark_synced: true,
+                prefix_group_id: 42,
+            },
+            SarathiDecodeCand {
+                active_idx: 4,
+                seq_slot: 8,
+                dspark_synced: true,
+                prefix_group_id: 7,
+            },
+            SarathiDecodeCand {
+                active_idx: 5,
+                seq_slot: 5,
+                dspark_synced: false,
+                prefix_group_id: 7,
+            },
+        ];
+
+        let plan = plan_sarathi_piggyback_batch(
+            &prefill_cands,
+            &decode_cands,
+            4,
+            8_192,
+            8_192,
+            2_048,
+            true,
+            true,
+        );
+        assert_eq!(plan.prefill_chunks.len(), 2, "constrained rlen==1 excluded");
+        assert_eq!(plan.prefill_chunks[0].active_idx, 0);
+        assert_eq!(plan.prefill_chunks[0].take, 20);
+        assert!(plan.prefill_chunks[0].finishes_prefill);
+        assert_eq!(plan.prefill_chunks[1].active_idx, 1);
+        assert_eq!(plan.prefill_chunks[1].take, 64);
+        assert!(!plan.prefill_chunks[1].finishes_prefill);
+        assert_eq!(plan.prefill_tokens, 84);
+        assert_eq!(plan.total_tokens, 87);
+        // Decode riders sorted by `(prefix_group_id, seq_slot)`:
+        // gid=7 slot=5 (idx 5), gid=7 slot=8 (idx 4), gid=42 slot=4 (idx 3).
+        assert_eq!(plan.piggyback_decode_indices, vec![5, 4, 3]);
+        // Emit rows: finishing prefill row = 19, followed by decode rows 84, 85, 86.
+        assert_eq!(plan.emit_rows, vec![19, 84, 85, 86]);
+        assert_eq!(
+            plan.emit_targets,
+            vec![(0, false), (5, true), (4, true), (3, true)]
+        );
+
+        // 2. DSpark DBO sync guard: when prefill_tokens >= 2048, DSpark-synced decode riders are
+        //    NOT piggybacked (preserving their DSpark-5 sync), while unsynced decode riders still ride!
+        let large_prefill: Vec<SarathiPrefillCand> = (0..36)
+            .map(|i| SarathiPrefillCand {
+                active_idx: i,
+                seq_slot: i,
+                prefill_idx: 0,
+                prompt_len: 512,
+                has_logit_constraint: false,
+                prefix_group_id: 1,
+            })
+            .collect();
+        let mixed_decode = vec![
+            SarathiDecodeCand {
+                active_idx: 100,
+                seq_slot: 36,
+                dspark_synced: true,
+                prefix_group_id: 1,
+            },
+            SarathiDecodeCand {
+                active_idx: 101,
+                seq_slot: 37,
+                dspark_synced: false,
+                prefix_group_id: 1,
+            },
+        ];
+        let plan_dbo = plan_sarathi_piggyback_batch(
+            &large_prefill,
+            &mixed_decode,
+            4,
+            8_192,
+            8_192,
+            2_048,
+            true,
+            true,
+        );
+        assert_eq!(plan_dbo.prefill_tokens, 36 * 64);
+        assert_eq!(
+            plan_dbo.piggyback_decode_indices,
+            vec![101],
+            "synced DSpark stream must not ride on >=2048 DBO step; unsynced peer rides cleanly"
+        );
+        assert!(plan_dbo.total_tokens <= 8_192);
+        assert!(plan_dbo.max_local_tokens <= 2_048);
+
+        // 3. Per-rank local scratch cap & global cap are strictly never exceeded.
+        let tight_plan = plan_sarathi_piggyback_batch(
+            &prefill_cands,
+            &decode_cands,
+            4,
+            32,
+            32,
+            8,
+            false,
+            true,
+        );
+        assert!(tight_plan.total_tokens <= 32);
+        assert!(tight_plan.max_local_tokens <= 8);
+
+        // 4. `is_sarathi_decode_piggyback_eligible` checks constraint, prediction, and phase.
+        let (tx_ok, _rx_ok) = flume::unbounded();
+        let make_seq = |prefill_idx: usize,
+                        sup: Option<Vec<u32>>,
+                        pred: Option<Vec<u32>>,
+                        tx: flume::Sender<StreamEvent>| ActiveSeq {
+            images: Vec::new(),
+            req: GenerationRequest {
+                request_id: "s".into(),
+                prompt_tokens: vec![1; 16],
+                max_output_tokens: 32,
+                temperature: 0.7,
+                top_p: 0.9,
+                seed: Some(1),
+                ignore_eos: false,
+                has_tools: false,
+                thinking_enabled: false,
+                images: Vec::new(),
+                structured_output: None,
+                cache_salt: None,
+                suppressed_tokens: Vec::new(),
+                prediction_tokens: pred,
+            },
+            tx,
+            kv_blocks: Vec::new(),
+            reserved_decode_blocks: 0,
+            cached_tokens: 0,
+            seq_slot: 0,
+            prefill_idx,
+            engram_hist: [2; 3],
+            pos: prefill_idx,
+            generated: 1,
+            last_token: 42,
+            rng_state: 7,
+            queued_at: Instant::now(),
+            started_at: Instant::now(),
+            first_token_at: None,
+            last_token_at: None,
+            prompt_stats_sent: false,
+            scripted_chunks: None,
+            encoded_images: Vec::new(),
+            constraint: None,
+            pending_constraint: None,
+            suppression_mask: sup,
+            suffix_drafter: None,
+            yoco_dec_min_win_pos: 0,
+            cache_slide_jump: None,
+            used_cache_slide: false,
+            last_prefix_check_snaps: usize::MAX,
+        };
+        let ok_seq = make_seq(16, None, None, tx_ok.clone());
+        assert!(is_sarathi_decode_piggyback_eligible(&ok_seq));
+        let prefilling_seq = make_seq(8, None, None, tx_ok.clone());
+        assert!(!is_sarathi_decode_piggyback_eligible(&prefilling_seq));
+        let sup_seq = make_seq(16, Some(vec![0u32; 4]), None, tx_ok.clone());
+        assert!(!is_sarathi_decode_piggyback_eligible(&sup_seq));
+        let pred_seq = make_seq(16, None, Some(vec![1, 2, 3]), tx_ok);
+        assert!(!is_sarathi_decode_piggyback_eligible(&pred_seq));
     }
 }

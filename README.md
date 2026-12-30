@@ -1,6 +1,6 @@
-# DeepSeek-V4.1-Flash-1214 on Multi-GPU Blackwell (SM120) — Native Rust + CUDA Engine
+# DeepSeek-V4.1-Flash-1214 on Multi-GPU Blackwell Max-Q (SM120) — Native Rust + CUDA Engine
 
-A native Rust + Blackwell SM120 (`sm_120a`) inference engine built for [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (552B total MoE / 384 routed experts per layer, `topk=6`, 40 layers with 21-layer YOCO KV sharing, 4× CSA2 temporal compression, 189 GiB host Engram tables, native MXFP4 + MXFP8 + BF16, full **1,048,576-token** context window) on multi-GPU PCIe Gen 5 workstation hardware — benchmarked live on **2×, 3×, and 4× NVIDIA RTX PRO 6000 Blackwell Max-Q (96 GiB GDDR7)** and architected to scale natively across **arbitrary non-power-of-2 GPU counts `N = 1..=16`** (including 2, 3, 4, 7, 8, or 9 GPUs) as well as consumer **RTX 5090 (32 GiB, same `sm_120a` ISA — designed for, not yet tested on hardware)**.
+A native Rust + Blackwell SM120 (`sm_120a`) inference engine built for [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (552B total MoE / 384 routed experts per layer, `topk=6`, 40 layers with 21-layer YOCO KV sharing, 4× CSA2 temporal compression, 189 GiB host Engram tables, native MXFP4 + MXFP8 + BF16, full **1,048,576-token** context window) on multi-GPU PCIe Gen 5 workstation hardware — benchmarked live on **2×, 3×, and 4× NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GiB GDDR7, 300 W inner / 325 W outer = 1,250 W total, stock 14,001 MHz GDDR7 — no VRAM overclock)** and architected to scale natively across **arbitrary non-power-of-2 GPU counts `N = 1..=16`** (including 2, 3, 4, 7, 8, or 9 GPUs) as well as consumer **RTX 5090 (32 GiB, same `sm_120a` ISA — designed for, not yet tested on hardware)**.
 
 This repository (`ombori/deepseek-v4.1-flash-1214-rust-blackwell`) supersedes our earlier patched SGLang recipe ([`ombori/deepseek-v4-flash-0731-sglang-4x-rtx-pro-6000`](https://github.com/ombori/deepseek-v4-flash-0731-sglang-4x-rtx-pro-6000)) on the exact same 4× RTX PRO 6000 Blackwell workstation, replacing Python/PyTorch/FlashInfer/NCCL with a single zero-dependency Rust binary, custom SM120 block-scaled Tensor Core kernels (`mxf8f6f4.m16n8k32` + `ldmatrix.b8x16.b4x16_p64`), certified-exact progressive MXFP8 `lm_head`, zero-contention PCIe Gen 5 P2P collectives, Tensor-Core + Top-256 fused-Markov DSpark-5 speculative decoding, lossless **`prediction` Copy Drafts (`k=15/31`)**, **`CacheSlide`** in-place FP4 RoPE shift, three-tier **`O_DIRECT` `KvPark`** (GDDR7 + DDR5 + Gen-5 NVMe) KV persistence, and a native **Anthropic `/v1/messages` + OpenAI `/v1/responses` + `/v1/chat/completions`** coding-agent server with automatic `KvPark` anti-busting.
 
@@ -8,9 +8,9 @@ Derived from and inspired by Tobias Lütke's [`tobi/dgx-station-autoresearch`](h
 
 ---
 
-## Measured Performance on 4× RTX PRO 6000 Blackwell Max-Q
+## Measured Performance on 4× RTX PRO 6000 Blackwell Max-Q (300/325 W, Stock Clocks)
 
-Measured live on **4× NVIDIA RTX PRO 6000 Blackwell Max-Q 96 GiB GDDR7** (188 SMs/GPU, 1,792 GB/s GDDR7/GPU = 7.17 TB/s aggregate, 300 W Max-Q TDP), Threadripper PRO 9965WX (24c/48t, Zen 5 AVX-512), 251 GiB DDR5, ASUS Pro WS WRX90E-SAGE SE, PCIe 5.0 x16 per card (**no NVLink**), 8 TB Samsung 9100 PRO Gen-5 NVMe. Native MXFP4/MXFP8/BF16 precision, full **1,048,576-token** context window, exact math (`23 * 70 = 1610`), exact lossless `temperature > 0` sampling, **`232/232`** workspace unit tests passing (`155 ds-engine + 30 ds-server + 25 ds-frontend + 16 ds-cli + 6 ds-engram`), zero quality compromises.
+Measured live on **4× NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition 96 GiB GDDR7** (188 SMs/GPU, 1,792 GB/s GDDR7/GPU = 7.17 TB/s aggregate, **thermal-balanced Max-Q power cap: 300 W inner / 325 W outer = 1,250 W total — roughly half the 2,400 W TDP of 4× 600 W full Workstation cards; stock 3,090 MHz max graphics / 14,001 MHz GDDR7 clocks, no VRAM overclock**), Threadripper PRO 9965WX (24c/48t, Zen 5 AVX-512), 251 GiB DDR5, ASUS Pro WS WRX90E-SAGE SE, PCIe 5.0 x16 per card (**no NVLink**), 8 TB Samsung 9100 PRO Gen-5 NVMe, NVIDIA Driver `620.70.10`, CUDA `13.5.1`. Native MXFP4/MXFP8/BF16 precision, full **1,048,576-token** context window, exact math (`23 * 70 = 1610`), exact lossless `temperature > 0` sampling, **`244/244`** Rust workspace unit tests + **`18/18`** SM120 GPU bit-exactness tests passing, zero quality compromises.
 
 | Workload | E2E / Agg Throughput | Pure GPU / Decode Rate | TTFT / Wall | Notes |
 | --- | ---: | ---: | ---: | --- |
@@ -31,6 +31,52 @@ Measured live on **4× NVIDIA RTX PRO 6000 Blackwell Max-Q 96 GiB GDDR7** (188 S
 | **`CacheSlide` edit (`56.8k–65.4k` repo)** | **`11.61×–18.10×` TTFT** | **`96.5%–99.5%` hit** | **0.46–0.79 s** | Mid-file edit (`8.37s -> 0.46s` at 56.8k; `9.17s -> 0.79s` at 65.4k), `100%` exact recall |
 | **Full `1M` context (`1,025,840` tok)** | **`1/1` exact needle** | **`615.8k tok/s` eff** | **1.67 s warm / 1.86 s NVMe** | Restored from `O_DIRECT` `KvPark` L3 Gen-5 NVMe |
 | **Cold boot / incremental build** | **~20–65 s boot** | — | **~22–28 s build** | Single Rust binary, per-`.cu` mtime cache + `nvcc --threads 0` + `mold` |
+
+---
+
+## Public Leaderboard-Style Comparable Benchmarks (2026-12-30)
+
+All raw JSON outputs, exact commands, `nvidia-smi` clock/power/VRAM telemetry, and DSpark acceptance deltas live in [`bench/comparable/2026-12-30/`](./bench/comparable/2026-12-30/) ([`REPORT.md`](./bench/comparable/2026-12-30/REPORT.md)). Runs are **measure-only** on **4× RTX PRO 6000 Blackwell Max-Q (300/325 W = 1,250 W total, stock 14,001 MHz GDDR7, 1M ctx, 7.16M GPU KV pool, DSpark-5 ON)**. Greedy (`temp=0.0`) and stochastic (`temp=1.0`) suites are kept strictly separate.
+
+### A. Official `vok` Client (`temp=0.0` Greedy, `--no-thinking`, Measure-Only)
+Ran `vok 0.6.6` (`vok bench run ai/endpoint`, no `--submit`) against `http://127.0.0.1:8020`:
+- **Mandatory correctness gates:** **3/3 PASS** (`arithmetic: 17*23+91=482`, `json-schema`, `8K NIAH: ALPHA-QUARTZ-88`).
+- **Solo (`C=1`, 384 out):** `solo-conv` `75.7` (`80 ms`), `solo-prose` `75.4` (`108 ms`), `solo-code` `146.5` (`118 ms`), `solo-json` `188.3` (`113 ms`).
+- **Prefill (`C=1`):** `prefill-2k` `5,598 tok/s` (`430 ms` cold / **`15 ms` warm**), `prefill-16k` `6,797 tok/s` (`2,482 ms` cold / **`28 ms` warm**).
+- **Parallel & Swarm (`0` errors):** `C=8`: `641`, `C=16`: `920`, `C=32`: `1,175`, `C=64`: `1,693`, `C=128`: `2,072`, `C=256`: `2,920`, **`C=512`: `5,854.0 tok/s` (`838 W` = `6.99 tok/s/W`)**, **`C=1024`: `8,942.5 tok/s` (`1,012 W` = `8.84 tok/s/W`, `1,024/1,024` lanes)**.
+
+### B. `VokBench`-Style Code (`temp=1.0, top_p=0.95`, `ignore_eos=True`, `0%` hit) & `ModelPerf`-Style Chat (`temp=1.0, top_p=1.0`, `0%` hit)
+| Workload & Concurrency | In / Out (tok) | E2E tok/s | Decode tok/s | Per-User p50 | Total (In+Out) | TTFT p50 | DSpark (`tok/step`) | Err / TO |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `VokBench`-style `C=1` / `C=8` | 12,476 / 1,280 | 94.9 / 450.2 | 111.8 / 565.9 | 111.8 / 75.5 | 1,020 / 4,838 | 2.04s / 4.65s | ON (3.57 / 3.63) | 0 / 0 |
+| `VokBench`-style `C=128` / `C=256` | 12,476 / 1,280 | 1,017 / 1,241 | 1,991 / 2,890 | 15.6 / 11.3 | 10,927 / 13,341 | 78.8s / 150.5s | OFF (plain 1/step) | 0 / 0 |
+| `VokBench`-style `C=512` / **`C=1024`** | 12,476 / **8,258** in, 1,280 out | 1,572 / **2,463** | 4,736 / **7,075.3** | 9.2 / 6.9 | 16,893 / **18,356** | 278.5s / 346.8s | OFF (plain 1/step) | 0 / 0 |
+| `ModelPerf`-style `C=1` / `C=16` | 1,285 / 1,024 | 95.5 / 793.5 | 98.4 / 823.5 | 98.4 / 55.5 | 215 / 1,789 | 315ms / 1.24s | ON (2.87 / 2.59) | 0 / 0 |
+| `ModelPerf`-style `C=256` / `C=512` | 1,285 / 1,024 | 2,008 / 3,255 | 2,471 / 4,600 | 10.0 / 9.0 | 4,529 / 7,339 | 24.4s / 47.1s | ON (2.53) / OFF | 0 / 0 |
+| `ModelPerf`-style `C=1024` / **`C=4096`** | 1,311 / 1,329 in, 1,024 out | 3,780 / **5,647** | 6,320 / **9,893.4** | 6.2 / 2.4 | 8,617 / **12,975** | 111.5s / 318.7s | OFF (plain 1/step) | **0 / 0** |
+
+*(At `VokBench` `C=4096 × 8,258` cold uncached input = `33.8M` tokens, which exceeds the `7.16M` GPU KV pool by `4.7×` and timed out at the 600s client SLA; `4,096/4,096` timed out.)*
+
+### C. `rtx6kpro` Wiki & R38 Style (`temp=1.0, top_p=0.95`, 5×30s Windows + R38 Sieve 5× + 32K Cold Prefill)
+| Metric (`sage-infer`, 4× Max-Q 300/325 W stock, 1M ctx, DSpark K=5) | Measured Result | Reference Context (Different Hardware / Config — See [`REPORT.md`](./bench/comparable/2026-12-30/REPORT.md)) |
+| --- | ---: | --- |
+| `C=1` median (5×30s windows, 0 added ctx) | **`168.59 DEC`** (`168.31 E2E`, `DSpark 2.81–3.32`) | vLLM KK (`325 W +6000 OC`, 131K, K=7): `249.1`; vLLM R38 (`600 W`, 131K, K=7): `259.27` |
+| `C=8` median (5×30s windows, 0 added ctx) | **`535.46 DEC`** (`534.29 E2E`, `DSpark 3.65–3.89`) | vLLM KK: `805.5`; vLLM R38: `810.61` |
+| R38 Sieve 5× median (`reasoning_effort=75`) | **`196.97 tok/s`** (`181.3–202.3`, `54 ms` TTFT) | vLLM R38 (`600 W`, K=7): `375.58` |
+| `32K` cold prefill `C=1` median (`41,754` tok) | **`5,186.4 tok/s`** (`5.0k–6.8k`; jumps to `30.7k` at `C=16`) | vLLM KK / R38 (TP4 attn): `17,982` / `21,035`; FLARE (`600 W`): `32.7k–88.2k` |
+
+### D. Long Context (`32K` & `128K` in / `1,024` out, `temp=1.0, top_p=1.0`, Cold vs. Warm `KvPark` Separate)
+| Context & Concurrency | Cold (`0%` hit): E2E / DEC / TTFT p50 | Warm `KvPark` (`99.9–100%` hit): E2E / DEC / TTFT p50 | Warm vs Cold TTFT | Total Warm (In+Out) | Err / TO |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `32K` `C=1` / `C=16` | `88.8 / 150.8 / 4.74s` · `508.5 / 1,134 / 17.8s` | `136.2 / 137.9 / 92.5ms` · **`959.8 / 973 / 234ms`** | **51× / 76×** | `4.4k` / `30.7k` tok/s | 0 / 0 |
+| `32K` **`C=128`** | `581.8 / 3,028 / 182.0s` (`4.36M` cold in) | **`3,000.9 / 3,031 / 1.74s`** (`DSpark 3.47`) | **104×** | **`95,984 tok/s`** | 0 / 0 |
+| `128K` `C=1` / `C=16` | `30.0 / 113.7 / 25.1s` · `154.8 / 873 / 87.1s` | `108.3 / 109.9 / 139ms` · **`924.2 / 956 / 586ms`** | **181× / 149×** | `13.9k` / `118.2k` tok/s | 0 / 0 |
+| `128K` **`C=128`** | `163.4 / 2,522 / 750.0s` (**`17.5M` cold in!**) | **`2,896.3 / 3,015 / 4.06s`** (`16.6M` live KV) | **185×** | **`370,427 tok/s`** | **0 / 0** |
+
+> **Honest trade-offs & active optimization targets (exposed by the 2026-12-30 comparable sweep):**
+> 1. **Single-stream `C=1` cold prefill (`5.2k–7.2k tok/s`):** Because our engine runs DP=4 attention, a single `C=1` prefill executes attention on 1 GPU while the other 3 wait (multi-stream `C>=16` fills all 4 ranks and hits `30.7k–36.0k tok/s`). Adding TP=4 single-stream prefill is an active optimization target.
+> 2. **Low-concurrency stochastic decode (`rtx6kpro` `168.6` C1 / `535.5` C8):** We currently run fixed **DSpark K=5** on stock **300/325 W Max-Q** cards, whereas vLLM (`rtx6kpro`) and FLARE run **adaptive K=7** on 600 W full Workstation or `+6000` VRAM-overclocked cards.
+> 3. **Mid-concurrency `C=32..256` at `temp=1.0`:** Sharded stochastic DSpark currently requires `top_p=1.0` (falling back to plain 1 tok/step at `top_p=0.95` for `C>=32`), while at `top_p=1.0` fixed K=5 stays enabled through `C=256` even when low acceptance (`2.53 tok/step`) costs more than plain decode (`C=512` plain `4,600 DEC` > `C=256` K=5 `2,471 DEC`). Cost-priced adaptive K=7 -> K=0 trimming + sharded `top_p < 1.0` DSpark directly address both.
 
 ---
 
@@ -86,10 +132,10 @@ All three RTX PRO 6000 configurations below were **booted and benchmarked live**
 
 | Configuration | Aggregate VRAM | GDDR7 Experts (of 15,360) | Host UVA Spill | Measured `C=1` | Measured `C=16` | Speedup vs Naive Zero-Copy UVA |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **4× RTX PRO 6000 (96 GiB)** | 384 GiB | **15,360 (100%)** | **0** | **200–290.2 tok/s** | **1,264–1,433 tok/s** | Zero UVA traffic; scales to `C=8192` (`25.5k` GPU DEC) |
-| **3× RTX PRO 6000 (96 GiB)** | 288 GiB | **12,246 (79.7%)** | 3,114 (20.3%) | **87.9 tok/s** *(was 8.4)* | **569.1 tok/s** *(was 35.3)* | **`10.5×` (`C=1`) / `16.1×` (`C=16`)** via CE cold-UVA staging + LFU swap |
-| **2× RTX PRO 6000 (96 GiB)** | 192 GiB | **8,142 (53.0%)** | 7,218 (47.0%) | **74.7 tok/s** *(was 4.7)* | **327.2 tok/s** *(was 20.8)* | **`15.9×` (`C=1`) / `15.7×` (`C=16`)** via CE cold-UVA staging + LFU swap |
-| **1× RTX 5090 / 1× RTX PRO 6000** *(same `sm_120a`)* | 32–96 GiB | ~15%–25% | ~75%–85% | *Designed for, not yet tested* | *Designed for, not yet tested* | Auto-enables single-GPU CE staging + Lookahead + Zen 5 AVX-512 `q*` co-execution |
+| **4× RTX PRO 6000 Max-Q (96 GiB, 300/325 W stock)** | 384 GiB | **15,360 (100%)** | **0** | **200–290.2 tok/s** *(code)* | **1,264–1,433 tok/s** *(greedy)* | Zero UVA traffic; scales to `C=8192` (`25.5k` GPU DEC) |
+| **3× RTX PRO 6000 Max-Q (96 GiB, 300/325 W stock)** | 288 GiB | **12,246 (79.7%)** | 3,114 (20.3%) | **87.9 tok/s** *(was 8.4)* | **569.1 tok/s** *(was 35.3)* | **`10.5×` (`C=1`) / `16.1×` (`C=16`)** via CE cold-UVA staging + LFU swap |
+| **2× RTX PRO 6000 Max-Q (96 GiB, 300/325 W stock)** | 192 GiB | **8,142 (53.0%)** | 7,218 (47.0%) | **74.7 tok/s** *(was 4.7)* | **327.2 tok/s** *(was 20.8)* | **`15.9×` (`C=1`) / `15.7×` (`C=16`)** via CE cold-UVA staging + LFU swap |
+| **1× RTX 5090 / 1× RTX PRO 6000 Max-Q** *(same `sm_120a`)* | 32–96 GiB | ~15%–25% | ~75%–85% | *Designed for, not yet tested* | *Designed for, not yet tested* | Auto-enables single-GPU CE staging + Lookahead + Zen 5 AVX-512 `q*` co-execution |
 | **4×–8× RTX 5090 (32 GiB)** *(same `sm_120a`)* | 128–256 GiB | ~25%–65% | ~35%–75% | *Designed for, not yet tested* | *Designed for, not yet tested* | Auto-disables DSpark (`<40 GiB/GPU`) to free `+7 GiB/GPU` for hot experts |
 | **7×–9× RTX PRO 6000 (96 GiB)** | 672–864 GiB | **15,360 (100%)** | **0** | *Designed for, not yet tested* | *Designed for, not yet tested* | Arbitrary non-power-of-2 DP/EP ring; `1.75×–2.25×` 4-GPU KV capacity |
 
@@ -99,7 +145,7 @@ All three RTX PRO 6000 configurations below were **booted and benchmarked live**
 
 ## How This Compares to Datacenter GPUs (and What Should Transfer Back)
 
-How does a single air-cooled **4× RTX PRO 6000 Blackwell Max-Q** workstation (`~$35k–$45k`, 1,200 W GPU power, PCIe 5.0, no NVLink) stack up against datacenter systems running DeepSeek-V4.1-Flash-1214, and which of our findings should transfer well to H200 / B200 / GB300 clusters?
+How does a single air-cooled **4× RTX PRO 6000 Blackwell Max-Q** workstation (`~$35k–$45k`, 1,250 W thermal-balanced Max-Q GPU cap: 300 W inner / 325 W outer, stock clocks, PCIe 5.0, no NVLink) stack up against datacenter systems running DeepSeek-V4.1-Flash-1214, and which of our findings should transfer well to H200 / B200 / GB300 clusters?
 
 | System | Total VRAM | Aggregate Memory BW | Interconnect | Architectural Envelope & Position |
 | --- | ---: | ---: | --- | --- |
@@ -287,6 +333,8 @@ This engine builds directly on the open research and engineering community:
 - **Ash Hart — [`ashhart/HKV` (HorizonKV)](https://github.com/ashhart/HKV)** & **Symbolia-Assurance — [`Symbolia-Assurance/hybrid-cls-v2` (`HKV-CUDA-L4`)](https://github.com/Symbolia-Assurance/hybrid-cls-v2)**: Zero-page-cache `O_DIRECT` NVMe KV tiering and coding-agent incremental KV lifecycle insights that directly informed our `O_DIRECT` `KvPark` L3 engine.
 - **Dao-AILab — [`Dao-AILab/quack`](https://github.com/Dao-AILab/quack)**: Reference for SM120 `ldmatrix.sync.aligned.m8n16.x4.shared::cta.b8x16.b4x16_p64` bit packing (`FP4_SHIFT_BITS = 2`).
 - **Andrej Karpathy — [`karpathy/autoresearch`](https://github.com/karpathy/autoresearch)**: Autonomous hypothesis-driven measurement and optimization workflow.
+- **Local Inference Lab — [`local-inference-lab/rtx6kpro`](https://github.com/local-inference-lab/rtx6kpro) & [`B12X`](https://github.com/local-inference-lab/b12x)**: Rigorous RTX PRO 6000 Blackwell Max-Q & Workstation serving methodology (`karmic-kraken-serving`, R38 Sieve) and compatible padded-graph cost-priced adaptive DSpark K=7 verification design (`vLLM #748`).
+- **NVIDIA FLARE**, **0xSero — [`0xSero/deepseek-v4.1-flash-4x-rtx-pro-6000`](https://github.com/0xSero/deepseek-v4.1-flash-4x-rtx-pro-6000)**, **HyperFlare — [`hyperflare_86kd`](https://github.com/a775828b-dot/hyperflare_86kd)**, **VokBench (`vok`)**, and **ModelPerf.ai**: Comparable DeepSeek-V4.1-Flash serving methodologies, multi-GPU MTP-7/TP4 insights, and standardized OpenAI endpoint benchmark suites.
 - **Ombori (prior workstation setup) — [`ombori/deepseek-v4-flash-0731-sglang-4x-rtx-pro-6000`](https://github.com/ombori/deepseek-v4-flash-0731-sglang-4x-rtx-pro-6000)**: Earlier SGLang workstation recipe on this same 4× RTX PRO 6000 hardware, now superseded by this repository.
 
 ---

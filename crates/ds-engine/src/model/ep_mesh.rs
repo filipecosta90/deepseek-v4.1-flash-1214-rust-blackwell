@@ -72,7 +72,7 @@ pub(crate) struct EpBlockCopyDesc {
 #[derive(Debug)]
 pub(crate) struct DpRestoreReq {
     pub(crate) seq_slot: usize,
-    pub(crate) prompt_tokens: Vec<u32>,
+    pub(crate) prompt_tokens: Arc<[u32]>,
     pub(crate) prompt_images: Vec<crate::image_prefix::ImageSpan>,
     pub(crate) cache_salt: Option<String>,
     pub(crate) current_pos: usize,
@@ -180,8 +180,12 @@ pub(crate) enum EpCommand {
     },
     /// DP-Attention lockstep decode / packed short-prefill step on worker ranks.
     DpForwardRealStep(super::dp_attn::DpWorkerStepCmd),
-    /// DP-Attention multi-stream `nb x 5` DSpark-5 greedy draft step on worker ranks.
+    /// DP-Attention multi-stream `nb x 5` DSpark-5 draft step on worker ranks.
     DpDsparkDraftBatch(super::dp_attn::DpDsparkDraftBatchCmd),
+    /// Wave 34.5: DP-Attention zero-gather sharded stochastic DSpark-5 rejection verify chunk.
+    DpShardedRejectVerify(super::dp_attn::DpShardedRejectVerifyCmd),
+    /// Wave 35C: DP-Attention post-L39 sparse-row `lm_head` + sharded sampling / chunked gather.
+    DpSampleEmitRows(super::dp_attn::DpSampleEmitRowsCmd),
     /// DP-Attention chunked vocab gather to Rank 0 for stochastic / constrained sampling.
     DpGatherVocabChunk {
         row_off: usize,
@@ -531,9 +535,7 @@ impl Gb300ModelRunner {
                     if let Some(p) = self.slot_enc_min_win_pos.get_mut(su) {
                         *p = enc_min_win_pos;
                     }
-                    if let Some(p) = self.slot_dec_min_win_pos.get_mut(su) {
-                        *p = dec_min_win_pos;
-                    }
+                    self.set_local_slot_dec_min_win_pos(su, dec_min_win_pos);
                 }
                 self.worker_forward_real_prefill_large(
                     seq_slot,
@@ -600,6 +602,7 @@ impl Gb300ModelRunner {
             }
             EpCommand::KvReleaseSlot { seq_slot } => {
                 self.reset_slot_prefix_blocks(seq_slot);
+                self.set_local_slot_dec_min_win_pos(seq_slot, 0);
                 Ok(())
             }
             EpCommand::KvRestoreFromBounce(payload) => self.worker_restore_prefix_from_bounce(&payload),
@@ -630,6 +633,8 @@ impl Gb300ModelRunner {
             }
             EpCommand::DpForwardRealStep(cmd) => self.worker_dp_forward_real_step(&cmd),
             EpCommand::DpDsparkDraftBatch(cmd) => self.worker_dp_dspark_draft_batch(&cmd),
+            EpCommand::DpShardedRejectVerify(cmd) => self.worker_dp_sharded_reject_verify(&cmd),
+            EpCommand::DpSampleEmitRows(cmd) => self.worker_dp_sample_emit_rows(&cmd),
             EpCommand::DpGatherVocabChunk { row_off, n_rows } => {
                 self.worker_dp_gather_vocab_chunk(row_off, n_rows)
             }
@@ -729,9 +734,7 @@ impl Gb300ModelRunner {
                 capture_mtp,
             } => self.capture_prefill_window_block(seq_slot, end_pos, capture_mtp),
             EpCommand::DpSetSlotDecMinWinPos { seq_slot, pos } => {
-                if let Some(p) = self.slot_dec_min_win_pos.get_mut(seq_slot) {
-                    *p = pos;
-                }
+                self.set_local_slot_dec_min_win_pos(seq_slot, pos);
                 Ok(())
             }
             EpCommand::FlushAsync => {
@@ -881,13 +884,12 @@ impl Gb300ModelRunner {
         if let Some(enc_m) = self.slot_enc_min_win_pos.get_mut(p.seq_slot) {
             *enc_m = if p.best_enc_replay { p.best_len } else { 0 };
         }
-        if let Some(dec_m) = self.slot_dec_min_win_pos.get_mut(p.seq_slot) {
-            *dec_m = if !p.use_tail_ring && !p.best_enc_replay {
-                p.best_len
-            } else {
-                0
-            };
-        }
+        let dec_min = if !p.use_tail_ring && !p.best_enc_replay {
+            p.best_len
+        } else {
+            0
+        };
+        self.set_local_slot_dec_min_win_pos(p.seq_slot, dec_min);
         self.stream.sync().map_err(|e| anyhow!("{e}"))?;
         Ok(())
     }

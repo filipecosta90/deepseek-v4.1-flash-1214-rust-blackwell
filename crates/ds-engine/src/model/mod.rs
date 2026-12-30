@@ -11,7 +11,7 @@ use crate::nums::{
     addr_ptr_mut, count_i32, dim_i16, id_f32, id_usize, idx_usize, ptr_usize,
     ptr_usize_mut, size_f32, size_f64, token_u32, wide_f32,};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::metrics::{EngineMetrics, FlightPhase, FlightSubop};
@@ -1028,6 +1028,8 @@ pub struct ScratchBuffers {
     pub max_seq_len: usize,
     /// `[B]`
     pub d_seq_slots: UvaPinnedBuf<i32>,
+    /// `[max_batch]` per-slot minimum valid decoder SWA position (`0` = unmasked; CUDA Graph safe UVA).
+    pub d_slot_dec_min_win_pos: UvaPinnedBuf<i32>,
     /// `[B, 128 + 512 = 640]`
     pub d_active_topk_idxs: DeviceBuf<i32>,
     /// `[B, 6144]` x 2 (layers 1 & 14, Grace UVA!)
@@ -1115,8 +1117,9 @@ impl ScratchBuffers {
         engram_cap: usize,
     ) -> Result<Self> {
         ensure!(
-            max_batch > 0 && max_batch <= DP_MAX_LOCAL_BATCH,
-            "ScratchBuffers::alloc max_batch ({max_batch}) must be in 1..={DP_MAX_LOCAL_BATCH}"
+            max_batch > 0 && max_batch <= DP_MAX_LOCAL_BATCH + 1,
+            "ScratchBuffers::alloc max_batch ({max_batch}) must be in 1..={}",
+            DP_MAX_LOCAL_BATCH + 1
         );
         let d = ds41::HIDDEN_SIZE;
         let hc = ds41::HC_MULT;
@@ -1302,6 +1305,12 @@ impl ScratchBuffers {
             },
             max_seq_len,
             d_seq_slots: UvaPinnedBuf::alloc(max_batch)?,
+            d_slot_dec_min_win_pos: {
+                let mut d = UvaPinnedBuf::alloc(max_batch)?;
+                d.as_mut_slice().fill(0);
+                std::sync::atomic::fence(Ordering::Release);
+                d
+            },
             d_active_topk_idxs: DeviceBuf::alloc(max_batch * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK))?,
             engram_emb_uva: [
                 UvaPinnedBuf::alloc(if full { engram_cap.max(max_batch) * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM } else { 1 })?,
@@ -2627,14 +2636,25 @@ pub(crate) fn schedule_dspark_varlen_by_confidence(
     lens
 }
 
-/// Maximum concurrent streams drafted together in one batched `DSpark`-5 CUDA graph (`DP=N`).
-pub const DSPARK_MAX_BATCH_STREAMS: usize = 256;
-/// Maximum parallel draft tokens in one batched `DSpark`-5 graph (`128 * 5 = 640`).
+/// Maximum concurrent streams drafted together in one batched `DSpark`-5 decode step (`DP=N`).
+pub const DSPARK_MAX_BATCH_STREAMS: usize = 1024;
+/// Maximum parallel draft tokens across `DSPARK_MAX_BATCH_STREAMS` (`1024 * 5 = 5120`).
 pub const DSPARK_MAX_BATCH_TOKENS: usize = DSPARK_MAX_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE;
-/// Maximum concurrent streams for stochastic (`temp > 0`) `draft_logits_batch` staging (`8 * 5 = 40`).
+/// Maximum concurrent streams for legacy full-vocab stochastic (`temp > 0`) `draft_logits_batch` staging (`8 * 5 = 40`).
 pub const DSPARK_MAX_PROB_BATCH_STREAMS: usize = 8;
+/// Maximum concurrent streams for zero-gather DP-Attention sharded stochastic batched `DSpark`-5 (`256 * 5 = 1280`).
+pub const DSPARK_MAX_DP_PROB_BATCH_STREAMS: usize = 256;
 /// Maximum per-rank local draft tokens in `DsparkBatchScratch` under `DP=N` (`64 * 5 = 320` -> 73 MiB).
 pub const DSPARK_MAX_LOCAL_BATCH_TOKENS: usize = 64 * ds41::DSPARK_BLOCK_SIZE;
+
+/// Env toggle for Wave 34.5 zero-gather DP-Attention sharded stochastic batched `DSpark`-5 (`SAGE_DP_PROB_DSPARK`, default ON).
+#[inline]
+pub(super) fn dp_prob_dspark_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_DP_PROB_DSPARK").map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
 
 /// Compact `HBM3e` activation scratch for batched multi-stream `DSpark`-5 drafting.
 #[derive(Debug)]
@@ -2816,6 +2836,30 @@ pub struct DsparkState {
     pub d_reject_tokens: UvaPinnedBuf<u32>,
     /// `[8]`
     pub d_reject_count: UvaPinnedBuf<u32>,
+    /// Wave 34.5: Maximum concurrent streams allocated for zero-gather DP-Attention sharded stochastic DSpark-5 (`0`, `64`, `128`, or `256`).
+    pub dp_prob_max_streams: usize,
+    /// Wave 34.5: Per-rank vocab-sharded Markov-augmented draft logits `[dp_prob_max_streams * 5, head_local_vocab]` (`f32`).
+    pub dp_prob_draft_local_logits: Option<DeviceBuf<f32>>,
+    /// Wave 34.5: Per-stream temperatures `[DSPARK_MAX_DP_PROB_BATCH_STREAMS]` (host UVA, 0 VRAM).
+    pub d_dp_prob_temps: UvaPinnedBuf<f32>,
+    /// Wave 34.5: Per-(step, stream) SplitMix64 RNG seeds `[DSPARK_MAX_DP_PROB_BATCH_STREAMS * 5]` (host UVA, 0 VRAM).
+    pub d_dp_prob_seeds: UvaPinnedBuf<u64>,
+    /// Wave 34.5: Per-(step, stream) exact draft probabilities `q(d_j)` written by draft on Rank 0 (host UVA, 0 VRAM).
+    pub d_dp_prob_step_q: UvaPinnedBuf<f32>,
+    /// Wave 34.5: Stream-major `[n_streams, k_steps]` draft token IDs for sharded reject-verify (host UVA, 0 VRAM).
+    pub d_dp_prob_verify_draft_ids: UvaPinnedBuf<u32>,
+    /// Wave 34.5: Stream-major `[n_streams, k_steps]` exact `q(d_j)` probs for sharded reject-verify (host UVA, 0 VRAM).
+    pub d_dp_prob_verify_q_probs: UvaPinnedBuf<f32>,
+    /// Wave 34.5: Stream-major `[n_streams, k_steps + 1]` verified output tokens written on Rank 0 (host UVA, 0 VRAM).
+    pub d_dp_prob_out_toks: UvaPinnedBuf<u32>,
+    /// Wave 34.5: Per-stream verified token counts `[n_streams]` written on Rank 0 (host UVA, 0 VRAM).
+    pub d_dp_prob_out_counts: UvaPinnedBuf<u32>,
+    /// Wave 34.5: Rank-0 map `orig_stream_idx -> draft_slot` inside `dp_prob_draft_local_logits` from the most recent sharded stochastic draft.
+    pub dp_prob_last_draft_slots: Vec<usize>,
+    /// Wave 34.5: Rank-0 exact `q(d_j)` probabilities `[orig_stream_idx][0..5]` from the most recent sharded stochastic draft.
+    pub dp_prob_last_q_probs: Vec<[f32; 5]>,
+    /// Wave 34.5: True iff `dp_prob_draft_local_logits` holds live Markov-augmented logits for the current decode batch.
+    pub dp_prob_last_valid: bool,
     /// Greedy draft graph, lauched to propose the normal-path token.
     pub draft_graph: Option<CudaGraphExec>,
     /// Exact non-greedy draft graph, lauched to propose one token.
@@ -3391,12 +3435,20 @@ pub struct Gb300ModelRunner {
     pub(super) shared_engram: Option<ep_mesh::SharedEngramPtrs>,
     /// True arbitrary-N DP-Attention (`DP=N` attention + `EP=N` MoE) mode flag.
     pub dp_attn_enabled: bool,
+    /// Wave 34C: When `true`, every DP rank holds the full un-sliced `shared_w13`/`shared_w2`
+    /// (`[4608, 5120]` / `[5120, 2304]`) so local Shared Expert overlaps concurrently with 0-SM `CE_AG`!
+    pub dp_shared_full: bool,
     /// Per-GPU compact MoE & LM-head scratch buffers for `DP=N` (`B_global <= 512`).
     pub(super) dp_scratch: Option<dp_attn::DpScratch>,
     /// Persistent L3 Gen-5 NVMe `kvpark` prefix cache + shared DDR5 L2 mirror (`/var/lib/kvpark-sage`).
     pub(super) kvpark_l3: Option<Arc<kvpark_l3::KvParkL3>>,
     /// Shared cross-rank L1 GDDR7 prefix ownership & free KV page index for soft session pinning.
     pub(super) dp_l1_index: Option<Arc<prefix_cache::DpL1PrefixIndex>>,
+    /// Wave 35C: Cross-rank lock-free mirror of logical page 0 (`[max_batch * ep_size]`) for O(1)
+    /// zero-IPC `slot_prefix_group_id` across all DP ranks.
+    dp_slot_prefix_group: Option<Arc<[AtomicU64]>>,
+    /// Wave 35C: Per-global-slot trailing 3-token compressed Engram history for `forward_dp_step_skip_lm_head_and_sample_rows`.
+    pub(super) dp_slot_engram_hist: Vec<[i64; 3]>,
     /// Shared CPU barrier across all `ep_size` ranks (`None` when `ep_size == 1`), used after
     /// one-time cuBLASLt plan warmups so no rank enters a P2P Ring while another is inside `cuLibraryLoadData`.
     pub(super) ep_barrier: Option<Arc<std::sync::Barrier>>,
@@ -3727,6 +3779,17 @@ fn load_stacked_fp8_w13_hbm_sliced(
     })
 }
 
+/// Returns `true` when Wave 34C un-sliced DP Shared Expert + `CE_AG` overlap is enabled
+/// (`SAGE_DP_SHARED_OVERLAP`, default ON when `ep_size > 1` and `est_post_weight_free_gib >= 16 GiB`).
+#[inline]
+pub(super) fn dp_shared_overlap_env_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_DP_SHARED_OVERLAP")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
@@ -3743,6 +3806,7 @@ fn load_layer_slabs(
     ep_rank: usize,
     ep_size: usize,
     replicas_per_layer: usize,
+    full_shared: bool,
     seed_hits: Option<&[u64]>,
     staging: &mut UvaPinnedBuf<u8>,
     stream: &CudaStream,
@@ -4100,21 +4164,34 @@ fn load_layer_slabs(
         wo_b: load_fp8_hbm(store, &format!("{p}.attn.wo_b"), stream)?,
         gate_weight: load_u16_hbm(store, &format!("{p}.ffn.gate.weight"), stream)?,
         gate_bias: load_f32_hbm(store, &format!("{p}.ffn.gate.bias"), stream)?,
-        shared_w2: load_fp8_hbm_k_sliced(
-            store,
-            &format!("{p}.ffn.shared_experts.w2"),
-            ep_rank,
-            ep_size,
-            stream,
-        )?,
-        shared_w13: load_stacked_fp8_w13_hbm_sliced(
-            store,
-            &format!("{p}.ffn.shared_experts.w1"),
-            &format!("{p}.ffn.shared_experts.w3"),
-            ep_rank,
-            ep_size,
-            stream,
-        )?,
+        shared_w2: if full_shared {
+            load_fp8_hbm(store, &format!("{p}.ffn.shared_experts.w2"), stream)?
+        } else {
+            load_fp8_hbm_k_sliced(
+                store,
+                &format!("{p}.ffn.shared_experts.w2"),
+                ep_rank,
+                ep_size,
+                stream,
+            )?
+        },
+        shared_w13: if full_shared {
+            load_stacked_fp8_w13_hbm(
+                store,
+                &format!("{p}.ffn.shared_experts.w1"),
+                &format!("{p}.ffn.shared_experts.w3"),
+                stream,
+            )?
+        } else {
+            load_stacked_fp8_w13_hbm_sliced(
+                store,
+                &format!("{p}.ffn.shared_experts.w1"),
+                &format!("{p}.ffn.shared_experts.w3"),
+                ep_rank,
+                ep_size,
+                stream,
+            )?
+        },
         hbm_expert_slab,
         uva_expert_slab,
         n_routed_experts: max_experts,
@@ -4450,7 +4527,7 @@ impl DsparkState {
             main_x: DeviceBuf::alloc(max_batch * ds41::HIDDEN_SIZE)?,
             main_kv_raw: DeviceBuf::alloc(max_batch * ds41::HEAD_DIM)?,
             window_kv,
-            self_kv: DeviceBuf::alloc(DSPARK_MAX_BATCH_TOKENS * COMP_KV_BYTES)?,
+            self_kv: DeviceBuf::alloc(batch_scratch_tokens * COMP_KV_BYTES)?,
             d_seed_pos: UvaPinnedBuf::alloc(max_batch)?,
             d_seed_slots: UvaPinnedBuf::alloc(max_batch)?,
             d_draft_tids: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
@@ -4458,7 +4535,7 @@ impl DsparkState {
             d_draft_slots: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
             d_start_pos: UvaPinnedBuf::alloc(1)?,
             d_topk_idxs: DeviceBuf::alloc(
-                DSPARK_MAX_BATCH_TOKENS * (ds41::SLIDING_WINDOW + ds41::DSPARK_BLOCK_SIZE),
+                batch_scratch_tokens * (ds41::SLIDING_WINDOW + ds41::DSPARK_BLOCK_SIZE),
             )?,
             d_out_ids: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE + 1)?,
             d_batch_draft_tids: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
@@ -4484,6 +4561,28 @@ impl DsparkState {
                 DSPARK_MAX_BATCH_STREAMS * (ds41::DSPARK_BLOCK_SIZE + 1),
             )?,
             d_reject_count: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS)?,
+            dp_prob_max_streams: 0,
+            dp_prob_draft_local_logits: None,
+            d_dp_prob_temps: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS)?,
+            d_dp_prob_seeds: UvaPinnedBuf::alloc(
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE,
+            )?,
+            d_dp_prob_step_q: UvaPinnedBuf::alloc(
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE,
+            )?,
+            d_dp_prob_verify_draft_ids: UvaPinnedBuf::alloc(
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE,
+            )?,
+            d_dp_prob_verify_q_probs: UvaPinnedBuf::alloc(
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE,
+            )?,
+            d_dp_prob_out_toks: UvaPinnedBuf::alloc(
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * (ds41::DSPARK_BLOCK_SIZE + 1),
+            )?,
+            d_dp_prob_out_counts: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS)?,
+            dp_prob_last_draft_slots: Vec::new(),
+            dp_prob_last_q_probs: Vec::new(),
+            dp_prob_last_valid: false,
             draft_graph: None,
             draft_prob_graph: None,
             draft_prob_graph_k3: None,
@@ -4524,7 +4623,7 @@ impl Gb300ModelRunner {
 
         let mut staging = UvaPinnedBuf::<u8>::alloc(12 * EXP_STRIDE)?;
         let (l0, hbm_exp, uva_exp) = load_layer_slabs(
-            store, 0, 16, 12, 0, 1, 0, None, &mut staging, &stream, &mut |_| {},
+            store, 0, 16, 12, 0, 1, 0, false, None, &mut staging, &stream, &mut |_| {},
         )?;
         ensure!(hbm_exp == 12, "probe must have 12 HBM3e experts (75%)");
         ensure!(uva_exp == 4, "probe must have 4 Grace-C2C UVA experts (25%)");
@@ -4651,9 +4750,12 @@ impl Gb300ModelRunner {
             ep_size: 1,
             shared_engram: None,
             dp_attn_enabled: false,
+            dp_shared_full: false,
             dp_scratch: None,
             kvpark_l3: None,
             dp_l1_index: None,
+            dp_slot_prefix_group: None,
+            dp_slot_engram_hist: Vec::new(),
             ep_barrier: None,
             warmed_prefill_m: std::collections::HashSet::new(),
             ep_pool: None,
@@ -4761,7 +4863,7 @@ impl Gb300ModelRunner {
         let seed_cache = load_hot_expert_cache(ds41::NUM_HIDDEN_LAYERS, ds41::N_ROUTED_EXPERTS);
         let dp_attn_enabled = ep_size > 1
             && std::env::var("SAGE_DP_ATTN").ok().as_deref() != Some("0");
-        let (local_max_batch, dp_max_global_b) = if dp_attn_enabled {
+        let (local_max_batch, dp_max_global_b, dp_shared_full) = if dp_attn_enabled {
             let min_gpu_free_gib = mesh
                 .initial_free_bytes
                 .iter()
@@ -4788,22 +4890,36 @@ impl Gb300ModelRunner {
                 .div_ceil(ep_size)
                 .clamp(16, vram_lmb_cap);
             let gmb = (lmb * ep_size).min(dp_attn::DP_MAX_GLOBAL_TOKENS);
-            (lmb, gmb)
+            let full_shared = dp_shared_overlap_env_enabled() && est_post_weight_free_gib >= 11.0;
+            (lmb, gmb, full_shared)
         } else {
             let lmb = max_batch.clamp(16, MAX_RUNNER_TOKENS);
-            (lmb, lmb)
+            (lmb, lmb, false)
         };
         if dp_attn_enabled {
             info!(
                 ep_size,
                 local_max_batch,
                 dp_max_global_b,
+                dp_shared_full,
                 "Enabling True Arbitrary-N DP-Attention (DP=N Attention + EP=N MoE)"
             );
         }
-        let max_batch = local_max_batch;
+        // Reserve 1 extra local KV slot (`local_max_batch`) under DP-Attention exclusively as a
+        // crash-proof dummy KV sink for Wave 34C bucket-padded CUDA Graph rows (`pos = 0`).
+        // Scheduler caps global slots at `dp_max_global_b = local_max_batch * ep_size`, so every
+        // real local slot is strictly `< local_max_batch < max_batch` and never aliases this sink.
+        let max_batch = if dp_attn_enabled {
+            local_max_batch + 1
+        } else {
+            local_max_batch
+        };
         let shared_kvpark_l3 = kvpark_l3::KvParkL3::open_default().map(Arc::new);
         let shared_dp_l1_index = dp_attn_enabled.then(|| Arc::new(prefix_cache::DpL1PrefixIndex::new()));
+        let shared_dp_slot_prefix_group: Option<Arc<[AtomicU64]>> = dp_attn_enabled.then(|| {
+            let v: Vec<AtomicU64> = (0..max_batch * ep_size).map(|_| AtomicU64::new(0)).collect();
+            Arc::from(v)
+        });
         let shared_ep_barrier = (ep_size > 1).then(|| Arc::new(std::sync::Barrier::new(ep_size)));
 
         // Precompute YaRN + SW 1M RoPE tables ONCE on Zen 5 CPU cores, then H2D to every GPU in parallel!
@@ -4886,6 +5002,7 @@ impl Gb300ModelRunner {
             let vision_ref = &vision;
             let kvpark_ref = &shared_kvpark_l3;
             let dp_l1_ref = &shared_dp_l1_index;
+            let dp_prefix_grp_ref = &shared_dp_slot_prefix_group;
             let ep_bar_ref = &shared_ep_barrier;
             let yarn_ref = &rope_yarn_host;
             let sw_ref = &rope_sw_host;
@@ -4991,7 +5108,12 @@ impl Gb300ModelRunner {
                             .count();
                         let total_local_experts = ds41::NUM_HIDDEN_LAYERS * local_per_layer_max;
                         let extra_high_batch_reserve =
-                            max_batch.saturating_sub(1024) * (6 * 1024 * 1024);
+                            local_max_batch.saturating_sub(1024) * (6 * 1024 * 1024);
+                        let full_shared_extra_bytes = if dp_shared_full {
+                            1_100 * 1024 * 1024usize
+                        } else {
+                            0
+                        };
                         let post_reserve = if !load_dspark {
                             8 * 1024 * 1024 * 1024usize + extra_high_batch_reserve
                         } else if ep_size >= 4 {
@@ -4999,8 +5121,11 @@ impl Gb300ModelRunner {
                         } else {
                             15 * 1024 * 1024 * 1024usize + extra_high_batch_reserve
                         };
-                        let avail_for_experts = free_after_head_b
-                            .saturating_sub(HBM_BACKBONE_DENSE_ESTIMATE_BYTES + post_reserve);
+                        let avail_for_experts = free_after_head_b.saturating_sub(
+                            HBM_BACKBONE_DENSE_ESTIMATE_BYTES
+                                + full_shared_extra_bytes
+                                + post_reserve,
+                        );
                         let raw_hbm_slots = avail_for_experts / EXP_STRIDE;
                         let req_replicas_total = std::env::var("SAGE_EPLB_REPLICA_EXPERTS")
                             .ok()
@@ -5064,6 +5189,7 @@ impl Gb300ModelRunner {
                                 ep_rank,
                                 ep_size,
                                 replicas_per_layer,
+                                dp_shared_full,
                                 seed_ref.map(|c| c[lid].as_slice()),
                                 &mut staging,
                                 &stream,
@@ -5190,8 +5316,14 @@ impl Gb300ModelRunner {
                         let comp_st_bytes = 6 * max_batch * COMP_STATE_RING * ds41::HEAD_DIM * 4;
                         let local_misc_bytes = max_batch * (208 * 1024) + 144 * 1024 * 1024;
                         let dp_bytes = if dp_attn_enabled {
+                            let shared_extra = if dp_shared_full {
+                                dp_max_global_b * (ds41::MOE_INTERMEDIATE_SIZE * 6)
+                            } else {
+                                0
+                            };
                             dp_max_global_b * (64 * 1024)
                                 + dp_max_global_b.min(2048) * head_local_vocab * 4
+                                + shared_extra
                                 + 16 * 1024 * 1024
                         } else {
                             0
@@ -5250,6 +5382,25 @@ impl Gb300ModelRunner {
                         scratch.sub_out_f32.zero_async(&stream)?;
                         for src in &mut scratch.paged_kv {
                             let _ = src.prefault_hbm_and_bind_grace(&stream)?;
+                        }
+                        if dp_attn_enabled {
+                            // Pre-map logical page 0 for the reserved dummy tail local slot
+                            // (`max_batch - 1 == local_max_batch`) across all 4 paged KV sources
+                            // so Wave 34C bucket-padded CUDA Graph dummy rows (`pos = 0`) never
+                            // touch unmapped pages or any real sequence's KV cache.
+                            let dummy_slot = max_batch - 1;
+                            for src in &mut scratch.paged_kv {
+                                let ok = src.ensure_writable_page(dummy_slot, 0, 0, &stream);
+                                ensure!(
+                                    ok,
+                                    "failed to reserve dummy KV page 0 for slot {dummy_slot}"
+                                );
+                            }
+                            if let Some(ref tbl) = *dp_prefix_grp_ref
+                                && let Some(pkv0) = scratch.paged_kv.first_mut()
+                            {
+                                pkv0.attach_shared_slot_phys0(Arc::clone(tbl), ep_rank, ep_size);
+                            }
                         }
                         for buf in &mut scratch.comp_kv_state {
                             buf.zero_async(&stream)?;
@@ -5358,13 +5509,50 @@ impl Gb300ModelRunner {
                                     remaining_cluster_free.saturating_sub(cluster_max_mxfp4_needed);
                                 need_pack_sync = true;
                             }
-                            let topk_elems = DSPARK_MAX_BATCH_TOKENS * DSPARK_MARKOV_TOPK;
+                            let topk_elems = DSPARK_MAX_LOCAL_BATCH_TOKENS * DSPARK_MARKOV_TOPK;
                             let topk_bytes = topk_elems * std::mem::size_of::<u64>();
                             if remaining_cluster_free
                                 >= topk_bytes.saturating_add(128 * 1024 * 1024)
                             {
                                 dsp.dspark_markov_topk_pairs =
                                     Some(DeviceBuf::<u64>::alloc(topk_elems)?);
+                                remaining_cluster_free =
+                                    remaining_cluster_free.saturating_sub(topk_bytes);
+                            }
+                            // Wave 34.5: Allocate per-rank sharded draft-logit buffer for zero-gather
+                            // DP-Attention stochastic batched DSpark-5 (`C = 2..=256`, post-KV so KV
+                            // cache is never shrunk!). Every rank computes the exact same tier from
+                            // cluster-uniform `remaining_cluster_free` and `max_local_vocab`.
+                            if dp_attn_enabled && ep_size > 1 && dp_prob_dspark_enabled() {
+                                let max_local_vocab =
+                                    (ds41::VOCAB_SIZE / 128).div_ceil(ep_size) * 128;
+                                let cap_streams =
+                                    dp_max_global_b.min(DSPARK_MAX_DP_PROB_BATCH_STREAMS);
+                                let tiers: &[(usize, usize)] = &[
+                                    (256, 512 * 1024 * 1024),
+                                    (128, 384 * 1024 * 1024),
+                                    (64, 256 * 1024 * 1024),
+                                ];
+                                for &(tier_s, reserve_b) in tiers {
+                                    let streams = tier_s.min(cap_streams);
+                                    if streams < 2 {
+                                        continue;
+                                    }
+                                    let cluster_needed = streams
+                                        * ds41::DSPARK_BLOCK_SIZE
+                                        * max_local_vocab
+                                        * std::mem::size_of::<f32>();
+                                    if remaining_cluster_free
+                                        >= cluster_needed.saturating_add(reserve_b)
+                                    {
+                                        let elems =
+                                            streams * ds41::DSPARK_BLOCK_SIZE * head_local_vocab;
+                                        dsp.dp_prob_draft_local_logits =
+                                            Some(DeviceBuf::<f32>::alloc(elems)?);
+                                        dsp.dp_prob_max_streams = streams;
+                                        break;
+                                    }
+                                }
                             }
                         }
                         if need_pack_sync {
@@ -5410,6 +5598,10 @@ impl Gb300ModelRunner {
                                 dspark_topk_markov = dspark
                                     .as_ref()
                                     .is_some_and(|d| d.dspark_markov_topk_pairs.is_some()),
+                                dp_prob_dspark_streams = dspark
+                                    .as_ref()
+                                    .map_or(0, |d| d.dp_prob_max_streams),
+                                dp_shared_full,
                                 prefill_max_m = prefill_scratch.as_ref().map_or(16, |p| p.max_m),
                                 "GDDR7_AFTER_LOAD"
                             );
@@ -5499,6 +5691,7 @@ impl Gb300ModelRunner {
                             ep_size,
                             shared_engram,
                             dp_attn_enabled,
+                            dp_shared_full,
                             dp_scratch,
                             kvpark_l3: if ep_rank == 0 || dp_attn_enabled {
                                 kvpark_ref.clone()
@@ -5506,6 +5699,15 @@ impl Gb300ModelRunner {
                                 None
                             },
                             dp_l1_index: dp_l1_ref.clone(),
+                            dp_slot_prefix_group: dp_prefix_grp_ref.clone(),
+                            dp_slot_engram_hist: if dp_attn_enabled && ep_rank == 0 {
+                                let pad_cid = engram_hasher_ref
+                                    .as_deref()
+                                    .map_or(2i64, |h| h.pad_compressed_id());
+                                vec![[pad_cid; 3]; dp_max_global_b]
+                            } else {
+                                Vec::new()
+                            },
                             ep_barrier: ep_bar_ref.clone(),
                             warmed_prefill_m: std::collections::HashSet::new(),
                             ep_pool: None,
@@ -5667,6 +5869,73 @@ impl Gb300ModelRunner {
             pool.run_sync(|_| ep_mesh::EpCommand::FlushAsync)?;
         }
         Ok(())
+    }
+
+    /// Maximum global batch size supported by DP-Attention (`0` when DP-Attention is disabled).
+    #[inline]
+    #[must_use]
+    pub fn dp_max_global_b(&self) -> usize {
+        self.dp_scratch.as_ref().map_or(0, |d| d.max_global_b)
+    }
+
+    /// O(1), zero-IPC prefix-sharing group identifier for `global_slot` (`0` if logical page 0 is
+    /// unmapped). Slots sharing the same physical page 0 on the same rank return the exact same
+    /// non-zero ID, enabling prefix-aware micro-batch grouping in the scheduler without worker IPC.
+    #[inline]
+    #[must_use]
+    pub fn slot_prefix_group_id(&self, global_slot: usize) -> u64 {
+        if let Some(ref table) = self.dp_slot_prefix_group {
+            return table
+                .get(global_slot)
+                .map_or(0, |cell| cell.load(Ordering::Acquire));
+        }
+        self.scratch
+            .paged_kv
+            .first()
+            .and_then(|pkv| pkv.slot_first_phys_page(global_slot))
+            .map_or(0, |p| u64::from(p) + 1)
+    }
+
+    /// Updates both host `slot_dec_min_win_pos` and GPU-readable UVA `d_slot_dec_min_win_pos`
+    /// for a local sequence slot on THIS rank (zero GPU sync, single Release fence).
+    #[inline]
+    pub(super) fn set_local_slot_dec_min_win_pos(&mut self, local_slot: usize, pos: usize) {
+        if let Some(p) = self.slot_dec_min_win_pos.get_mut(local_slot) {
+            *p = pos;
+        }
+        if let Some(dst) = self
+            .scratch
+            .d_slot_dec_min_win_pos
+            .as_mut_slice()
+            .get_mut(local_slot)
+        {
+            *dst = count_i32(pos);
+            std::sync::atomic::fence(Ordering::Release);
+        }
+    }
+
+    /// Mirrors host `slot_dec_min_win_pos` into GPU-readable UVA `d_slot_dec_min_win_pos` for
+    /// all active `local_slots` before a GPU step (O(b_local), zero GPU sync, single Release fence
+    /// only when any entry changed).
+    #[inline]
+    pub(super) fn sync_d_slot_dec_min_win_pos_for_slots(&mut self, local_slots: &[i32]) {
+        let d_buf = self.scratch.d_slot_dec_min_win_pos.as_mut_slice();
+        let mut dirty = false;
+        for &slot_i in local_slots {
+            if let Ok(su) = usize::try_from(slot_i)
+                && let Some(&host_v) = self.slot_dec_min_win_pos.get(su)
+                && let Some(dst) = d_buf.get_mut(su)
+            {
+                let v = count_i32(host_v);
+                if *dst != v {
+                    *dst = v;
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            std::sync::atomic::fence(Ordering::Release);
+        }
     }
 
 }

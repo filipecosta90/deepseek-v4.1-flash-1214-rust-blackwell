@@ -18,7 +18,8 @@
 
 use anyhow::{Result, ensure};
 use ds_cuda::{CudaStream, DeviceBuf, UvaPinnedBuf, ffi};
-use std::sync::atomic::{Ordering, fence};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 use super::{COMP_KV_BYTES, INDEX_K_BYTES, check_cuda};
 use crate::nums::count_i32;
@@ -326,6 +327,10 @@ pub struct PagedKvSource {
     pub core: KvPageTableCore,
     /// Lazy 16 MiB pinned host DMA staging buffer for full-speed 50 GB/s PCIe 5.0 KvPark D2H/H2D.
     dma_stage: Option<UvaPinnedBuf<u8>>,
+    /// Optional DP-Attention cross-rank lock-free mirror of logical page 0 (`(table, ep_rank, ep_size)`).
+    /// Indexed by `global_slot = local_slot * ep_size + ep_rank`. Stores `0` when unmapped, or
+    /// `((ep_rank as u64) << 32) | (phys0 as u64 + 1)` for O(1) zero-IPC `slot_prefix_group_id`.
+    shared_slot_phys0: Option<(Arc<[AtomicU64]>, usize, usize)>,
 }
 
 const KVPARK_DMA_STAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -355,7 +360,52 @@ impl PagedKvSource {
             page_table,
             core,
             dma_stage: None,
+            shared_slot_phys0: None,
         })
+    }
+
+    /// Returns the physical page ID of logical page `0` for `local_slot`, or `None` if unmapped.
+    /// O(1), zero allocation, zero GPU sync.
+    #[inline]
+    #[must_use]
+    pub fn slot_first_phys_page(&self, local_slot: usize) -> Option<u32> {
+        if local_slot >= self.core.max_batch || self.core.max_pages == 0 {
+            return None;
+        }
+        let p = self.page_table.as_slice()[local_slot * self.core.max_pages];
+        if p >= 0 {
+            u32::try_from(p).ok()
+        } else {
+            None
+        }
+    }
+
+    /// Binds a shared cross-rank atomic page-0 mirror table (used on `paged_kv[0]` in DP-Attention).
+    #[inline]
+    pub(super) fn attach_shared_slot_phys0(
+        &mut self,
+        table: Arc<[AtomicU64]>,
+        ep_rank: usize,
+        ep_size: usize,
+    ) {
+        self.shared_slot_phys0 = Some((table, ep_rank, ep_size));
+        for slot in 0..self.core.max_batch {
+            self.publish_slot_phys0(slot);
+        }
+    }
+
+    #[inline]
+    fn publish_slot_phys0(&self, slot: usize) {
+        if let Some((ref table, ep_rank, ep_size)) = self.shared_slot_phys0 {
+            let gslot = slot * ep_size + ep_rank;
+            if let Some(cell) = table.get(gslot) {
+                let rank_hi = u64::try_from(ep_rank).expect("ep_rank fits u64");
+                let val = self.slot_first_phys_page(slot).map_or(0, |p| {
+                    (rank_hi << 32) | (u64::from(p) + 1)
+                });
+                cell.store(val, Ordering::Release);
+            }
+        }
     }
 
     /// Maximum logical pages per sequence slot for this KV source.
@@ -435,8 +485,14 @@ impl PagedKvSource {
                         );
                     }
                     fence(Ordering::Release);
+                    if logical_page == 0 {
+                        self.publish_slot_phys0(slot);
+                    }
                 } else if allocated {
                     fence(Ordering::Release);
+                    if logical_page == 0 {
+                        self.publish_slot_phys0(slot);
+                    }
                 }
                 true
             }
@@ -467,6 +523,7 @@ impl PagedKvSource {
         self.core
             .restore_snapshot_pages(self.page_table.as_mut_slice(), slot, snap_pages, comp_len)?;
         fence(Ordering::Release);
+        self.publish_slot_phys0(slot);
         Ok(())
     }
 
@@ -474,6 +531,7 @@ impl PagedKvSource {
     pub fn release_slot(&mut self, slot: usize) {
         self.core.release_slot(self.page_table.as_mut_slice(), slot);
         fence(Ordering::Release);
+        self.publish_slot_phys0(slot);
     }
 
     /// Pins a slice of live physical snapshot pages by incrementing their refcounts.
@@ -977,5 +1035,46 @@ mod tests {
         pkv.release_snapshot_pages(&snap);
         assert_eq!(pkv.core.used_pages(), 0);
         assert_eq!(pkv.core.free_pages(), num_phys_pages);
+    }
+
+    #[test]
+    fn paged_kv_slot_first_phys_page_and_shared_mirror() {
+        let dev = ds_cuda::Gb300Device::init().expect("init GPU");
+        let stream = dev.create_stream().expect("stream");
+        let mut pkv = PagedKvSource::alloc(4, 512, 8, 4).expect("alloc paged kv");
+        let table: Arc<[AtomicU64]> =
+            Arc::from((0..16).map(|_| AtomicU64::new(0)).collect::<Vec<_>>());
+        let ep_rank = 2usize;
+        let ep_size = 4usize;
+        pkv.attach_shared_slot_phys0(Arc::clone(&table), ep_rank, ep_size);
+
+        assert_eq!(pkv.slot_first_phys_page(0), None, "fresh slot 0 unmapped");
+        assert_eq!(pkv.slot_first_phys_page(99), None, "oob slot returns None");
+        assert_eq!(table[ep_rank].load(Ordering::Acquire), 0, "fresh mirror is 0");
+
+        assert!(pkv.ensure_writable_page(0, 0, 0, &stream), "alloc page 0");
+        let p0 = pkv.slot_first_phys_page(0).expect("page 0 mapped");
+        let exp0 = (u64::try_from(ep_rank).expect("rank fits u64") << 32) | (u64::from(p0) + 1);
+        assert_eq!(table[ep_rank].load(Ordering::Acquire), exp0, "mirror reflects phys0");
+
+        // Zero-copy restore into local slot 1 shares the exact same physical page 0 & group ID!
+        let snap = pkv.save_snapshot_pages(0, 16).expect("save snap");
+        pkv.restore_snapshot_pages(1, &snap, 16).expect("restore snap");
+        assert_eq!(pkv.slot_first_phys_page(1), Some(p0), "restored slot shares phys0");
+        assert_eq!(
+            table[ep_size + ep_rank].load(Ordering::Acquire),
+            exp0,
+            "shared mirror matches across slots sharing prefix"
+        );
+
+        // Release slot 1 resets its mirror back to 0 without affecting slot 0.
+        pkv.release_slot(1);
+        assert_eq!(pkv.slot_first_phys_page(1), None, "released slot 1 unmapped");
+        assert_eq!(table[ep_size + ep_rank].load(Ordering::Acquire), 0, "released mirror is 0");
+        assert_eq!(table[ep_rank].load(Ordering::Acquire), exp0, "slot 0 unaffected");
+
+        pkv.release_slot(0);
+        pkv.release_snapshot_pages(&snap);
+        assert_eq!(table[ep_rank].load(Ordering::Acquire), 0, "slot 0 mirror cleared");
     }
 }

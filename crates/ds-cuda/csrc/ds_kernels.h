@@ -480,6 +480,16 @@ int ds_mask_window_topk_before_pos(
     int min_win_pos,
     ds_stream_t stream);
 
+int ds_mask_window_topk_per_slot_before_pos(
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    const int32_t* slot_min_win_pos,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int row_stride,
+    int window_size,
+    ds_stream_t stream);
+
 int ds_indexer_score_topk_ring_bf16(
     const uint16_t* q_idx_bf16,
     const float* w_idx_f32,
@@ -2079,6 +2089,40 @@ int ds_p2p_dspark_markov_sharded_argmax_ex_f32(
     int m_rank,
     int markov_sharded,
     ds_stream_t stream);
+int ds_p2p_sharded_markov_sample_gumbel_f32(
+    int rank,
+    float* local_logits,
+    const uint16_t* m_embed,
+    const uint16_t* m_head,
+    const uint32_t* prev_toks,
+    const float* temperatures,
+    const uint64_t* rng_seeds,
+    uint32_t* out_toks,
+    float* out_q_probs,
+    int n_streams,
+    int row_stride,
+    int tok_stride,
+    int vocab_off,
+    int local_vocab,
+    int full_vocab,
+    int m_rank,
+    int markov_sharded,
+    ds_stream_t stream);
+int ds_p2p_sharded_reject_verify_f32(
+    int rank,
+    const float* target_local_logits,
+    const float* draft_local_logits,
+    const uint32_t* draft_ids,
+    const float* draft_q_probs,
+    const float* temperatures,
+    const uint64_t* rng_seeds,
+    uint32_t* out_tokens,
+    uint32_t* out_counts,
+    int n_streams,
+    int k_steps,
+    int vocab_off,
+    int local_vocab,
+    ds_stream_t stream);
 int ds_p2p_dspark_markov_extract_topk_f32(
     const float* local_logits,
     uint64_t* out_topk_pairs,
@@ -2173,6 +2217,38 @@ int ds_p2p_reducescatter_var_colslice_add_f32_to_bf16(
     int hidden_dim,
     int col_off,
     int col_len,
+    ds_stream_t stream);
+
+int ds_p2p_reducescatter_var_colslice_add_f32_to_bf16_zero_f32(
+    int rank,
+    uint16_t* work_bf16,
+    float* src_f32,
+    uint16_t* local_dst,
+    const int32_t* rank_token_counts,
+    int hidden_dim,
+    int col_off,
+    int col_len,
+    int zero_src_f32,
+    ds_stream_t stream);
+
+int ds_p2p_reducescatter_var_q8_bf16_zero_f32(
+    int rank,
+    uint16_t* work_bf16,
+    float* src_f32,
+    uint16_t* local_dst,
+    const int32_t* rank_counts,
+    int hidden_dim,
+    int zero_src_f32,
+    ds_stream_t stream);
+
+int ds_p2p_reducescatter_var_bf16_zero_f32(
+    int rank,
+    uint16_t* work_bf16,
+    float* src_f32,
+    uint16_t* local_dst,
+    const int32_t* rank_counts,
+    int hidden_dim,
+    int zero_src_f32,
     ds_stream_t stream);
 
 int ds_p2p_scatter_mla_mxfp8(

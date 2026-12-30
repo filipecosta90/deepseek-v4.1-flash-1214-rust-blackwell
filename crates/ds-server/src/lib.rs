@@ -17,7 +17,7 @@ pub mod sse_fsm;
 pub mod tool_recall;
 pub mod usage;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ds_arena::ArenaPool;
@@ -454,6 +454,115 @@ pub(crate) fn prepare_generation_inner(
     )
 }
 
+/// Minimum raw JSON request body size (bytes) that offloads BPE tokenization and request
+/// preparation onto the dedicated tokenizer thread pool instead of running inline on a
+/// Monoio `io_uring` worker thread. Small prompts (`< 512` chars) stay fast inline so `C=1`
+/// TTFT avoids any channel/thread hop.
+const OFFLOAD_TOKENIZE_MIN_BYTES: usize = 2_048;
+
+/// Bounded queue depth for off-loop prompt tokenization jobs so overload applies clean
+/// async backpressure instead of unbounded memory growth.
+const TOKENIZER_OFFLOAD_QUEUE_CAP: usize = 4_096;
+
+/// Maximum number of already-queued `StreamEvent::Token` events drained via `try_recv()`
+/// into a single coalesced SSE frame flush.
+pub(crate) const MAX_SSE_COALESCE_TOKENS: usize = 64;
+
+/// Coalesce adjacent text, reasoning, and tool-call argument deltas in-place so queued token
+/// bursts serialize and write as ONE SSE JSON frame (`write_all`) instead of `N` separate
+/// syscalls, returning the exact pre-merge `ParsedEvent::ReasoningDelta` count so
+/// `reasoning_tokens` usage accounting stays 100% bit-exact.
+pub(crate) fn coalesce_parsed_events(events: &mut Vec<ParsedEvent>) -> usize {
+    let mut reasoning_delta_count = 0usize;
+    let mut write_idx = 0usize;
+    let len = events.len();
+    for read_idx in 0..len {
+        if matches!(events[read_idx], ParsedEvent::ReasoningDelta(_)) {
+            reasoning_delta_count += 1;
+        }
+        if write_idx > 0 {
+            let can_merge = matches!(
+                (&events[write_idx - 1], &events[read_idx]),
+                (ParsedEvent::TextDelta(_), ParsedEvent::TextDelta(_))
+                    | (ParsedEvent::ReasoningDelta(_), ParsedEvent::ReasoningDelta(_))
+                    | (
+                        ParsedEvent::ToolCallArgsDelta(_),
+                        ParsedEvent::ToolCallArgsDelta(_)
+                    )
+            );
+            if can_merge {
+                let src = match &mut events[read_idx] {
+                    ParsedEvent::TextDelta(s)
+                    | ParsedEvent::ReasoningDelta(s)
+                    | ParsedEvent::ToolCallArgsDelta(s) => std::mem::take(s),
+                    _ => String::new(),
+                };
+                match &mut events[write_idx - 1] {
+                    ParsedEvent::TextDelta(dst)
+                    | ParsedEvent::ReasoningDelta(dst)
+                    | ParsedEvent::ToolCallArgsDelta(dst) => dst.push_str(&src),
+                    _ => {}
+                }
+                continue;
+            }
+        }
+        if write_idx != read_idx {
+            events.swap(write_idx, read_idx);
+        }
+        write_idx += 1;
+    }
+    events.truncate(write_idx);
+    reasoning_delta_count
+}
+
+type PrepAsyncResult = Result<(flume::Receiver<StreamEvent>, usize, bool), HttpResponse>;
+
+struct TokenizeJob {
+    state: Arc<AppState>,
+    tool_recall: Arc<ToolCallRecallCache>,
+    req: ResponsesRequest,
+    request_id: String,
+    reply_tx: flume::Sender<PrepAsyncResult>,
+}
+
+struct TokenizerOffloadPool {
+    tx: flume::Sender<TokenizeJob>,
+}
+
+fn tokenizer_offload_pool() -> &'static TokenizerOffloadPool {
+    static POOL: OnceLock<TokenizerOffloadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = flume::bounded::<TokenizeJob>(TOKENIZER_OFFLOAD_QUEUE_CAP);
+        let workers = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .clamp(2, 16);
+        for idx in 0..workers {
+            let worker_rx = rx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("ds-tok-{idx}"))
+                .spawn(move || {
+                    while let Ok(mut job) = worker_rx.recv() {
+                        let res = prepare_generation(
+                            &job.state,
+                            &job.tool_recall,
+                            &mut job.req,
+                            job.request_id,
+                        );
+                        let _ = job.reply_tx.send(res);
+                    }
+                });
+        }
+        TokenizerOffloadPool { tx }
+    })
+}
+
+/// Returns `true` when `body_bytes` is large enough to offload BPE tokenization off the
+/// Monoio `io_uring` event loop so `accept()` and active SSE writes never stall on bursts.
+#[inline]
+pub(crate) const fn should_offload_tokenization(body_bytes: usize) -> bool {
+    body_bytes >= OFFLOAD_TOKENIZE_MIN_BYTES
+}
+
 /// Shared request preparation returning an `OpenAI`-formatted `HttpResponse` on error.
 pub(crate) fn prepare_generation(
     state: &AppState,
@@ -463,6 +572,48 @@ pub(crate) fn prepare_generation(
 ) -> Result<(flume::Receiver<StreamEvent>, usize, bool), HttpResponse> {
     prepare_generation_inner(state, tool_recall, req, request_id)
         .map_err(PrepError::into_openai_response)
+}
+
+/// Async request preparation that keeps small prompts (`< OFFLOAD_TOKENIZE_MIN_BYTES`) inline
+/// for minimal `C=1` TTFT and offloads heavy prompts onto the dedicated tokenizer thread pool
+/// so Monoio `io_uring` worker threads never stall `accept()` or active SSE streams.
+pub(crate) async fn prepare_generation_async(
+    state: Arc<AppState>,
+    tool_recall: Arc<ToolCallRecallCache>,
+    mut req: ResponsesRequest,
+    request_id: String,
+    body_bytes: usize,
+) -> PrepAsyncResult {
+    if !should_offload_tokenization(body_bytes) {
+        return prepare_generation(&state, &tool_recall, &mut req, request_id);
+    }
+    let pool = tokenizer_offload_pool();
+    let (reply_tx, reply_rx) = flume::bounded(1);
+    let job = TokenizeJob {
+        state,
+        tool_recall,
+        req,
+        request_id,
+        reply_tx,
+    };
+    if let Err(flume::SendError(mut failed)) = pool.tx.send_async(job).await {
+        return prepare_generation(
+            &failed.state,
+            &failed.tool_recall,
+            &mut failed.req,
+            failed.request_id,
+        );
+    }
+    match reply_rx.recv_async().await {
+        Ok(res) => res,
+        Err(_) => Err(error_response(
+            500,
+            "tokenizer offload worker closed unexpectedly",
+            "server_error",
+            None,
+            "tokenization_error",
+        )),
+    }
 }
 
 /// Everything one admitted request hands to engine submission.
@@ -824,10 +975,11 @@ async fn create_response_route(
     tool_recall: Arc<ToolCallRecallCache>,
     body: Vec<u8>,
 ) -> DispatchResult {
+    let body_len = body.len();
     let trace_body = ds_engine::trace_elapsed_ms()
         .map(|ms| (ms, String::from_utf8_lossy(&body).into_owned()));
     // ARM64 NEON SIMD JSON parsing via sonic-rs directly on the HTTP body buffer!
-    let mut req: ResponsesRequest = match sonic_rs::from_slice(&body) {
+    let req: ResponsesRequest = match sonic_rs::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
             return DispatchResult::Response(error_response(
@@ -846,6 +998,7 @@ async fn create_response_route(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "current".to_string());
     let stream_mode = req.stream.unwrap_or(false);
+    let reasoning_cfg = req.reasoning.clone();
     let stop_sequences = req
         .stop
         .as_ref()
@@ -853,11 +1006,18 @@ async fn create_response_route(
     let response_id = format!("resp_{}", Uuid::new_v4().simple());
     let created_at = unix_ts();
 
-    let (rx, prompt_tokens_len, thinking_enabled) =
-        match prepare_generation(&state, &tool_recall, &mut req, response_id.clone()) {
-            Ok(v) => v,
-            Err(resp) => return DispatchResult::Response(resp),
-        };
+    let (rx, prompt_tokens_len, thinking_enabled) = match prepare_generation_async(
+        Arc::clone(&state),
+        Arc::clone(&tool_recall),
+        req,
+        response_id.clone(),
+        body_len,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return DispatchResult::Response(resp),
+    };
     let rx = maybe_tap_request_trace("/v1/responses", trace_body, prompt_tokens_len, rx);
 
     if stream_mode {
@@ -865,7 +1025,7 @@ async fn create_response_route(
             response_id,
             created_at,
             model,
-            reasoning_cfg: req.reasoning,
+            reasoning_cfg,
             fallback_prompt_tokens: prompt_tokens_len,
             thinking_enabled,
             stop_sequences,
@@ -878,7 +1038,7 @@ async fn create_response_route(
             response_id,
             created_at,
             model,
-            reasoning_cfg: req.reasoning,
+            reasoning_cfg,
             fallback_prompt_tokens: prompt_tokens_len,
             thinking_enabled,
             stop_sequences,
@@ -1253,10 +1413,10 @@ async fn dispatch_parsed(
     stopper: &mut chat::StopSequenceMatcher,
     writer: &mut SseWriter,
 ) -> (bool, bool) {
+    *reasoning_tokens += coalesce_parsed_events(events);
     for pe in events.drain(..) {
         match pe {
             ParsedEvent::ReasoningDelta(d) => {
-                *reasoning_tokens += 1;
                 if !perform_sse_effects(writer, fsm.step(SseInput::ReasoningDelta(d))).await {
                     return (false, false);
                 }
@@ -1329,6 +1489,109 @@ async fn dispatch_parsed(
     (true, false)
 }
 
+#[inline]
+fn push_sse_token(d: &mut SseDrain, token_id: u32, text_override: Option<String>) {
+    d.output_tokens_seen += 1;
+    if let Some(piece) = text_override {
+        d.parser.push(&piece, &mut d.parsed_events);
+    } else {
+        let piece = d.dec.push_token(token_id);
+        d.parser.push_token(token_id, &piece, &mut d.parsed_events);
+    }
+}
+
+/// Drain any additional `StreamEvent::Token` / `PromptStats` events already queued in `rx`
+/// without awaiting, returning `(pending_terminal_event, stream_closed)`.
+fn drain_queued_sse_tokens(
+    d: &mut SseDrain,
+    rx: &flume::Receiver<StreamEvent>,
+) -> (Option<StreamEvent>, bool) {
+    if d.stopper.has_stops() {
+        return (None, false);
+    }
+    let mut drained = 1usize;
+    while drained < MAX_SSE_COALESCE_TOKENS {
+        match rx.try_recv() {
+            Ok(StreamEvent::Token {
+                token_id: next_tid,
+                text_override: next_override,
+            }) => {
+                push_sse_token(d, next_tid, next_override);
+                drained += 1;
+            }
+            Ok(StreamEvent::PromptStats {
+                prompt_tokens,
+                cached_tokens,
+            }) => {
+                d.known_prompt_tokens = prompt_tokens;
+                d.known_cached_tokens = cached_tokens;
+            }
+            Ok(other @ (StreamEvent::Finished { .. } | StreamEvent::Error(_))) => {
+                return (Some(other), false);
+            }
+            Err(flume::TryRecvError::Empty) => return (None, false),
+            Err(flume::TryRecvError::Disconnected) => return (None, true),
+        }
+    }
+    (None, false)
+}
+
+/// Flush remaining decoder/parser/stop-matcher state when a `/v1/responses` stream finishes.
+async fn finish_sse_drain(
+    d: &mut SseDrain,
+    fsm: &mut SseMachine,
+    writer: &mut SseWriter,
+    finish_reason: &str,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    output_tokens: usize,
+) -> bool {
+    let tail = d.dec.flush();
+    if !tail.is_empty() {
+        d.parser.push(&tail, &mut d.parsed_events);
+    }
+    d.parser.finish(&mut d.parsed_events);
+    let completed = d.parser.take_completed_dsml();
+    if !completed.is_empty() {
+        d.tool_recall.record_completed_calls(completed);
+    }
+    let (open, hit) = dispatch_parsed(
+        &mut d.parsed_events,
+        fsm,
+        &mut d.reasoning_tokens,
+        &mut d.stopper,
+        writer,
+    )
+    .await;
+    if !open {
+        return false;
+    }
+    if !hit {
+        let rem = d.stopper.flush();
+        if !rem.is_empty()
+            && !perform_sse_effects(writer, fsm.step(SseInput::TextDelta(rem))).await
+        {
+            return false;
+        }
+    }
+    if !hit && finish_reason == "length" {
+        d.final_status = TerminalStatus::Incomplete;
+        d.final_incomplete = Some(IncompleteDetails {
+            reason: "max_output_tokens",
+        });
+    }
+    d.final_usage = Some(ResponseUsage {
+        input_tokens: prompt_tokens,
+        input_tokens_details: InputTokensDetails { cached_tokens },
+        output_tokens,
+        output_tokens_details: OutputTokensDetails {
+            reasoning_tokens: d.reasoning_tokens,
+        },
+        total_tokens: prompt_tokens + output_tokens,
+    });
+    true
+}
+
 /// Drian engine events into the SSE machine until the stream closests.
 ///
 /// Returns `true` when the caller still has to emit the terminal `response.*` + `[DONE]` frames,
@@ -1339,11 +1602,15 @@ async fn drian_sse_events(
     writer: &mut SseWriter,
     rx: &flume::Receiver<StreamEvent>,
 ) -> bool {
+    let mut pending_ev: Option<StreamEvent> = None;
     loop {
-        let ev = match writer.next_event(rx).await {
-            SseNext::Event(ev) => ev,
-            SseNext::StreamClosed => return true,
-            SseNext::ClientDisconnected => return false,
+        let ev = match pending_ev.take() {
+            Some(ev) => ev,
+            None => match writer.next_event(rx).await {
+                SseNext::Event(ev) => ev,
+                SseNext::StreamClosed => return true,
+                SseNext::ClientDisconnected => return false,
+            },
         };
         match ev {
             StreamEvent::PromptStats {
@@ -1357,14 +1624,10 @@ async fn drian_sse_events(
                 token_id,
                 text_override,
             } => {
-                d.output_tokens_seen += 1;
                 d.parsed_events.clear();
-                if let Some(piece) = text_override {
-                    d.parser.push(&piece, &mut d.parsed_events);
-                } else {
-                    let piece = d.dec.push_token(token_id);
-                    d.parser.push_token(token_id, &piece, &mut d.parsed_events);
-                }
+                push_sse_token(d, token_id, text_override);
+                let (next_pending, stream_closed) = drain_queued_sse_tokens(d, rx);
+                pending_ev = next_pending;
                 let completed = d.parser.take_completed_dsml();
                 if !completed.is_empty() {
                     d.tool_recall.record_completed_calls(completed);
@@ -1384,6 +1647,9 @@ async fn drian_sse_events(
                     d.final_usage = Some(d.usage_snapshot());
                     return true;
                 }
+                if stream_closed {
+                    return true;
+                }
             }
             StreamEvent::Finished {
                 finish_reason,
@@ -1391,50 +1657,16 @@ async fn drian_sse_events(
                 cached_tokens,
                 output_tokens,
             } => {
-                let tail = d.dec.flush();
-                if !tail.is_empty() {
-                    d.parser.push(&tail, &mut d.parsed_events);
-                }
-                d.parser.finish(&mut d.parsed_events);
-                let completed = d.parser.take_completed_dsml();
-                if !completed.is_empty() {
-                    d.tool_recall.record_completed_calls(completed);
-                }
-                let (open, hit) = dispatch_parsed(
-                    &mut d.parsed_events,
+                return finish_sse_drain(
+                    d,
                     fsm,
-                    &mut d.reasoning_tokens,
-                    &mut d.stopper,
                     writer,
+                    finish_reason,
+                    prompt_tokens,
+                    cached_tokens,
+                    output_tokens,
                 )
                 .await;
-                if !open {
-                    return false;
-                }
-                if !hit {
-                    let rem = d.stopper.flush();
-                    if !rem.is_empty()
-                        && !perform_sse_effects(writer, fsm.step(SseInput::TextDelta(rem))).await
-                    {
-                        return false;
-                    }
-                }
-                if !hit && finish_reason == "length" {
-                    d.final_status = TerminalStatus::Incomplete;
-                    d.final_incomplete = Some(IncompleteDetails {
-                        reason: "max_output_tokens",
-                    });
-                }
-                d.final_usage = Some(ResponseUsage {
-                    input_tokens: prompt_tokens,
-                    input_tokens_details: InputTokensDetails { cached_tokens },
-                    output_tokens,
-                    output_tokens_details: OutputTokensDetails {
-                        reasoning_tokens: d.reasoning_tokens,
-                    },
-                    total_tokens: prompt_tokens + output_tokens,
-                });
-                return true;
             }
             StreamEvent::Error(msg) => {
                 d.final_status = TerminalStatus::Failed;
@@ -2622,6 +2854,223 @@ mod tests {
             &turn2_tokens[..turn1_full_tokens.len()],
             turn1_full_tokens.as_slice(),
             "Turn 2 prefix tokens must match Turn 1 prompt + emitted assistant tokens 100% bit-exact!"
+        );
+    }
+
+    #[test]
+    fn coalesce_parsed_events_merges_adjacent_deltas_and_preserves_reasoning_count() {
+        let mut events = vec![
+            ParsedEvent::ReasoningDelta("step ".into()),
+            ParsedEvent::ReasoningDelta("1 ".into()),
+            ParsedEvent::ReasoningDelta("ok".into()),
+            ParsedEvent::ReasoningDone,
+            ParsedEvent::TextDelta("hel".into()),
+            ParsedEvent::TextDelta("lo ".into()),
+            ParsedEvent::TextDelta("world".into()),
+            ParsedEvent::ToolCallStart {
+                call_id: "call_1".into(),
+                name: "read".into(),
+            },
+            ParsedEvent::ToolCallArgsDelta("{\"p\":".into()),
+            ParsedEvent::ToolCallArgsDelta("\"a\"}".into()),
+            ParsedEvent::ToolCallDone,
+            ParsedEvent::TextDelta("done".into()),
+        ];
+        let reasoning_count = coalesce_parsed_events(&mut events);
+        assert_eq!(
+            reasoning_count, 3,
+            "pre-merge reasoning delta count must remain exact for usage accounting"
+        );
+        assert_eq!(
+            events.len(),
+            7,
+            "adjacent text/reasoning/tool-arg deltas coalesce while structural barriers remain"
+        );
+        assert!(
+            matches!(&events[0], ParsedEvent::ReasoningDelta(s) if s == "step 1 ok"),
+            "adjacent reasoning deltas must concatenate losslessly"
+        );
+        assert!(
+            matches!(&events[1], ParsedEvent::ReasoningDone),
+            "ReasoningDone barrier preserved"
+        );
+        assert!(
+            matches!(&events[2], ParsedEvent::TextDelta(s) if s == "hello world"),
+            "adjacent text deltas must concatenate losslessly"
+        );
+        assert!(
+            matches!(&events[3], ParsedEvent::ToolCallStart { .. }),
+            "ToolCallStart barrier preserved"
+        );
+        assert!(
+            matches!(&events[4], ParsedEvent::ToolCallArgsDelta(s) if s == "{\"p\":\"a\"}"),
+            "adjacent tool-call argument deltas must concatenate losslessly"
+        );
+        assert!(
+            matches!(&events[5], ParsedEvent::ToolCallDone),
+            "ToolCallDone barrier preserved"
+        );
+        assert!(
+            matches!(&events[6], ParsedEvent::TextDelta(s) if s == "done"),
+            "trailing text delta after barrier stays distinct"
+        );
+
+        // Single-token fast path is a zero-change no-op.
+        let mut single = vec![ParsedEvent::TextDelta("hi".into())];
+        assert_eq!(
+            coalesce_parsed_events(&mut single),
+            0,
+            "text-only delta contributes zero reasoning tokens"
+        );
+        assert_eq!(single.len(), 1, "single event remains length 1");
+    }
+
+    #[test]
+    fn chat_sse_coalesces_queued_token_burst_into_single_delta_frame() {
+        let (engine_tx, engine_rx) = flume::unbounded::<StreamEvent>();
+        for piece in ["The ", "quick ", "brown ", "fox ", "jumps"] {
+            engine_tx
+                .send(StreamEvent::Token {
+                    token_id: 1,
+                    text_override: Some(piece.to_string()),
+                })
+                .expect("queue token");
+        }
+        engine_tx
+            .send(StreamEvent::Finished {
+                finish_reason: "stop",
+                prompt_tokens: 4,
+                cached_tokens: 0,
+                output_tokens: 5,
+            })
+            .expect("queue finished");
+        drop(engine_tx);
+
+        let tokenizer = tiny_test_tokenizer();
+        let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel::<SocketAddr>(1);
+        let worker = std::thread::spawn(move || {
+            let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+                .enable_timer()
+                .build()
+                .expect("build monoio runtime");
+            rt.block_on(async move {
+                let listener = monoio::net::TcpListener::bind("127.0.0.1:0")
+                    .expect("bind loopback");
+                addr_tx
+                    .send(listener.local_addr().expect("local addr"))
+                    .expect("send addr");
+                let (stream, _) = listener.accept().await.expect("accept client");
+                let _ = stream.set_nodelay(true);
+                let writer = SseWriter::start(stream, Vec::with_capacity(1024))
+                    .await
+                    .expect("start sse writer");
+                chat::run_chat_sse_stream(
+                    writer,
+                    chat::ChatSseJob {
+                        completion_id: "chatcmpl_coalesce_test".into(),
+                        created: 0,
+                        model: "current".into(),
+                        fallback_prompt_tokens: 4,
+                        thinking_enabled: false,
+                        include_usage: true,
+                        stop_sequences: Vec::new(),
+                        tokenizer,
+                        tool_recall: Arc::new(ToolCallRecallCache::new()),
+                        rx: engine_rx,
+                    },
+                )
+                .await;
+            });
+        });
+
+        let addr = addr_rx.recv().expect("recv addr");
+        let mut tcp = std::net::TcpStream::connect(addr).expect("connect loopback");
+        tcp.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut tcp, &mut raw).expect("read full sse response");
+        worker.join().expect("join sse worker");
+
+        let mut content_frames = Vec::new();
+        for line in raw.lines() {
+            if let Some(json_str) = line.strip_prefix("data: ")
+                && json_str != "[DONE]"
+                && let Ok(val) = serde_json::from_str::<Value>(json_str)
+                && let Some(content) = val["choices"][0]["delta"]["content"].as_str()
+            {
+                content_frames.push(content.to_string());
+            }
+        }
+        assert_eq!(
+            content_frames,
+            vec!["The quick brown fox jumps".to_string()],
+            "5 already-queued tokens must coalesce into ONE single SSE delta frame"
+        );
+    }
+
+    #[test]
+    fn prepare_generation_async_offloads_large_prompts_and_keeps_small_inline() {
+        assert!(
+            !should_offload_tokenization(256),
+            "small <512-char prompts must stay inline for minimal C=1 TTFT"
+        );
+        assert!(
+            should_offload_tokenization(OFFLOAD_TOKENIZE_MIN_BYTES),
+            "prompts at or above offload threshold must use tokenizer thread pool"
+        );
+
+        let engine = EngineHandle::spawn(EngineMode::Mock, &PathBuf::new(), 4, None)
+            .expect("spawn mock engine");
+        let state = Arc::new(AppState {
+            engine,
+            tokenizer: tiny_test_tokenizer(),
+            arenas: ArenaPool::new(256 * 1024, 2, 4),
+            served_models: vec!["current".into()],
+            usage: None,
+        });
+        let recall = Arc::new(ToolCallRecallCache::new());
+
+        let small_req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "current",
+            "input": "hello"
+        }))
+        .expect("parse small request");
+        let large_text = "hello ".repeat(600);
+        let large_req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "current",
+            "input": large_text
+        }))
+        .expect("parse large request");
+
+        let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+            .enable_timer()
+            .build()
+            .expect("build monoio runtime");
+        let (small_len, large_len) = rt.block_on(async move {
+            let (_rx1, n1, _) = prepare_generation_async(
+                Arc::clone(&state),
+                Arc::clone(&recall),
+                small_req,
+                "req_small".into(),
+                128,
+            )
+            .await
+            .expect("inline prepare_generation_async");
+            let (_rx2, n2, _) = prepare_generation_async(
+                Arc::clone(&state),
+                Arc::clone(&recall),
+                large_req,
+                "req_large".into(),
+                4_096,
+            )
+            .await
+            .expect("offloaded prepare_generation_async");
+            (n1, n2)
+        });
+        assert!(small_len > 0, "small inline prompt tokenized cleanly");
+        assert!(
+            large_len > small_len,
+            "large offloaded prompt tokenized cleanly on worker pool"
         );
     }
 }

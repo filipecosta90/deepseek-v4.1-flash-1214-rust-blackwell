@@ -4,6 +4,7 @@
 #include <cuda.h>
 #include <mutex>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // GPU-first-touch zeroing of hot ATS KV/RoPE ranges so GB300 ATS places hot pages
@@ -3356,6 +3357,29 @@ __global__ void mask_window_topk_before_pos_kernel(
     }
 }
 
+// Per-slot GPU-side sliding-window masking (`pos - t < slot_min_win_pos[seq_slots[tok]]`)
+// for 100% CUDA-Graph-safe bounded replay across concurrent sequences (zero-cost early exit
+// when `min_p <= 0` for normal decode slots!).
+__global__ void mask_window_topk_per_slot_before_pos_kernel(
+    const int32_t* __restrict__ pos_ids,
+    const int32_t* __restrict__ seq_slots,
+    const int32_t* __restrict__ slot_min_win_pos,
+    int32_t* __restrict__ topk_idxs,
+    int row_stride,
+    int window_size) {
+    int tok = blockIdx.x;
+    int slot = seq_slots[tok];
+    int min_p = (slot >= 0) ? __ldg(slot_min_win_pos + slot) : 0;
+    if (min_p <= 0) return;
+    int pos = pos_ids[tok];
+    int32_t* out_row = topk_idxs + static_cast<size_t>(tok) * row_stride;
+    for (int t = threadIdx.x; t < window_size; t += blockDim.x) {
+        if (pos - t < min_p) {
+            out_row[t] = -1;
+        }
+    }
+}
+
 // Extract h.mean(dim=2) from [B, hc_mult, dim] into out_main_hidden[tok, target_slot, dim] for DSpark!
 __global__ void extract_hc_mean_bf16_kernel(
     const uint16_t* __restrict__ x_hc,
@@ -4134,17 +4158,118 @@ __device__ __forceinline__ void idx_quant_q16_mxfp8(
     sfa = sf_pack;
 }
 
-// Q-tiled SM103 BF16->FP32 Tensor Core Lightning Indexer Stage 1 (H=32, D=128).
-// Each warp owns 1 Q token (holding all 32 heads in registers across 2x 16-head halves),
-// so a CTA processes Q_TILE (8 or 16) Q tokens simultaneously.
-// - Shared-slot fast path (all prefill chunks & DSpark verify): all Q_TILE warps cooperatively
-//   load each 32-key K_idx tile ONCE from Grace-ATS UVA into double-buffered bank-conflict-free
-//   SMEM s_k[2][32][68] via cp.async, eliminating Q_TILE-way redundant Grace-C2C K reads and
-//   all post-MMA shared-memory reductions (100% bit-exact parity with indexer_score_tc_32x128_kernel).
-// - Per-token fallback (concurrent multi-seq decode OR Level-2 candidate blocks at >16k context):
-//   each warp scores its own K stream in lockstep with zero barriers, maximizing SM occupancy
-//   (16 warps/SM vs 2 warps/SM) and L1 cache reuse across adjacent tokens' overlapping blocks.
-template <bool CANDIDATES_MODE, int Q_TILE, bool DIRECT_KEY_SCORES = false, bool INDEX_FP4 = false>
+__device__ __forceinline__ uint64_t idx_pack_score_idx(float score, int32_t orig_t) {
+    return (static_cast<uint64_t>(indexer_score_to_key(score)) << 32)
+         | static_cast<uint64_t>(0xFFFFFFFFu - static_cast<uint32_t>(orig_t));
+}
+
+__device__ __forceinline__ uint64_t idx_shfl_xor_u64(uint64_t v, int off) {
+    uint32_t lo = __shfl_xor_sync(0xFFFFFFFFu, static_cast<uint32_t>(v), off);
+    uint32_t hi = __shfl_xor_sync(0xFFFFFFFFu, static_cast<uint32_t>(v >> 32), off);
+    return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+}
+
+// 100% Exact Warp-Level Streaming Top-512 Reservoir in registers (16 x u64/lane = 32 regs/thr,
+// ZERO dynamic array indexing -> ZERO local memory spills, ZERO score_scratch thrash!).
+// Uses total-order key `(score_key << 32) | (0xFFFFFFFFu - orig_t)` -> exact parity with
+// `indexer_topk_radix12_v2_kernel` including ascending-index tie-breaking!
+struct IdxStreamTop512 {
+    uint64_t top_k[16];
+    uint64_t lane_min_v;
+    uint64_t warp_min_v;
+    int lane_min_j;
+    int fill_cnt;
+
+    __device__ __forceinline__ void init() {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) top_k[j] = 0ULL;
+        lane_min_v = 0ULL;
+        warp_min_v = 0ULL;
+        lane_min_j = 0;
+        fill_cnt = 0;
+    }
+
+    __device__ __forceinline__ void push_tile32(uint64_t my_val, int lane) {
+        if (fill_cnt < 16) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                if (j == fill_cnt) top_k[j] = my_val;
+            }
+            ++fill_cnt;
+            if (fill_cnt == 16) {
+                uint64_t lv = top_k[0];
+                int lj = 0;
+#pragma unroll
+                for (int j = 1; j < 16; ++j) {
+                    if (top_k[j] < lv) {
+                        lv = top_k[j];
+                        lj = j;
+                    }
+                }
+                lane_min_v = lv;
+                lane_min_j = lj;
+                uint64_t wm = lv;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    uint64_t other = idx_shfl_xor_u64(wm, off);
+                    if (other < wm) wm = other;
+                }
+                warp_min_v = wm;
+            }
+            return;
+        }
+        uint32_t pmask = __ballot_sync(0xFFFFFFFFu, my_val > warp_min_v);
+        while (pmask != 0u) {
+            int src = __ffs(pmask) - 1;
+            pmask &= (pmask - 1u);
+            uint32_t lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(my_val), src);
+            uint32_t hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(my_val >> 32), src);
+            uint64_t cand = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+            if (cand <= warp_min_v) continue;
+            uint32_t mmask = __ballot_sync(0xFFFFFFFFu, lane_min_v == warp_min_v);
+            int dst_lane = __ffs(mmask) - 1;
+            if (lane == dst_lane) {
+                uint64_t new_min = ~0ULL;
+                int new_j = 0;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    if (j == lane_min_j) top_k[j] = cand;
+                    if (top_k[j] < new_min) {
+                        new_min = top_k[j];
+                        new_j = j;
+                    }
+                }
+                lane_min_v = new_min;
+                lane_min_j = new_j;
+            }
+            uint64_t wm = lane_min_v;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                uint64_t other = idx_shfl_xor_u64(wm, off);
+                if (other < wm) wm = other;
+            }
+            warp_min_v = wm;
+        }
+    }
+
+    __device__ __forceinline__ void flush(float* scores, int k_split, int lane) const {
+        uint64_t* dst64 = reinterpret_cast<uint64_t*>(scores) + static_cast<size_t>(k_split) * 512;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            dst64[j * 32 + lane] = top_k[j];
+        }
+    }
+};
+
+// Q-tiled SM103/SM120 Lightning Indexer Stage 1 (H=32, D=128):
+// - Same-slot / half-CTA shared-K fast path (prefill & DSpark verify)
+// - Wave 35A: GPU-side Physical-Page-Equality Cascade Sharing (`SAGE_IDX_CASCADE`, default ON):
+//   when distinct seq_slots share identical physical prefix pages in `page_table` (C=128..4096
+//   KvPark prefixes), cooperatively cp.async.16 loads each 32-key MXFP4 tile ONCE into s_k_raw
+//   (full-CTA 8x/16x OR half-CTA 4x sharing) and cleanly scores private tail pages per-warp!
+// - Wave 35A: Exact Streaming K-Split Top-512 (`STREAM_TOPK=true`, `SAGE_IDX_STREAM_TOPK`):
+//   eliminates 35.5k..524k float/tok score_scratch GDDR7 thrash with 100% bit-exact recall!
+template <bool CANDIDATES_MODE, int Q_TILE, bool DIRECT_KEY_SCORES = false, bool INDEX_FP4 = false, bool STREAM_TOPK = false>
 __global__ void __launch_bounds__(
     Q_TILE * 32,
     (Q_TILE <= 4 ? 4 : (Q_TILE == 6 ? (INDEX_FP4 ? 4 : 2) : (Q_TILE == 8 ? 2 : 1))))
@@ -4163,7 +4288,8 @@ indexer_score_tc_qtiled_32x128_kernel(
     int compress_ratio,
     int max_comp_len,
     int score_stride,
-    int cand_topk_blocks) {
+    int cand_topk_blocks,
+    int cascade_enabled = 0) {
     const int q_base = static_cast<int>(blockIdx.x) * Q_TILE;
     const int q_count = min(Q_TILE, n_tokens - q_base);
     if (q_count <= 0) return;
@@ -4178,7 +4304,7 @@ indexer_score_tc_qtiled_32x128_kernel(
     const int tid4 = lane & 3;
     ds_pdl_wait();
 
-    constexpr bool ALLOW_HALF_SHARED = INDEX_FP4 && (Q_TILE == 6 || Q_TILE == 8);
+    constexpr bool ALLOW_HALF_SHARED = INDEX_FP4 && (Q_TILE == 6 || Q_TILE == 8 || Q_TILE == 16);
     constexpr int HALF_Q = Q_TILE / 2;
 
     __shared__ int s_slots[Q_TILE];
@@ -4287,10 +4413,13 @@ indexer_score_tc_qtiled_32x128_kernel(
             scores = score_scratch + static_cast<size_t>(tok) * score_stride;
         }
 
+        constexpr int N_GRP = ALLOW_HALF_SHARED ? 2 : 1;
+        // Single unified 3-stage flat raw MXFP4 SMEM shared across same-slot, half-CTA, and page-cascade paths:
+        // 3 * 544 u32 = 6,528 B (1-grp) or 13,056 B (2-grp), 16B-aligned -> ZERO SMEM increase, full 4 CTAs/SM!
+        alignas(16) __shared__ uint32_t s_k_raw[N_GRP][3][544];
+        __shared__ float s_wscores[STREAM_TOPK ? Q_TILE : 1][STREAM_TOPK ? 32 : 1];
+
         if (use_shared_k || use_half_shared_k) {
-            constexpr int N_GRP = ALLOW_HALF_SHARED ? 2 : 1;
-            // 3-stage flat raw MXFP4 SMEM: 3 * 544 u32 = 6,528 B (1-grp) or 13,056 B (2-grp), 16B-aligned.
-            alignas(16) __shared__ uint32_t s_k_raw[N_GRP][3][544];
             const uint8_t* k_pool_u8 = reinterpret_cast<const uint8_t*>(index_k_cache);
             const int t_first = k_split * 32;
             const int step = k_splits * 32;
@@ -4302,6 +4431,11 @@ indexer_score_tc_qtiled_32x128_kernel(
                 const int32_t* pt_row = (page_table != nullptr)
                     ? (page_table + static_cast<size_t>(grp_slot) * max_pages)
                     : nullptr;
+
+                IdxStreamTop512 reservoir;
+                if constexpr (STREAM_TOPK) {
+                    if (warp_active) reservoir.init();
+                }
 
                 auto stage_sync = [&]() {
                     if constexpr (HALF_MODE) {
@@ -4395,9 +4529,22 @@ indexer_score_tc_qtiled_32x128_kernel(
                             if (gid == 0) {
                                 int o0 = sub_t + tid4 * 2;
                                 int o1 = o0 + 1;
-                                if (o0 < my_clen) scores[o0] = s0_lo + s0_hi;
-                                if (o1 < my_clen) scores[o1] = s1_lo + s1_hi;
+                                if constexpr (STREAM_TOPK) {
+                                    s_wscores[warp][sub * 8 + tid4 * 2] = s0_lo + s0_hi;
+                                    s_wscores[warp][sub * 8 + tid4 * 2 + 1] = s1_lo + s1_hi;
+                                } else {
+                                    if (o0 < my_clen) scores[o0] = s0_lo + s0_hi;
+                                    if (o1 < my_clen) scores[o1] = s1_lo + s1_hi;
+                                }
                             }
+                        }
+                        if constexpr (STREAM_TOPK) {
+                            __syncwarp();
+                            int my_t = t_base + lane;
+                            uint64_t my_u64 = (my_t < my_clen)
+                                ? idx_pack_score_idx(s_wscores[warp][lane], my_t)
+                                : 0ULL;
+                            reservoir.push_tile32(my_u64, lane);
                         }
                     }
 
@@ -4415,6 +4562,11 @@ indexer_score_tc_qtiled_32x128_kernel(
                         }
                         stage_sync();
                         stage = next_stage;
+                    }
+                }
+                if constexpr (STREAM_TOPK) {
+                    if (warp_active && t_first < my_clen) {
+                        reservoir.flush(scores, k_split, lane);
                     }
                 }
             };
@@ -4435,6 +4587,319 @@ indexer_score_tc_qtiled_32x128_kernel(
             return;
         }
 
+        // Wave 35A: GPU-side Physical-Page-Equality Cascade Sharing (`SAGE_IDX_CASCADE`, default ON)!
+        // When distinct seq_slots share identical physical prefix pages in `page_table` (C=128..4096
+        // KvPark prefixes), check ONCE per 256-entry page whether active queries in the full CTA
+        // (or each half-CTA) map `pg` to the same physical page `phys0 >= 0`. Shared pages use 3-stage
+        // cooperative cp.async.16 into `s_k_raw` (8x/16x fewer GDDR7 reads, 100% bit-exact!);
+        // private tail pages cleanly score per-warp via direct __ldg!
+        bool try_page_cascade = (cascade_enabled != 0) && (page_table != nullptr) && (max_pages > 0) && (q_count >= 2);
+        if constexpr (CANDIDATES_MODE) {
+            int shared_limit = DIRECT_KEY_SCORES ? min(score_stride, cand_topk_blocks * 8 * 6) : (cand_topk_blocks * 8);
+            if (max_clen > shared_limit) try_page_cascade = false;
+        }
+        if (try_page_cascade) {
+            auto get_range_shared_phys = [&](int q_lo, int q_hi, int pg) -> int {
+                if (pg < 0 || pg >= max_pages) return -1;
+                int t_pg_start = pg << DS_KV_PAGE_SHIFT;
+                int phys0 = -2;
+                int n_match = 0;
+                for (int i = q_lo; i < q_hi; ++i) {
+                    if (s_clens[i] > index_topk && t_pg_start < s_clens[i]) {
+                        int p = __ldg(page_table + static_cast<size_t>(s_slots[i]) * max_pages + pg);
+                        if (p < 0) return -1;
+                        if (phys0 == -2) {
+                            phys0 = p;
+                        } else if (p != phys0) {
+                            return -1;
+                        }
+                        ++n_match;
+                    }
+                }
+                return (n_match >= 2) ? phys0 : -1;
+            };
+
+            // CRITICAL: Every k_split MUST make the identical branch decision (32-entry cascade
+            // vs 8-entry per-warp) so no key tiles are skipped across k_splits! Probe page 0
+            // (shared prefix root) uniformly on all k_splits, then resolve this k_split's own pg.
+            int probe_all = get_range_shared_phys(0, q_count, 0);
+            int probe_h0 = -1, probe_h1 = -1;
+            if constexpr (ALLOW_HALF_SHARED) {
+                if (probe_all < 0 && q_count > HALF_Q) {
+                    probe_h0 = get_range_shared_phys(0, HALF_Q, 0);
+                    probe_h1 = get_range_shared_phys(HALF_Q, q_count, 0);
+                }
+            }
+            if (probe_all >= 0 || probe_h0 >= 0 || probe_h1 >= 0) {
+                const int t_first = k_split * 32;
+                if (t_first >= max_clen) {
+                    ds_pdl_trigger();
+                    return;
+                }
+                const uint8_t* k_pool_u8 = reinterpret_cast<const uint8_t*>(index_k_cache);
+                const int32_t* my_pt_row = (warp < q_count)
+                    ? (page_table + static_cast<size_t>(s_slots[warp]) * max_pages)
+                    : nullptr;
+                const uint8_t* my_k_seq_u8 = (warp < q_count)
+                    ? (k_pool_u8 + static_cast<size_t>(s_slots[warp]) * max_comp_len * DS_INDEX_K_BYTES)
+                    : k_pool_u8;
+                const int step = k_splits * 32;
+
+                IdxStreamTop512 reservoir;
+                if constexpr (STREAM_TOPK) {
+                    if (warp_active) reservoir.init();
+                }
+
+                int cache_pg = 0;
+                int cache_all = probe_all, cache_h0 = probe_h0, cache_h1 = probe_h1;
+                auto resolve_pg = [&](int pg, int& out_all, int& out_h0, int& out_h1) {
+                    if (pg == cache_pg) {
+                        out_all = cache_all;
+                        out_h0 = cache_h0;
+                        out_h1 = cache_h1;
+                        return;
+                    }
+                    out_all = get_range_shared_phys(0, q_count, pg);
+                    out_h0 = -1;
+                    out_h1 = -1;
+                    if constexpr (ALLOW_HALF_SHARED) {
+                        if (out_all < 0 && q_count > HALF_Q) {
+                            out_h0 = get_range_shared_phys(0, HALF_Q, pg);
+                            out_h1 = get_range_shared_phys(HALF_Q, q_count, pg);
+                        }
+                    }
+                    cache_pg = pg;
+                    cache_all = out_all;
+                    cache_h0 = out_h0;
+                    cache_h1 = out_h1;
+                };
+
+                auto load_k_tile_cascade = [&](int t_base, int stg, int p_all, int p_h0, int p_h1) {
+                    auto do_copy = [&](int grp, int gtid, int gthreads, int phys) {
+                        const uint8_t* tile_u8 = k_pool_u8
+                            + ((static_cast<size_t>(phys) << DS_KV_PAGE_SHIFT) + (t_base & DS_KV_PAGE_MASK))
+                            * DS_INDEX_K_BYTES;
+                        if (t_base + 32 <= max_clen && (reinterpret_cast<uintptr_t>(tile_u8) & 15u) == 0u) {
+                            const uint4* src4 = reinterpret_cast<const uint4*>(tile_u8);
+                            uint4* dst4 = reinterpret_cast<uint4*>(s_k_raw[grp][stg]);
+#pragma unroll
+                            for (int idx = gtid; idx < 136; idx += gthreads) {
+                                idx_cp_async_16(dst4 + idx, src4 + idx);
+                            }
+                        } else {
+                            uint32_t* dst32 = s_k_raw[grp][stg];
+                            for (int idx = gtid; idx < 32 * 17; idx += gthreads) {
+                                int r = idx / 17;
+                                int c = idx - r * 17;
+                                if (t_base + r < max_clen) {
+                                    const uint32_t* src32 = reinterpret_cast<const uint32_t*>(
+                                        tile_u8 + static_cast<size_t>(r) * DS_INDEX_K_BYTES);
+                                    idx_cp_async_4(dst32 + idx, src32 + c);
+                                } else {
+                                    dst32[idx] = (c == 16) ? 0x7F7F7F7Fu : 0u;
+                                }
+                            }
+                        }
+                    };
+                    if (p_all >= 0) {
+                        do_copy(0, tid, Q_TILE * 32, p_all);
+                    } else if constexpr (ALLOW_HALF_SHARED) {
+                        if (q_count > HALF_Q) {
+                            if (warp < HALF_Q) {
+                                if (p_h0 >= 0) do_copy(0, tid, HALF_Q * 32, p_h0);
+                            } else {
+                                if (p_h1 >= 0) do_copy(1, tid - HALF_Q * 32, (Q_TILE - HALF_Q) * 32, p_h1);
+                            }
+                        }
+                    }
+                    idx_cp_async_commit();
+                };
+
+                int cur_all = -1, cur_h0 = -1, cur_h1 = -1;
+                int nxt_all = -1, nxt_h0 = -1, nxt_h1 = -1;
+                resolve_pg(t_first >> DS_KV_PAGE_SHIFT, cur_all, cur_h0, cur_h1);
+                load_k_tile_cascade(t_first, 0, cur_all, cur_h0, cur_h1);
+                if (t_first + step < max_clen) {
+                    resolve_pg((t_first + step) >> DS_KV_PAGE_SHIFT, nxt_all, nxt_h0, nxt_h1);
+                    load_k_tile_cascade(t_first + step, 1, nxt_all, nxt_h0, nxt_h1);
+                    idx_cp_async_wait<1>();
+                } else {
+                    idx_cp_async_wait<0>();
+                }
+                __syncthreads();
+
+                int stage = 0;
+                for (int t_base = t_first; t_base < max_clen; t_base += step) {
+                    if (warp_active && t_base < my_clen) {
+                        const uint32_t* k_tile = nullptr;
+                        if (cur_all >= 0) {
+                            k_tile = s_k_raw[0][stage];
+                        } else if constexpr (ALLOW_HALF_SHARED) {
+                            if (q_count > HALF_Q) {
+                                if (warp < HALF_Q && cur_h0 >= 0) k_tile = s_k_raw[0][stage];
+                                else if (warp >= HALF_Q && cur_h1 >= 0) k_tile = s_k_raw[1][stage];
+                            }
+                        }
+                        if (k_tile != nullptr) {
+#pragma unroll
+                            for (int sub = 0; sub < 4; ++sub) {
+                                int sub_t = t_base + sub * 8;
+                                if (sub_t >= my_clen) break;
+                                const uint32_t* kr = k_tile + (sub * 8 + gid) * 17;
+                                uint32_t sfb = kr[16];
+                                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                                float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
+#pragma unroll
+                                for (int kb = 0; kb < 4; ++kb) {
+                                    uint32_t kw0 = kr[kb * 4 + (tid4 >> 1)];
+                                    uint32_t kw1 = kr[kb * 4 + 2 + (tid4 >> 1)];
+                                    uint16_t raw0 = static_cast<uint16_t>((tid4 & 1) ? (kw0 >> 16) : (kw0 & 0xFFFFu));
+                                    uint16_t raw1 = static_cast<uint16_t>((tid4 & 1) ? (kw1 >> 16) : (kw1 & 0xFFFFu));
+                                    uint32_t b0 = idx_sm120_unpack_4x_fp4_to_b8(raw0);
+                                    uint32_t b1 = idx_sm120_unpack_4x_fp4_to_b8(raw1);
+                                    uint16_t bid = static_cast<uint16_t>(kb);
+                                    idx_sm120_mma_m16n8k32_e4m3_e2m1_bid(
+                                        d0, d1, d2, d3, qa0[kb], qa1[kb], qa2[kb], qa3[kb], b0, b1, sfa0, sfb, bid);
+                                    idx_sm120_mma_m16n8k32_e4m3_e2m1_bid(
+                                        e0, e1, e2, e3, qb0[kb], qb1[kb], qb2[kb], qb3[kb], b0, b1, sfa1, sfb, bid);
+                                }
+                                float s0_lo = fmaxf(d0, 0.0f) * w0_lo + fmaxf(d2, 0.0f) * w0_hi;
+                                float s1_lo = fmaxf(d1, 0.0f) * w0_lo + fmaxf(d3, 0.0f) * w0_hi;
+                                s0_lo += __shfl_xor_sync(0xFFFFFFFFu, s0_lo, 4);
+                                s0_lo += __shfl_xor_sync(0xFFFFFFFFu, s0_lo, 8);
+                                s0_lo += __shfl_xor_sync(0xFFFFFFFFu, s0_lo, 16);
+                                s1_lo += __shfl_xor_sync(0xFFFFFFFFu, s1_lo, 4);
+                                s1_lo += __shfl_xor_sync(0xFFFFFFFFu, s1_lo, 8);
+                                s1_lo += __shfl_xor_sync(0xFFFFFFFFu, s1_lo, 16);
+
+                                float s0_hi = fmaxf(e0, 0.0f) * w1_lo + fmaxf(e2, 0.0f) * w1_hi;
+                                float s1_hi = fmaxf(e1, 0.0f) * w1_lo + fmaxf(e3, 0.0f) * w1_hi;
+                                s0_hi += __shfl_xor_sync(0xFFFFFFFFu, s0_hi, 4);
+                                s0_hi += __shfl_xor_sync(0xFFFFFFFFu, s0_hi, 8);
+                                s0_hi += __shfl_xor_sync(0xFFFFFFFFu, s0_hi, 16);
+                                s1_hi += __shfl_xor_sync(0xFFFFFFFFu, s1_hi, 4);
+                                s1_hi += __shfl_xor_sync(0xFFFFFFFFu, s1_hi, 8);
+                                s1_hi += __shfl_xor_sync(0xFFFFFFFFu, s1_hi, 16);
+
+                                if (gid == 0) {
+                                    int o0 = sub_t + tid4 * 2;
+                                    int o1 = o0 + 1;
+                                    if constexpr (STREAM_TOPK) {
+                                        s_wscores[warp][sub * 8 + tid4 * 2] = s0_lo + s0_hi;
+                                        s_wscores[warp][sub * 8 + tid4 * 2 + 1] = s1_lo + s1_hi;
+                                    } else {
+                                        if (o0 < my_clen) scores[o0] = s0_lo + s0_hi;
+                                        if (o1 < my_clen) scores[o1] = s1_lo + s1_hi;
+                                    }
+                                }
+                            }
+                        } else {
+                            // Private tail page for this warp: score 4 x 8-key sub-tiles directly via __ldg!
+                            const uint8_t* priv_tile_u8 = ds_kv_tile_base_u8(
+                                k_pool_u8, my_pt_row, my_k_seq_u8, t_base, DS_INDEX_K_BYTES);
+#pragma unroll
+                            for (int sub = 0; sub < 4; ++sub) {
+                                int sub_t = t_base + sub * 8;
+                                if (sub_t >= my_clen) break;
+                                bool row_valid = (sub_t + gid) < my_clen;
+                                const uint32_t* k32 = row_valid
+                                    ? reinterpret_cast<const uint32_t*>(
+                                          priv_tile_u8 + static_cast<size_t>(sub * 8 + gid) * DS_INDEX_K_BYTES)
+                                    : nullptr;
+                                uint32_t sfb = row_valid ? __ldg(k32 + 16) : 0x7F7F7F7Fu;
+                                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                                float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
+#pragma unroll
+                                for (int kb = 0; kb < 4; ++kb) {
+                                    uint32_t b0 = 0u, b1 = 0u;
+                                    if (row_valid) {
+                                        uint32_t kw0 = __ldg(k32 + kb * 4 + (tid4 >> 1));
+                                        uint32_t kw1 = __ldg(k32 + kb * 4 + 2 + (tid4 >> 1));
+                                        uint16_t raw0 = static_cast<uint16_t>((tid4 & 1) ? (kw0 >> 16) : (kw0 & 0xFFFFu));
+                                        uint16_t raw1 = static_cast<uint16_t>((tid4 & 1) ? (kw1 >> 16) : (kw1 & 0xFFFFu));
+                                        b0 = idx_sm120_unpack_4x_fp4_to_b8(raw0);
+                                        b1 = idx_sm120_unpack_4x_fp4_to_b8(raw1);
+                                    }
+                                    uint16_t bid = static_cast<uint16_t>(kb);
+                                    idx_sm120_mma_m16n8k32_e4m3_e2m1_bid(
+                                        d0, d1, d2, d3, qa0[kb], qa1[kb], qa2[kb], qa3[kb], b0, b1, sfa0, sfb, bid);
+                                    idx_sm120_mma_m16n8k32_e4m3_e2m1_bid(
+                                        e0, e1, e2, e3, qb0[kb], qb1[kb], qb2[kb], qb3[kb], b0, b1, sfa1, sfb, bid);
+                                }
+                                float s0_lo = fmaxf(d0, 0.0f) * w0_lo + fmaxf(d2, 0.0f) * w0_hi;
+                                float s1_lo = fmaxf(d1, 0.0f) * w0_lo + fmaxf(d3, 0.0f) * w0_hi;
+                                s0_lo += __shfl_xor_sync(0xFFFFFFFFu, s0_lo, 4);
+                                s0_lo += __shfl_xor_sync(0xFFFFFFFFu, s0_lo, 8);
+                                s0_lo += __shfl_xor_sync(0xFFFFFFFFu, s0_lo, 16);
+                                s1_lo += __shfl_xor_sync(0xFFFFFFFFu, s1_lo, 4);
+                                s1_lo += __shfl_xor_sync(0xFFFFFFFFu, s1_lo, 8);
+                                s1_lo += __shfl_xor_sync(0xFFFFFFFFu, s1_lo, 16);
+
+                                float s0_hi = fmaxf(e0, 0.0f) * w1_lo + fmaxf(e2, 0.0f) * w1_hi;
+                                float s1_hi = fmaxf(e1, 0.0f) * w1_lo + fmaxf(e3, 0.0f) * w1_hi;
+                                s0_hi += __shfl_xor_sync(0xFFFFFFFFu, s0_hi, 4);
+                                s0_hi += __shfl_xor_sync(0xFFFFFFFFu, s0_hi, 8);
+                                s0_hi += __shfl_xor_sync(0xFFFFFFFFu, s0_hi, 16);
+                                s1_hi += __shfl_xor_sync(0xFFFFFFFFu, s1_hi, 4);
+                                s1_hi += __shfl_xor_sync(0xFFFFFFFFu, s1_hi, 8);
+                                s1_hi += __shfl_xor_sync(0xFFFFFFFFu, s1_hi, 16);
+
+                                if (gid == 0) {
+                                    int o0 = sub_t + tid4 * 2;
+                                    int o1 = o0 + 1;
+                                    if constexpr (STREAM_TOPK) {
+                                        s_wscores[warp][sub * 8 + tid4 * 2] = s0_lo + s0_hi;
+                                        s_wscores[warp][sub * 8 + tid4 * 2 + 1] = s1_lo + s1_hi;
+                                    } else {
+                                        if (o0 < my_clen) scores[o0] = s0_lo + s0_hi;
+                                        if (o1 < my_clen) scores[o1] = s1_lo + s1_hi;
+                                    }
+                                }
+                            }
+                        }
+                        if constexpr (STREAM_TOPK) {
+                            __syncwarp();
+                            int my_t = t_base + lane;
+                            uint64_t my_u64 = (my_t < my_clen)
+                                ? idx_pack_score_idx(s_wscores[warp][lane], my_t)
+                                : 0ULL;
+                            reservoir.push_tile32(my_u64, lane);
+                        }
+                    }
+
+                    int t_next = t_base + step;
+                    if (t_next < max_clen) {
+                        int next_stage = (stage == 2) ? 0 : (stage + 1);
+                        int pf_stage = (next_stage == 2) ? 0 : (next_stage + 1);
+                        int t_pf = t_next + step;
+                        int pf_all = -1, pf_h0 = -1, pf_h1 = -1;
+                        if (t_pf < max_clen) {
+                            resolve_pg(t_pf >> DS_KV_PAGE_SHIFT, pf_all, pf_h0, pf_h1);
+                            load_k_tile_cascade(t_pf, pf_stage, pf_all, pf_h0, pf_h1);
+                            idx_cp_async_wait<1>();
+                        } else {
+                            idx_cp_async_wait<0>();
+                        }
+                        __syncthreads();
+                        stage = next_stage;
+                        cur_all = nxt_all;
+                        cur_h0 = nxt_h0;
+                        cur_h1 = nxt_h1;
+                        nxt_all = pf_all;
+                        nxt_h0 = pf_h0;
+                        nxt_h1 = pf_h1;
+                    }
+                }
+                if constexpr (STREAM_TOPK) {
+                    if (warp_active && t_first < my_clen) {
+                        reservoir.flush(scores, k_split, lane);
+                    }
+                }
+                ds_pdl_trigger();
+                return;
+            }
+        }
+
         // Per-token lockstep native SM120 MXFP8 x MXFP4 direct-LDG.32 path (multi-seq decode & Level-2 cands)!
         if (!warp_active) return;
         const uint8_t* k_pool_u8 = reinterpret_cast<const uint8_t*>(index_k_cache);
@@ -4443,6 +4908,83 @@ indexer_score_tc_qtiled_32x128_kernel(
         const int32_t* my_pt_row = (page_table != nullptr)
             ? (page_table + static_cast<size_t>(s_slots[warp]) * max_pages)
             : nullptr;
+
+        if constexpr (STREAM_TOPK) {
+            const int t_first = k_split * 32;
+            if (t_first >= my_clen) {
+                ds_pdl_trigger();
+                return;
+            }
+            const int step = k_splits * 32;
+            IdxStreamTop512 reservoir;
+            reservoir.init();
+            for (int t_base = t_first; t_base < my_clen; t_base += step) {
+                const uint8_t* priv_tile_u8 = ds_kv_tile_base_u8(
+                    k_pool_u8, my_pt_row, my_k_seq_u8, t_base, DS_INDEX_K_BYTES);
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    int sub_t = t_base + sub * 8;
+                    if (sub_t >= my_clen) break;
+                    bool row_valid = (sub_t + gid) < my_clen;
+                    const uint32_t* k32 = row_valid
+                        ? reinterpret_cast<const uint32_t*>(
+                              priv_tile_u8 + static_cast<size_t>(sub * 8 + gid) * DS_INDEX_K_BYTES)
+                        : nullptr;
+                    uint32_t sfb = row_valid ? __ldg(k32 + 16) : 0x7F7F7F7Fu;
+                    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                    float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
+#pragma unroll
+                    for (int kb = 0; kb < 4; ++kb) {
+                        uint32_t b0 = 0u, b1 = 0u;
+                        if (row_valid) {
+                            uint32_t kw0 = __ldg(k32 + kb * 4 + (tid4 >> 1));
+                            uint32_t kw1 = __ldg(k32 + kb * 4 + 2 + (tid4 >> 1));
+                            uint16_t raw0 = static_cast<uint16_t>((tid4 & 1) ? (kw0 >> 16) : (kw0 & 0xFFFFu));
+                            uint16_t raw1 = static_cast<uint16_t>((tid4 & 1) ? (kw1 >> 16) : (kw1 & 0xFFFFu));
+                            b0 = idx_sm120_unpack_4x_fp4_to_b8(raw0);
+                            b1 = idx_sm120_unpack_4x_fp4_to_b8(raw1);
+                        }
+                        uint16_t bid = static_cast<uint16_t>(kb);
+                        idx_sm120_mma_m16n8k32_e4m3_e2m1_bid(
+                            d0, d1, d2, d3, qa0[kb], qa1[kb], qa2[kb], qa3[kb], b0, b1, sfa0, sfb, bid);
+                        idx_sm120_mma_m16n8k32_e4m3_e2m1_bid(
+                            e0, e1, e2, e3, qb0[kb], qb1[kb], qb2[kb], qb3[kb], b0, b1, sfa1, sfb, bid);
+                    }
+                    float s0_lo = fmaxf(d0, 0.0f) * w0_lo + fmaxf(d2, 0.0f) * w0_hi;
+                    float s1_lo = fmaxf(d1, 0.0f) * w0_lo + fmaxf(d3, 0.0f) * w0_hi;
+                    s0_lo += __shfl_xor_sync(0xFFFFFFFFu, s0_lo, 4);
+                    s0_lo += __shfl_xor_sync(0xFFFFFFFFu, s0_lo, 8);
+                    s0_lo += __shfl_xor_sync(0xFFFFFFFFu, s0_lo, 16);
+                    s1_lo += __shfl_xor_sync(0xFFFFFFFFu, s1_lo, 4);
+                    s1_lo += __shfl_xor_sync(0xFFFFFFFFu, s1_lo, 8);
+                    s1_lo += __shfl_xor_sync(0xFFFFFFFFu, s1_lo, 16);
+
+                    float s0_hi = fmaxf(e0, 0.0f) * w1_lo + fmaxf(e2, 0.0f) * w1_hi;
+                    float s1_hi = fmaxf(e1, 0.0f) * w1_lo + fmaxf(e3, 0.0f) * w1_hi;
+                    s0_hi += __shfl_xor_sync(0xFFFFFFFFu, s0_hi, 4);
+                    s0_hi += __shfl_xor_sync(0xFFFFFFFFu, s0_hi, 8);
+                    s0_hi += __shfl_xor_sync(0xFFFFFFFFu, s0_hi, 16);
+                    s1_hi += __shfl_xor_sync(0xFFFFFFFFu, s1_hi, 4);
+                    s1_hi += __shfl_xor_sync(0xFFFFFFFFu, s1_hi, 8);
+                    s1_hi += __shfl_xor_sync(0xFFFFFFFFu, s1_hi, 16);
+
+                    if (gid == 0) {
+                        s_wscores[warp][sub * 8 + tid4 * 2] = s0_lo + s0_hi;
+                        s_wscores[warp][sub * 8 + tid4 * 2 + 1] = s1_lo + s1_hi;
+                    }
+                }
+                __syncwarp();
+                int my_t = t_base + lane;
+                uint64_t my_u64 = (my_t < my_clen)
+                    ? idx_pack_score_idx(s_wscores[warp][lane], my_t)
+                    : 0ULL;
+                reservoir.push_tile32(my_u64, lane);
+            }
+            reservoir.flush(scores, k_split, lane);
+            ds_pdl_trigger();
+            return;
+        }
+
         bool my_use_cands = false;
         if constexpr (CANDIDATES_MODE) {
             my_use_cands = (my_clen > cand_topk_blocks * 8);
@@ -5336,6 +5878,218 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_v2_kernel(
         rem -= taken;
         __syncthreads();
     }
+    ds_pdl_trigger();
+}
+
+// Wave 35A: 100% Bit-Exact Streaming K-Split Top-512 Merge Kernel (`index_topk == 512`).
+// Consumes `eff_splits * 512` packed unique u64 `(score_key << 32) | (0xFFFFFFFFu - orig_idx)`
+// written into `score_scratch` by `indexer_score_tc_qtiled_32x128_kernel<..., STREAM_TOPK=true>`,
+// selects the exact top-512 via 12-bit + 64-bit MSB radix cutoff, bitonic-sorts their 512 original
+// indices ascending in SMEM (~0.2 us), and emits bit-identical `topk_idxs` with up to 22x-512x
+// less `score_scratch` GDDR7 traffic!
+struct alignas(128) IdxStreamMergeSmem {
+    uint32_t hist[IDX_RADIX12_BUCKETS]; // 16 KiB
+    int32_t  out_idx[512];              //  2 KiB
+    uint32_t warp_tot[8];
+    uint32_t best_b;
+    uint32_t gt_cnt;
+    uint32_t tie_cnt;
+    uint32_t out_cnt;
+};
+
+__global__ void __launch_bounds__(256, 4) indexer_topk_stream_merge_kernel(
+    const int32_t* __restrict__ pos_ids,
+    const float* __restrict__ score_scratch,
+    int32_t* __restrict__ topk_idxs,
+    int window_size,
+    int ring_cap,
+    int compress_ratio,
+    int max_comp_len,
+    int score_stride,
+    int k_splits) {
+    __shared__ IdxStreamMergeSmem sm;
+    constexpr int K_TOP = 512;
+
+    const int tok = blockIdx.x;
+    const int tid = threadIdx.x;
+    ds_pdl_wait();
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int pos = pos_ids[tok];
+    const int row_stride = window_size + K_TOP;
+    int32_t* out_row = topk_idxs + static_cast<size_t>(tok) * row_stride;
+
+    if (tid < window_size) {
+        out_row[tid] = (tid <= pos) ? ((pos - tid) % ring_cap) : -1;
+    }
+
+    const int compress_len = min((pos + 1) / compress_ratio, max_comp_len);
+    if (compress_len <= K_TOP) {
+        for (int t = tid; t < K_TOP; t += 256) {
+            out_row[window_size + t] = (t < compress_len) ? (ring_cap + t) : -1;
+        }
+        ds_pdl_trigger();
+        return;
+    }
+
+    const int eff_splits = min(k_splits, (compress_len + 31) >> 5);
+    const int n_cands = eff_splits * K_TOP;
+    const uint64_t* cands = reinterpret_cast<const uint64_t*>(
+        score_scratch + static_cast<size_t>(tok) * score_stride);
+
+    if (eff_splits == 1) {
+        uint64_t u0 = __ldg(cands + tid);
+        uint64_t u1 = __ldg(cands + tid + 256);
+        sm.out_idx[tid] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(u0));
+        sm.out_idx[tid + 256] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(u1));
+        __syncthreads();
+    } else {
+        // Pass 0: 12-bit histogram on top 12 bits of score_key (bits 52..63 of u64).
+        uint4* h4 = reinterpret_cast<uint4*>(sm.hist);
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            h4[i * 256 + tid] = z4;
+        }
+        __syncthreads();
+
+        for (int i = tid; i < n_cands; i += 256) {
+            uint64_t u = __ldg(cands + i);
+            if (u != 0ULL) {
+                atomicAdd(&sm.hist[static_cast<uint32_t>(u >> 52)], 1u);
+            }
+        }
+        __syncthreads();
+
+        uint32_t loc_sum = 0u;
+        const int rev_base = 4095 - tid * 16;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            loc_sum += sm.hist[rev_base - j];
+        }
+        uint32_t w_inc = loc_sum;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            uint32_t n = __shfl_up_sync(0xFFFFFFFFu, w_inc, off);
+            if (lane >= off) w_inc += n;
+        }
+        if (lane == 31) sm.warp_tot[warp] = w_inc;
+        __syncthreads();
+        if (warp == 0) {
+            uint32_t wt = (lane < 8) ? sm.warp_tot[lane] : 0u;
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                uint32_t n = __shfl_up_sync(0xFFFFFFFFu, wt, off);
+                if (lane >= off) wt += n;
+            }
+            if (lane < 8) sm.warp_tot[lane] = wt;
+        }
+        __syncthreads();
+
+        const uint32_t blk_pre = (warp > 0) ? sm.warp_tot[warp - 1] : 0u;
+        const uint32_t grp_inc = blk_pre + w_inc;
+        const uint32_t grp_exc = grp_inc - loc_sum;
+        if (grp_exc < static_cast<uint32_t>(K_TOP) && grp_inc >= static_cast<uint32_t>(K_TOP)) {
+            uint32_t acc = grp_exc;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                uint32_t c = sm.hist[rev_base - j];
+                if (acc + c >= static_cast<uint32_t>(K_TOP)) {
+                    sm.best_b = static_cast<uint32_t>(rev_base - j);
+                    sm.gt_cnt = acc;
+                    sm.tie_cnt = c;
+                    break;
+                }
+                acc += c;
+            }
+        }
+        if (tid == 0) sm.out_cnt = 0u;
+        __syncthreads();
+
+        uint64_t prefix64 = static_cast<uint64_t>(sm.best_b) << 52;
+        uint64_t pmask64 = 0xFFF0000000000000ULL;
+        int rem = K_TOP - static_cast<int>(sm.gt_cnt);
+        int bucket_size = static_cast<int>(sm.tie_cnt);
+
+        const int shifts[7] = {44, 36, 32, 24, 16, 8, 0};
+        const uint32_t bmasks[7] = {0xFFu, 0xFFu, 0xFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu};
+        for (int pass = 0; pass < 7 && bucket_size > rem; ++pass) {
+            int sh = shifts[pass];
+            uint32_t bm = bmasks[pass];
+            sm.hist[tid] = 0u;
+            __syncthreads();
+            for (int i = tid; i < n_cands; i += 256) {
+                uint64_t u = __ldg(cands + i);
+                if (u != 0ULL && (u & pmask64) == prefix64) {
+                    atomicAdd(&sm.hist[static_cast<uint32_t>(u >> sh) & bm], 1u);
+                }
+            }
+            __syncthreads();
+            uint32_t cnt = sm.hist[255 - tid];
+            uint32_t wi = cnt;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                uint32_t n = __shfl_up_sync(0xFFFFFFFFu, wi, off);
+                if (lane >= off) wi += n;
+            }
+            if (lane == 31) sm.warp_tot[warp] = wi;
+            __syncthreads();
+            if (warp == 0) {
+                uint32_t wt = (lane < 8) ? sm.warp_tot[lane] : 0u;
+#pragma unroll
+                for (int off = 1; off < 8; off <<= 1) {
+                    uint32_t n = __shfl_up_sync(0xFFFFFFFFu, wt, off);
+                    if (lane >= off) wt += n;
+                }
+                if (lane < 8) sm.warp_tot[lane] = wt;
+            }
+            __syncthreads();
+            uint32_t bp = (warp > 0) ? sm.warp_tot[warp - 1] : 0u;
+            uint32_t inc = bp + wi;
+            uint32_t exc = inc - cnt;
+            if (exc < static_cast<uint32_t>(rem) && inc >= static_cast<uint32_t>(rem)) {
+                sm.best_b = static_cast<uint32_t>(255 - tid);
+                sm.gt_cnt = exc;
+                sm.tie_cnt = cnt;
+            }
+            __syncthreads();
+            prefix64 |= (static_cast<uint64_t>(sm.best_b) << sh);
+            pmask64 |= (static_cast<uint64_t>(bm) << sh);
+            rem -= static_cast<int>(sm.gt_cnt);
+            bucket_size = static_cast<int>(sm.tie_cnt);
+        }
+
+        // Collect all 512 winners (guaranteed exact count == 512 since all non-zero u64 keys are unique!).
+        for (int i = tid; i < n_cands; i += 256) {
+            uint64_t u = __ldg(cands + i);
+            if (u != 0ULL && (u & pmask64) >= prefix64) {
+                uint32_t dst = atomicAdd(&sm.out_cnt, 1u);
+                if (dst < static_cast<uint32_t>(K_TOP)) {
+                    sm.out_idx[dst] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(u));
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Bitonic sort 512 original compressed indices ascending in SMEM (~0.2 us) for 100% bit-exact parity!
+    for (int k = 2; k <= K_TOP; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            int i = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
+            int ixj = i ^ j;
+            int32_t a = sm.out_idx[i];
+            int32_t b = sm.out_idx[ixj];
+            bool asc = ((i & k) == 0);
+            if ((asc && a > b) || (!asc && a < b)) {
+                sm.out_idx[i] = b;
+                sm.out_idx[ixj] = a;
+            }
+            __syncthreads();
+        }
+    }
+
+    out_row[window_size + tid] = ring_cap + sm.out_idx[tid];
+    out_row[window_size + tid + 256] = ring_cap + sm.out_idx[tid + 256];
     ds_pdl_trigger();
 }
 
@@ -6590,8 +7344,61 @@ __global__ void indexer_score_topk_bf16_kernel(
 //   * n_tokens % 4 == 0 -> Q_TILE = 4 (128t, 4 CTAs/SM): full 4x shared-K for odd-mult-4 vlen=4.
 //   * Remaining small/irregular n_tokens: Q_TILE = 3 (<=3), 6 (<=6), or 8 (all others).
 // - INDEX_FP4 == false (BF16 legacy): preserves exact Q_TILE = 8 / 16 dispatch.
-template <bool CANDIDATES_MODE, bool DIRECT_KEY_SCORES, bool INDEX_FP4>
-static inline void launch_indexer_score_qtiled(
+static inline bool idx_use_cascade() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("SAGE_IDX_CASCADE");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+static inline bool idx_use_qtile16() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("SAGE_IDX_QTILE16");
+        cached = (env && env[0] == '1') ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+static inline bool idx_use_stream_topk() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("SAGE_IDX_STREAM_TOPK");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+template <bool CANDIDATES_MODE, bool INDEX_FP4>
+static inline int compute_indexer_qtiled_splits(
+    int n_tokens,
+    int score_stride,
+    int cand_topk_blocks) {
+    const int max_k_tiles = CANDIDATES_MODE
+        ? max(cand_topk_blocks, (score_stride + 31) / 32)
+        : max(1, (score_stride + 31) / 32);
+    auto calc = [&](int qt, int target_ctas) -> int {
+        const int q_tiles = (n_tokens + qt - 1) / qt;
+        return max(1, min(max_k_tiles, target_ctas / q_tiles));
+    };
+    if constexpr (INDEX_FP4) {
+        if (n_tokens % 6 == 0) return calc(6, 188 * 4);
+        if (n_tokens % 3 == 0) return calc(3, 188 * 4);
+        if (idx_use_qtile16() && n_tokens >= 16 && n_tokens % 16 == 0) return calc(16, 188 * 2);
+        if (n_tokens % 8 == 0) return calc(8, 188 * 2);
+        if (n_tokens % 4 == 0) return calc(4, 188 * 4);
+        if (n_tokens <= 3) return calc(3, 188 * 4);
+        if (n_tokens <= 6) return calc(6, 188 * 4);
+        return calc(8, 188 * 2);
+    } else {
+        return (n_tokens <= 8) ? calc(8, 188) : calc(16, 188);
+    }
+}
+
+template <bool CANDIDATES_MODE, bool DIRECT_KEY_SCORES, bool INDEX_FP4, bool STREAM_TOPK = false>
+static inline int launch_indexer_score_qtiled(
     const uint16_t* q_idx_bf16,
     const float* w_idx_f32,
     const void* index_k_cache,
@@ -6611,40 +7418,44 @@ static inline void launch_indexer_score_qtiled(
     const int max_k_tiles = CANDIDATES_MODE
         ? max(cand_topk_blocks, (score_stride + 31) / 32)
         : max(1, (score_stride + 31) / 32);
+    const int cascade_en = (INDEX_FP4 && idx_use_cascade()) ? 1 : 0;
 
-    auto launch_qt = [&]<int QT, int TARGET_CTAS>() {
+    auto launch_qt = [&]<int QT, int TARGET_CTAS>() -> int {
         const int q_tiles = (n_tokens + QT - 1) / QT;
         const int k_splits = max(1, min(max_k_tiles, TARGET_CTAS / q_tiles));
         dim3 grid_s(q_tiles, k_splits);
         ds_launch_pdl(
-            indexer_score_tc_qtiled_32x128_kernel<CANDIDATES_MODE, QT, DIRECT_KEY_SCORES, INDEX_FP4>,
+            indexer_score_tc_qtiled_32x128_kernel<CANDIDATES_MODE, QT, DIRECT_KEY_SCORES, INDEX_FP4, STREAM_TOPK>,
             grid_s, QT * 32, 0, st,
             q_idx_bf16, w_idx_f32, index_k_cache, page_table, max_pages,
             pos_ids, seq_slots, cand_blocks, score_scratch,
-            n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
+            n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks, cascade_en);
+        return k_splits;
     };
 
     if constexpr (INDEX_FP4) {
         if (n_tokens % 6 == 0) {
-            launch_qt.template operator()<6, 188 * 4>();
+            return launch_qt.template operator()<6, 188 * 4>();
         } else if (n_tokens % 3 == 0) {
-            launch_qt.template operator()<3, 188 * 4>();
+            return launch_qt.template operator()<3, 188 * 4>();
+        } else if (idx_use_qtile16() && n_tokens >= 16 && n_tokens % 16 == 0) {
+            return launch_qt.template operator()<16, 188 * 2>();
         } else if (n_tokens % 8 == 0) {
-            launch_qt.template operator()<8, 188 * 2>();
+            return launch_qt.template operator()<8, 188 * 2>();
         } else if (n_tokens % 4 == 0) {
-            launch_qt.template operator()<4, 188 * 4>();
+            return launch_qt.template operator()<4, 188 * 4>();
         } else if (n_tokens <= 3) {
-            launch_qt.template operator()<3, 188 * 4>();
+            return launch_qt.template operator()<3, 188 * 4>();
         } else if (n_tokens <= 6) {
-            launch_qt.template operator()<6, 188 * 4>();
+            return launch_qt.template operator()<6, 188 * 4>();
         } else {
-            launch_qt.template operator()<8, 188 * 2>();
+            return launch_qt.template operator()<8, 188 * 2>();
         }
     } else {
         if (n_tokens <= 8) {
-            launch_qt.template operator()<8, 188>();
+            return launch_qt.template operator()<8, 188>();
         } else {
-            launch_qt.template operator()<16, 188>();
+            return launch_qt.template operator()<16, 188>();
         }
     }
 }
@@ -6702,6 +7513,30 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
                     n_tokens, index_topk, compress_ratio, max_comp_len, score_stride);
 #endif
             } else {
+                const int planned_splits = compute_indexer_qtiled_splits<false, INDEX_FP4>(
+                    n_tokens, score_stride, 0);
+                const bool use_stream = INDEX_FP4
+                    && (cand_mode == 0)
+                    && (index_topk == 512)
+                    && idx_use_stream_topk()
+                    && ((score_stride & 1) == 0)
+                    && ((reinterpret_cast<uintptr_t>(score_scratch) & 7u) == 0u)
+                    && (max_comp_len >= 4096)
+                    && (score_stride >= planned_splits * 1024)
+                    && (max_comp_len >= planned_splits * 2048);
+                if constexpr (INDEX_FP4) {
+                    if (use_stream) {
+                        int k_splits = launch_indexer_score_qtiled<false, false, true, true>(
+                            q_idx_bf16, w_idx_f32, index_k_cache, page_table, max_pages,
+                            pos_ids, seq_slots, nullptr, score_scratch,
+                            n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0, st);
+                        ds_launch_pdl(
+                            indexer_topk_stream_merge_kernel, n_tokens, 256, 0, st,
+                            pos_ids, score_scratch, topk_idxs, window_size, ring_cap,
+                            compress_ratio, max_comp_len, score_stride, k_splits);
+                        return static_cast<int>(cudaGetLastError());
+                    }
+                }
                 launch_indexer_score_qtiled<false, false, INDEX_FP4>(
                     q_idx_bf16, w_idx_f32, index_k_cache, page_table, max_pages,
                     pos_ids, seq_slots, nullptr, score_scratch,
@@ -7637,6 +8472,22 @@ int ds_mask_window_topk_before_pos(
     if (n_tokens <= 0 || min_win_pos <= 0) return 0;
     mask_window_topk_before_pos_kernel<<<n_tokens, window_size, 0, static_cast<cudaStream_t>(stream)>>>(
         pos_ids, topk_idxs, row_stride, window_size, min_win_pos);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_mask_window_topk_per_slot_before_pos(
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    const int32_t* slot_min_win_pos,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int row_stride,
+    int window_size,
+    ds_stream_t stream) {
+    if (n_tokens <= 0 || window_size <= 0 || slot_min_win_pos == nullptr) return 0;
+    int threads = min(window_size, 256);
+    mask_window_topk_per_slot_before_pos_kernel<<<n_tokens, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        pos_ids, seq_slots, slot_min_win_pos, topk_idxs, row_stride, window_size);
     return static_cast<int>(cudaGetLastError());
 }
 

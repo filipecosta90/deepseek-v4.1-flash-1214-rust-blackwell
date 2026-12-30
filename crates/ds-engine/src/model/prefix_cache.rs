@@ -1786,6 +1786,12 @@ impl Gb300ModelRunner {
         if items.is_empty() {
             return Ok(Vec::new());
         }
+        if self.is_probe_mode {
+            return Ok(vec![None; items.len()]);
+        }
+        if items.iter().all(|(_, prompt, _)| prompt.tokens.len() <= 64) {
+            return Ok(vec![None; items.len()]);
+        }
         if items.len() == 1 {
             let (seq_slot, prompt, current_pos) = items[0];
             return Ok(vec![self.restore_prefix_snapshot(
@@ -1816,15 +1822,48 @@ impl Gb300ModelRunner {
         let mut rank0_items: Vec<(usize, PrefixView<'_>, usize)> = Vec::new();
         let mut worker_reqs: Vec<Vec<super::ep_mesh::DpRestoreReq>> =
             (0..ep_n).map(|_| Vec::new()).collect();
+        // Wave 34.5: Deduplicate identical `prompt.tokens` slices within a batch into a single
+        // shared `Arc<[u32]>` (e.g., `128 x 71k` shared repo -> 1 allocation instead of 96 clones!).
+        let mut shared_toks_by_fp: std::collections::HashMap<(usize, u64), Vec<Arc<[u32]>>> =
+            std::collections::HashMap::new();
         for (idx, &(gslot, prompt, current_pos)) in items.iter().enumerate() {
+            // `max_strict = tokens.len() - 1 < 64` can never match any L1/L2/L3 prefix (`lcp >= 64`).
+            if prompt.tokens.len() <= 64 {
+                continue;
+            }
             let (owner, local_slot) = self.dp_slot_owner(gslot);
             per_rank_indices[owner].push(idx);
             if owner == 0 {
                 rank0_items.push((local_slot, prompt, current_pos));
             } else {
+                let toks = prompt.tokens;
+                let n = toks.len();
+                let mut fp = L1_FNV_OFFSET ^ u64::try_from(n).unwrap_or(u64::MAX);
+                let step = (n / 16).max(1);
+                let mut pos = 0usize;
+                for _ in 0..16 {
+                    if pos >= n {
+                        break;
+                    }
+                    fp ^= u64::from(toks[pos]);
+                    fp = fp.wrapping_mul(L1_FNV_PRIME);
+                    pos = pos.saturating_add(step);
+                }
+                fp ^= u64::from(toks[n - 1]);
+                fp = fp.wrapping_mul(L1_FNV_PRIME);
+                let bucket = shared_toks_by_fp.entry((n, fp)).or_default();
+                let shared_arc = if let Some(existing) = bucket.iter().find(|a| {
+                    (std::ptr::eq(a.as_ptr(), toks.as_ptr()) && a.len() == n) || &***a == toks
+                }) {
+                    Arc::clone(existing)
+                } else {
+                    let created: Arc<[u32]> = Arc::from(toks);
+                    bucket.push(Arc::clone(&created));
+                    created
+                };
                 worker_reqs[owner].push(super::ep_mesh::DpRestoreReq {
                     seq_slot: local_slot,
-                    prompt_tokens: prompt.tokens.to_vec(),
+                    prompt_tokens: shared_arc,
                     prompt_images: prompt.images.to_vec(),
                     cache_salt: prompt.salt.map(str::to_owned),
                     current_pos,
@@ -1968,6 +2007,9 @@ impl Gb300ModelRunner {
         prompt: PrefixView<'_>,
         current_pos: usize,
     ) -> Result<Option<(usize, [i64; 3], usize)>> {
+        if self.is_probe_mode || prompt.tokens.len() <= 64 {
+            return Ok(None);
+        }
         if self.dp_attn_enabled && self.ep_rank == 0 {
             // Flush any Rank-0 pending prefix save first so `hot_l2` is immediately visible to workers!
             if !self.is_probe_mode {

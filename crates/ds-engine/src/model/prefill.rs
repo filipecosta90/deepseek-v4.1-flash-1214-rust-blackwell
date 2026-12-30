@@ -29,6 +29,26 @@ impl Gb300ModelRunner {
             .map_or_else(|| self.scratch.max_batch.min(16), |p| p.max_m)
     }
 
+    /// Maximum per-GPU local tokens safely supported by `scratch` (`h_norm`, `q`, `kv_cur`, etc.)
+    /// in one DP-Attention packed prefill / 2-Wave YOCO / Sarathi-Serve piggyback step.
+    ///
+    /// Strictly respects both `self.scratch.max_batch` and `dp_max_global_b / ep_size` so no rank
+    /// can ever overflow its local attention/norm scratch buffers.
+    #[inline]
+    #[must_use]
+    pub fn max_local_prefill_chunk(&self) -> usize {
+        if self.dp_attn_enabled {
+            let ep_n = self.ep_size.max(1);
+            let dp_local = self
+                .dp_scratch
+                .as_ref()
+                .map_or(self.scratch.max_batch, |d| d.max_global_b / ep_n);
+            self.scratch.max_batch.min(dp_local)
+        } else {
+            self.scratch.max_batch
+        }
+    }
+
     /// Maximum consecutive large chunks coalesced into one layer-major prefill group (`1..=4`).
     #[inline]
     pub fn max_prefill_group(&self) -> usize {
@@ -6072,7 +6092,16 @@ impl Gb300ModelRunner {
             super::DSPARK_MAX_PROB_BATCH_STREAMS
         };
         ensure!((2..=max_nb).contains(&nb), "dspark batch size {nb} must be in 2..={max_nb}");
-        let per_rank_cap: usize = if self.dp_attn_enabled { 384 } else { 16 };
+        let per_rank_cap: usize = if self.dp_attn_enabled {
+            self.dp_scratch
+                .as_ref()
+                .map_or(self.scratch.max_batch, |d| {
+                    d.max_global_b / self.ep_size.max(1)
+                })
+                .min(1024)
+        } else {
+            16
+        };
         let total_budget: usize = if self.dp_attn_enabled {
             let mut seen = [false; 16];
             let mut active_ranks = 0usize;
@@ -6102,8 +6131,13 @@ impl Gb300ModelRunner {
 
         let mut max_extra: Vec<usize> = Vec::with_capacity(nb);
         for it in items.iter() {
+            ensure!(
+                it.pos > 0 && it.pos < self.scratch.max_seq_len,
+                "dspark batch item pos ({}) out of bounds 1..{}",
+                it.pos,
+                self.scratch.max_seq_len
+            );
             let room = self.scratch.max_seq_len.saturating_sub(it.pos + 1);
-            ensure!(it.pos > 0 && room >= 1);
             let cap = room.min(it.max_emit.saturating_sub(1)).min(5);
             max_extra.push(cap);
         }
@@ -6159,21 +6193,28 @@ impl Gb300ModelRunner {
                     .map(|&c| self.dspark_controller.calibrate_confidences(c))
                     .collect();
                 let d_us = total_u64(t0.elapsed().as_micros());
-                // Under DP=N, every GPU verifies up to 384 local tokens in parallel. Using a single
-                // uniform width across all streams locks onto one symmetric CUDA Graph shape instead
-                // of fragmenting across asymmetric shapes. At high concurrency + long context
-                // (`nb >= 32` and `avg_pos >= 8192`), pick the single throughput-optimal uniform width
-                // `k_opt in {2, 3, 5}` from calibrated `cal_confs` so Sparse MLA + Lightning Indexer
-                // verify doesn't burn 2x latency checking low-probability depths 3..4!
+                // Under DP=N, every GPU verifies up to `per_rank_cap` (1024) local tokens in parallel.
+                // Using a single uniform width across all streams locks onto one symmetric CUDA Graph
+                // shape instead of fragmenting across asymmetric shapes:
+                // - `C <= 512`: `k_cap = 5` (`C * 6 <= 3072 <= 4096`)
+                // - `C = 513..=1024`: `k_cap = 3` (`C * 4 <= 4096`)
+                // Per-stream `max_extra[s] == 0` stays `vlen = 1` cleanly.
+                // At high concurrency + long context (`nb >= 32` and `avg_pos >= 8192`), pick the
+                // single throughput-optimal uniform width `k_opt in {2, 3, 5} (<= k_cap)` from
+                // calibrated `cal_confs` so Sparse MLA + Indexer verify doesn't burn 2x latency!
                 let avg_pos: usize = items.iter().map(|it| it.pos).sum::<usize>() / nb.max(1);
-                let vl = if self.dp_attn_enabled && total_budget >= nb * 6 {
+                let uniform_k_cap = (total_budget / nb).saturating_sub(1).min(5);
+                let vl = if self.dp_attn_enabled && uniform_k_cap >= 3 {
                     if nb >= 32 && avg_pos >= 8192 {
-                        let mut best_k = 5usize;
+                        let mut best_k = uniform_k_cap;
                         let mut best_score = -1.0f64;
                         // Relative step cost model at long context: fixed draft + base MoE/weight load +
                         // linear-in-(1+k) Indexer/Sparse-MLA/MoE scaling.
                         let fixed_equiv = 1.6f64;
                         for &cand_k in &[2usize, 3usize, 5usize] {
+                            if cand_k > uniform_k_cap {
+                                continue;
+                            }
                             let mut exp_tok = 0.0f64;
                             for s_idx in 0..nb {
                                 let lim = max_extra[s_idx].min(cand_k);
@@ -6192,7 +6233,7 @@ impl Gb300ModelRunner {
                         }
                         max_extra.iter().map(|&me| 1 + me.min(best_k)).collect()
                     } else {
-                        max_extra.iter().map(|&me| 1 + me).collect()
+                        max_extra.iter().map(|&me| 1 + me.min(uniform_k_cap)).collect()
                     }
                 } else {
                     schedule_dspark_varlen_by_confidence(total_budget, &cal_confs, &max_extra)
@@ -6201,8 +6242,9 @@ impl Gb300ModelRunner {
             }
         };
         if self.dp_attn_enabled {
-            // Guarantee every DP rank verifies `<= 384` local tokens so Layer-39 `dspark_seed_kv`
-            // always overlaps on `aux_stream` and keeps every slot's DSpark window 100% synced.
+            // Guarantee every DP rank verifies `<= per_rank_cap` (up to 1024) local tokens so
+            // Layer-39 `dspark_seed_kv` always overlaps on `aux_stream` and keeps every slot's
+            // DSpark window 100% synced.
             for owner in 0..self.ep_size.min(16) {
                 loop {
                     let mut sum = 0usize;
@@ -6280,63 +6322,121 @@ impl Gb300ModelRunner {
             .iter()
             .enumerate()
             .any(|(s_idx, it)| it.temperature > 1e-4 && verify_lens[s_idx] > 1);
-        let mut batch_reject_rows = Vec::new();
-        if any_stochastic_reject {
-            let dsp = self.dspark.as_mut().context("dspark not loaded")?;
-            let p = dsp.d_reject_params.as_mut_slice();
+        let use_dp_sharded_prob_verify = any_stochastic_reject
+            && self.dp_attn_enabled
+            && self.ep_size > 1
+            && self.dspark.as_ref().is_some_and(|d| {
+                d.dp_prob_last_valid
+                    && d.dp_prob_max_streams >= nb
+                    && d.dp_prob_last_draft_slots.len() == nb
+                    && d.dp_prob_last_q_probs.len() == nb
+            })
+            && items
+                .iter()
+                .all(|it| it.temperature <= 1e-4 || it.top_p >= 0.9999);
+
+        let (sharded_verify_out, target_preds) = if use_dp_sharded_prob_verify {
+            let (draft_slots, draft_q_probs) = {
+                let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+                dsp.dp_prob_last_valid = false;
+                (
+                    std::mem::take(&mut dsp.dp_prob_last_draft_slots),
+                    std::mem::take(&mut dsp.dp_prob_last_q_probs),
+                )
+            };
+            let mut verify_streams = Vec::with_capacity(nb);
             for (s_idx, it) in items.iter_mut().enumerate() {
                 let k_s = verify_lens[s_idx] - 1;
-                if it.temperature > 1e-4 && k_s >= 1 {
-                    let base = s_idx * 8;
-                    p[base] = it.temperature;
-                    p[base + 1] = it.top_p;
-                    for i in 0..5 {
-                        p[base + 2 + i] = next_uniform_f32(&mut it.rng_state);
-                    }
-                    p[base + 7] = next_uniform_f32(&mut it.rng_state);
-                    batch_reject_rows.push(super::decode::BatchRejectRow {
-                        stream_idx: s_idx,
-                        row_off: row_offsets[s_idx],
-                        k_steps: k_s,
-                    });
-                }
+                let (temp, seed) = if it.temperature > 1e-4 {
+                    (
+                        it.temperature,
+                        super::dp_attn::dp_splitmix64_next(&mut it.rng_state),
+                    )
+                } else {
+                    (0.0, 0)
+                };
+                verify_streams.push(super::dp_attn::DpProbVerifyStream {
+                    stream_idx: s_idx,
+                    row_off: row_offsets[s_idx],
+                    k_steps: k_s,
+                    draft_slot: draft_slots[s_idx],
+                    draft_ids: all_drafts[s_idx],
+                    draft_q_probs: draft_q_probs[s_idx],
+                    temperature: temp,
+                    rng_seed: seed,
+                });
             }
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-        }
-        let mut step_rng = items.first().map_or(0u64, |it| it.rng_state);
-        let target_preds = if any_stochastic_reject {
-            // Enqueues `ds_dspark_reject_sample_k_reuse_f32` directly behind Layer 39 `lm_head`
-            // (and overlapped `aux_stream` DSpark KV seeding) in ONE single `self.stream.sync()`!
-            self.forward_real_step_full_logits(
+            let out = self.dp_forward_real_step_sharded_prob_verify(
                 &verify_tids,
                 &verify_pos,
                 &verify_slots,
                 &hists,
-                &row_temps,
-                &row_top_ps,
-                &mut step_rng,
-                &batch_reject_rows,
-            )?
+                &verify_streams,
+            )?;
+            (Some(out), Vec::new())
         } else {
-            self.forward_real_step(
-                &verify_tids,
-                &verify_pos,
-                &verify_slots,
-                &hists,
-                &row_temps,
-                &row_top_ps,
-                &mut step_rng,
-            )?
+            if let Some(ref mut dsp) = self.dspark {
+                dsp.dp_prob_last_valid = false;
+            }
+            let mut batch_reject_rows = Vec::new();
+            if any_stochastic_reject {
+                let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+                let p = dsp.d_reject_params.as_mut_slice();
+                for (s_idx, it) in items.iter_mut().enumerate() {
+                    let k_s = verify_lens[s_idx] - 1;
+                    if it.temperature > 1e-4 && k_s >= 1 {
+                        let base = s_idx * 8;
+                        p[base] = it.temperature;
+                        p[base + 1] = it.top_p;
+                        for i in 0..5 {
+                            p[base + 2 + i] = next_uniform_f32(&mut it.rng_state);
+                        }
+                        p[base + 7] = next_uniform_f32(&mut it.rng_state);
+                        batch_reject_rows.push(super::decode::BatchRejectRow {
+                            stream_idx: s_idx,
+                            row_off: row_offsets[s_idx],
+                            k_steps: k_s,
+                        });
+                    }
+                }
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            }
+            let mut step_rng = items.first().map_or(0u64, |it| it.rng_state);
+            let preds = if any_stochastic_reject {
+                // Enqueues `ds_dspark_reject_sample_k_reuse_f32` directly behind Layer 39 `lm_head`
+                // (and overlapped `aux_stream` DSpark KV seeding) in ONE single `self.stream.sync()`!
+                self.forward_real_step_full_logits(
+                    &verify_tids,
+                    &verify_pos,
+                    &verify_slots,
+                    &hists,
+                    &row_temps,
+                    &row_top_ps,
+                    &mut step_rng,
+                    &batch_reject_rows,
+                )?
+            } else {
+                self.forward_real_step(
+                    &verify_tids,
+                    &verify_pos,
+                    &verify_slots,
+                    &hists,
+                    &row_temps,
+                    &row_top_ps,
+                    &mut step_rng,
+                )?
+            };
+            let any_vlen1_stochastic = verify_lens
+                .iter()
+                .enumerate()
+                .any(|(i, &vl)| vl == 1 && items[i].temperature > 1e-4);
+            if any_vlen1_stochastic
+                && let Some(first) = items.first_mut()
+            {
+                first.rng_state = step_rng;
+            }
+            (None, preds)
         };
-        let any_vlen1_stochastic = verify_lens
-            .iter()
-            .enumerate()
-            .any(|(i, &vl)| vl == 1 && items[i].temperature > 1e-4);
-        if any_vlen1_stochastic
-            && let Some(first) = items.first_mut()
-        {
-            first.rng_state = step_rng;
-        }
 
         let mut results = Vec::with_capacity(nb);
         let mut pld_outcomes: Vec<(usize, usize, usize)> = if used_pld {
@@ -6350,7 +6450,21 @@ impl Gb300ModelRunner {
             let row_off = row_offsets[s_idx];
             let mut emitted = Vec::with_capacity(vlen);
             let mut n_accepted = 0usize;
-            if it.temperature > 1e-4 && k_s >= 1 {
+            if let Some(ref sharded_out) = sharded_verify_out {
+                let (raw_tokens, raw_count) = sharded_out[s_idx];
+                let raw_count = raw_count.clamp(1, vlen);
+                self.validate_output_tokens("dspark_dp_sharded_verify", &raw_tokens[..raw_count])?;
+                for (k, &tok) in raw_tokens[..raw_count].iter().enumerate() {
+                    emitted.push(tok);
+                    let is_eos = !it.ignore_eos && tok == ds41::EOS_TOKEN_ID;
+                    if is_eos || emitted.len() >= it.max_emit {
+                        break;
+                    }
+                    if k + 1 < raw_count {
+                        n_accepted += 1;
+                    }
+                }
+            } else if it.temperature > 1e-4 && k_s >= 1 {
                 let (raw_count, raw_tokens) = {
                     let dsp = self.dspark.as_ref().context("dspark not loaded")?;
                     let cnt = id_usize(dsp.d_reject_count.as_slice()[s_idx]).clamp(1, vlen);

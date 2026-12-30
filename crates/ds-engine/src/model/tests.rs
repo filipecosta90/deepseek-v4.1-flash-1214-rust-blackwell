@@ -812,7 +812,7 @@
         assert!(mxfp4_bytes > 80 * 1024 * 1024 && mxfp4_bytes < 88 * 1024 * 1024);
 
         let topk_bytes = DSPARK_MAX_BATCH_TOKENS * DSPARK_MARKOV_TOPK * std::mem::size_of::<u64>();
-        assert_eq!(topk_bytes, 1280 * 256 * 8);
+        assert_eq!(topk_bytes, DSPARK_MAX_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE * 256 * 8);
 
         let markov_saved =
             (ds41::VOCAB_SIZE - local_vocab_avg) * ds41::DSPARK_MARKOV_RANK * std::mem::size_of::<u16>();
@@ -850,7 +850,7 @@
         // and Layer 3 (no indexer, compress_ratio=2 -> REUSES Layer 2's d_active_topk_idxs!).
         let mut staging = UvaPinnedBuf::<u8>::alloc(12 * EXP_STRIDE).expect("staging");
         let (mut l2, _, _) = load_layer_slabs(
-            &store, 2, 16, 12, 0, 1, 0, None, &mut staging, &runner.stream, &mut |_| {},
+            &store, 2, 16, 12, 0, 1, 0, false, None, &mut staging, &runner.stream, &mut |_| {},
         )
         .expect("load layer 2");
         l2.compressor = Some(CompressorWeights {
@@ -869,12 +869,12 @@
             kv_src_idx: 0,
         });
         let (l3, _, _) = load_layer_slabs(
-            &store, 3, 16, 12, 0, 1, 0, None, &mut staging, &runner.stream, &mut |_| {},
+            &store, 3, 16, 12, 0, 1, 0, false, None, &mut staging, &runner.stream, &mut |_| {},
         )
         .expect("load layer 3");
         assert!(l3.indexer.is_none() && l3.compress_ratio == 2);
         let (mut l8, _, _) = load_layer_slabs(
-            &store, 8, 16, 12, 0, 1, 0, None, &mut staging, &runner.stream, &mut |_| {},
+            &store, 8, 16, 12, 0, 1, 0, false, None, &mut staging, &runner.stream, &mut |_| {},
         )
         .expect("load layer 8");
         l8.compressor = Some(CompressorWeights {

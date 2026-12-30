@@ -271,6 +271,44 @@ pub mod ffi {
             markov_sharded: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 34A: Zero-gather sharded stochastic DSpark-5 Markov + Gumbel-Max sampler (`out_toks` + exact `out_q_probs`).
+        pub fn ds_p2p_sharded_markov_sample_gumbel_f32(
+            rank: i32,
+            local_logits: *mut f32,
+            m_embed: *const u16,
+            m_head: *const u16,
+            prev_toks: *const u32,
+            temperatures: *const f32,
+            rng_seeds: *const u64,
+            out_toks: *mut u32,
+            out_q_probs: *mut f32,
+            n_streams: i32,
+            row_stride: i32,
+            tok_stride: i32,
+            vocab_off: i32,
+            local_vocab: i32,
+            full_vocab: i32,
+            m_rank: i32,
+            markov_sharded: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 34A: Zero-gather sharded exact Leviathan/Chen speculative rejection verifier + residual/bonus sampler.
+        pub fn ds_p2p_sharded_reject_verify_f32(
+            rank: i32,
+            target_local_logits: *const f32,
+            draft_local_logits: *const f32,
+            draft_ids: *const u32,
+            draft_q_probs: *const f32,
+            temperatures: *const f32,
+            rng_seeds: *const u64,
+            out_tokens: *mut u32,
+            out_counts: *mut u32,
+            n_streams: i32,
+            k_steps: i32,
+            vocab_off: i32,
+            local_vocab: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Wave 32C: Exact 1-CTA-per-row radix Top-K extractor (`[n_rows, row_stride]` -> `[n_rows, topk]` packed `(f32_bits << 32) | local_v`).
         pub fn ds_p2p_dspark_markov_extract_topk_f32(
             local_logits: *const f32,
@@ -404,6 +442,41 @@ pub mod ffi {
             hidden_dim: i32,
             col_off: i32,
             col_len: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Column-sliced variable-length Ring Reduce-Scatter with fused zero-on-read of `src_f32`.
+        pub fn ds_p2p_reducescatter_var_colslice_add_f32_to_bf16_zero_f32(
+            rank: i32,
+            work_bf16: *mut u16,
+            src_f32: *mut f32,
+            local_dst: *mut u16,
+            rank_token_counts: *const i32,
+            hidden_dim: i32,
+            col_off: i32,
+            col_len: i32,
+            zero_src_f32: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Arbitrary-N variable-length Q8/BF16 Ring Reduce-Scatter with fused zero-on-read of `src_f32`.
+        pub fn ds_p2p_reducescatter_var_q8_bf16_zero_f32(
+            rank: i32,
+            work_bf16: *mut u16,
+            src_f32: *mut f32,
+            local_dst: *mut u16,
+            rank_counts: *const i32,
+            hidden_dim: i32,
+            zero_src_f32: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Arbitrary-N variable-length BF16 Ring Reduce-Scatter with fused zero-on-read of `src_f32`.
+        pub fn ds_p2p_reducescatter_var_bf16_zero_f32(
+            rank: i32,
+            work_bf16: *mut u16,
+            src_f32: *mut f32,
+            local_dst: *mut u16,
+            rank_counts: *const i32,
+            hidden_dim: i32,
+            zero_src_f32: i32,
             stream: DsStream,
         ) -> i32;
         /// Claims the fixed GB300 ATS device, reports its free/total HBM, and must be the first CUDA call of the process.
@@ -941,6 +1014,18 @@ pub mod ffi {
             row_stride: i32,
             window_size: i32,
             min_win_pos: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Per-slot GPU-side sliding-window masking (`pos - t < slot_min_win_pos[seq_slots[tok]]`)
+        /// for CUDA-Graph-safe bounded replay across concurrent sequences.
+        pub fn ds_mask_window_topk_per_slot_before_pos(
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            slot_min_win_pos: *const i32,
+            topk_idxs: *mut i32,
+            n_tokens: i32,
+            row_stride: i32,
+            window_size: i32,
             stream: DsStream,
         ) -> i32;
         /// Scores the index keys against the query over the ring and selects the `index_topk` compressed latents.

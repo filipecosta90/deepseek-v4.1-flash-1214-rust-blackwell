@@ -812,6 +812,26 @@ impl Gb300ModelRunner {
                 )?;
                 off += sub;
             }
+            if lid >= super::ENC_SWA_LAYERS {
+                check_cuda(
+                    // SAFETY: `pos_p`, `slots_p`, `active_topk_p` are offset to `[row_off..row_off+b]`;
+                    // `d_slot_dec_min_win_pos` is indexed by `slots_p[tok] < max_batch` (0 = unmasked,
+                    // 100% CUDA Graph safe!).
+                    unsafe {
+                        ffi::ds_mask_window_topk_per_slot_before_pos(
+                            pos_p,
+                            slots_p,
+                            self.scratch.d_slot_dec_min_win_pos.as_ptr(),
+                            active_topk_p,
+                            count_i32(b),
+                            count_i32(topk_row),
+                            count_i32(ds41::SLIDING_WINDOW),
+                            s,
+                        )
+                    },
+                    "mask_window_topk_per_slot_idx",
+                )?;
+            }
         } else {
             check_cuda(
                 #[expect(
@@ -867,6 +887,25 @@ impl Gb300ModelRunner {
                     },
                     "build_window_topk_idxs",
                 )?;
+                if lid >= super::ENC_SWA_LAYERS {
+                    check_cuda(
+                        // SAFETY: `active_topk_p` has row stride `SLIDING_WINDOW` for pure-SWA layers;
+                        // `d_slot_dec_min_win_pos` is indexed by `slots_p[tok] < max_batch`.
+                        unsafe {
+                            ffi::ds_mask_window_topk_per_slot_before_pos(
+                                pos_p,
+                                slots_p,
+                                self.scratch.d_slot_dec_min_win_pos.as_ptr(),
+                                active_topk_p,
+                                count_i32(b),
+                                count_i32(ds41::SLIDING_WINDOW),
+                                count_i32(ds41::SLIDING_WINDOW),
+                                s,
+                            )
+                        },
+                        "mask_window_topk_per_slot_win",
+                    )?;
+                }
             }
             // Wait ONLY for kv_ring_write (already finished!) before fused RoPE+MLA+invRoPE+direct MXFP8!
             self.ev_join_kv.wait_on(stream)?;
@@ -2407,6 +2446,24 @@ impl Gb300ModelRunner {
                     )?;
                     off += sub;
                 }
+                if lid >= super::ENC_SWA_LAYERS {
+                    check_cuda(
+                        // SAFETY: `d_slot_dec_min_win_pos` is indexed by `slots_p[tok] < max_batch`.
+                        unsafe {
+                            ffi::ds_mask_window_topk_per_slot_before_pos(
+                                pos_p,
+                                slots_p,
+                                self.scratch.d_slot_dec_min_win_pos.as_ptr(),
+                                self.scratch.d_active_topk_idxs.as_ptr().cast_mut(),
+                                count_i32(b),
+                                count_i32(topk_row),
+                                count_i32(ds41::SLIDING_WINDOW),
+                                s,
+                            )
+                        },
+                        "tp_owner_mask_window_topk_per_slot_idx",
+                    )?;
+                }
             } else {
                 check_cuda(
                     // SAFETY: owner owns heads `[0..my_h_count)` -> writes directly into `scratch.q` with `c_ld = 32768`.
@@ -2459,6 +2516,24 @@ impl Gb300ModelRunner {
                         },
                         "tp_owner_build_window_topk",
                     )?;
+                    if lid >= super::ENC_SWA_LAYERS {
+                        check_cuda(
+                            // SAFETY: `d_slot_dec_min_win_pos` is indexed by `slots_p[tok] < max_batch`.
+                            unsafe {
+                                ffi::ds_mask_window_topk_per_slot_before_pos(
+                                    pos_p,
+                                    slots_p,
+                                    self.scratch.d_slot_dec_min_win_pos.as_ptr(),
+                                    self.scratch.d_active_topk_idxs.as_ptr().cast_mut(),
+                                    count_i32(b),
+                                    count_i32(ds41::SLIDING_WINDOW),
+                                    count_i32(ds41::SLIDING_WINDOW),
+                                    s,
+                                )
+                            },
+                            "tp_owner_mask_window_topk_per_slot_win",
+                        )?;
+                    }
                 }
                 self.ev_join_kv.wait_on(stream)?;
             }

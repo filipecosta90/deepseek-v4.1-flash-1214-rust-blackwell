@@ -19,7 +19,10 @@ use uuid::Uuid;
 
 use crate::http::{DispatchResult, HttpResponse, SseNext, SseWriter};
 use crate::tool_recall::ToolCallRecallCache;
-use crate::{AppState, error_response, maybe_tap_request_trace, prepare_generation, unix_ts};
+use crate::{
+    AppState, MAX_SSE_COALESCE_TOKENS, coalesce_parsed_events, error_response,
+    maybe_tap_request_trace, prepare_generation_async, unix_ts,
+};
 
 /// Streaming-safe stop sequence filter over visible assistant text.
 ///
@@ -45,6 +48,10 @@ impl StopSequenceMatcher {
             stopped: false,
             matched_stop: None,
         }
+    }
+
+    pub(crate) fn has_stops(&self) -> bool {
+        !self.stops.is_empty()
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -152,6 +159,7 @@ pub(crate) async fn create_chat_completion_route(
     tool_recall: Arc<ToolCallRecallCache>,
     body: Vec<u8>,
 ) -> DispatchResult {
+    let body_len = body.len();
     let trace_body = ds_engine::trace_elapsed_ms()
         .map(|ms| (ms, String::from_utf8_lossy(&body).into_owned()));
     let chat_req: ChatCompletionRequest = match sonic_rs::from_slice(&body) {
@@ -167,7 +175,7 @@ pub(crate) async fn create_chat_completion_route(
         }
     };
 
-    let mut resp_req = match chat_req.to_responses_request() {
+    let resp_req = match chat_req.to_responses_request() {
         Ok(r) => r,
         Err((msg, param)) => {
             return DispatchResult::Response(error_response(
@@ -198,11 +206,18 @@ pub(crate) async fn create_chat_completion_route(
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = unix_ts();
 
-    let (rx, prompt_tokens_len, thinking_enabled) =
-        match prepare_generation(&state, &tool_recall, &mut resp_req, completion_id.clone()) {
-            Ok(v) => v,
-            Err(resp) => return DispatchResult::Response(resp),
-        };
+    let (rx, prompt_tokens_len, thinking_enabled) = match prepare_generation_async(
+        Arc::clone(&state),
+        Arc::clone(&tool_recall),
+        resp_req,
+        completion_id.clone(),
+        body_len,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return DispatchResult::Response(resp),
+    };
     let rx = maybe_tap_request_trace("/v1/chat/completions", trace_body, prompt_tokens_len, rx);
 
     if stream_mode {
@@ -664,10 +679,10 @@ async fn dispatch_chat_parsed(
     stopper: &mut StopSequenceMatcher,
     tool_call_index: &mut u32,
 ) -> (bool, bool) {
+    *reasoning_tokens += coalesce_parsed_events(events);
     for pe in events.drain(..) {
         match pe {
             ParsedEvent::ReasoningDelta(delta) => {
-                *reasoning_tokens += 1;
                 let chunk = ChatCompletionDelta {
                     reasoning_content: Some(delta),
                     ..Default::default()
@@ -753,6 +768,53 @@ enum ChatDrainOutcome {
     ClientDisconnected,
 }
 
+#[inline]
+fn push_chat_token(d: &mut ChatDrain, token_id: u32, text_override: Option<String>) {
+    d.completion_tokens += 1;
+    if let Some(piece) = text_override {
+        d.parser.push(&piece, &mut d.parsed_events);
+    } else {
+        let piece = d.dec.push_token(token_id);
+        d.parser.push_token(token_id, &piece, &mut d.parsed_events);
+    }
+}
+
+/// Drain any additional `StreamEvent::Token` / `PromptStats` events already queued in `rx`
+/// without awaiting, returning `(pending_terminal_event, stream_closed)`.
+fn drain_queued_chat_tokens(
+    d: &mut ChatDrain,
+    rx: &flume::Receiver<StreamEvent>,
+) -> (Option<StreamEvent>, bool) {
+    if d.stopper.has_stops() {
+        return (None, false);
+    }
+    let mut drained = 1usize;
+    while drained < MAX_SSE_COALESCE_TOKENS {
+        match rx.try_recv() {
+            Ok(StreamEvent::Token {
+                token_id: next_tid,
+                text_override: next_override,
+            }) => {
+                push_chat_token(d, next_tid, next_override);
+                drained += 1;
+            }
+            Ok(StreamEvent::PromptStats {
+                prompt_tokens: pt,
+                cached_tokens: ct,
+            }) => {
+                d.prompt_tokens = pt;
+                d.cached_tokens = ct;
+            }
+            Ok(other @ (StreamEvent::Finished { .. } | StreamEvent::Error(_))) => {
+                return (Some(other), false);
+            }
+            Err(flume::TryRecvError::Empty) => return (None, false),
+            Err(flume::TryRecvError::Disconnected) => return (None, true),
+        }
+    }
+    (None, false)
+}
+
 /// Drian engine events into chat-completion chunks until the stream closests.
 ///
 /// Returns [`ChatDrainOutcome::Finished`] when the caller still has to write the terminal chunk,
@@ -763,11 +825,15 @@ async fn drian_chat_events(
     target: &ChatChunkTarget,
     rx: &flume::Receiver<StreamEvent>,
 ) -> ChatDrainOutcome {
+    let mut pending_ev: Option<StreamEvent> = None;
     loop {
-        let ev = match writer.next_event(rx).await {
-            SseNext::Event(ev) => ev,
-            SseNext::StreamClosed => return ChatDrainOutcome::Finished,
-            SseNext::ClientDisconnected => return ChatDrainOutcome::ClientDisconnected,
+        let ev = match pending_ev.take() {
+            Some(ev) => ev,
+            None => match writer.next_event(rx).await {
+                SseNext::Event(ev) => ev,
+                SseNext::StreamClosed => return ChatDrainOutcome::Finished,
+                SseNext::ClientDisconnected => return ChatDrainOutcome::ClientDisconnected,
+            },
         };
         match ev {
             StreamEvent::PromptStats {
@@ -781,33 +847,31 @@ async fn drian_chat_events(
                 token_id,
                 text_override,
             } => {
-                d.completion_tokens += 1;
                 d.parsed_events.clear();
-                if let Some(piece) = text_override {
-                    d.parser.push(&piece, &mut d.parsed_events);
-                } else {
-                    let piece = d.dec.push_token(token_id);
-                    d.parser.push_token(token_id, &piece, &mut d.parsed_events);
-                }
+                push_chat_token(d, token_id, text_override);
+                let (next_pending, stream_closed) = drain_queued_chat_tokens(d, rx);
+                pending_ev = next_pending;
                 let completed = d.parser.take_completed_dsml();
                 if !completed.is_empty() {
                     d.tool_recall.record_completed_calls(completed);
                 }
-                let (open, hit) =
-                    dispatch_chat_parsed(
-                        &mut d.parsed_events,
-                        writer,
-                        target,
-                        &mut d.reasoning_tokens,
-                        &mut d.stopper,
-                        &mut d.tool_call_index,
-                    )
-                    .await;
+                let (open, hit) = dispatch_chat_parsed(
+                    &mut d.parsed_events,
+                    writer,
+                    target,
+                    &mut d.reasoning_tokens,
+                    &mut d.stopper,
+                    &mut d.tool_call_index,
+                )
+                .await;
                 if !open {
                     return ChatDrainOutcome::ClientDisconnected;
                 }
                 if hit {
                     d.finish_reason = "stop";
+                    return ChatDrainOutcome::Finished;
+                }
+                if stream_closed {
                     return ChatDrainOutcome::Finished;
                 }
             }

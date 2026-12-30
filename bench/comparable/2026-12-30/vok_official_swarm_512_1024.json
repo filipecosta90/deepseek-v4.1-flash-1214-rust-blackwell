@@ -1,0 +1,212 @@
+{
+  "schema": "vok.bench.v1",
+  "suite": "ai/endpoint",
+  "title": "deepseek-v4.1-flash on sage-infer",
+  "subjects": [
+    {
+      "id": "engine",
+      "name": "sage-infer"
+    }
+  ],
+  "groups": [
+    {
+      "id": "answers",
+      "title": "Answers",
+      "method": ""
+    },
+    {
+      "id": "parallel-512x",
+      "title": "512× Parallel",
+      "method": ""
+    },
+    {
+      "id": "parallel-1024x",
+      "title": "1024× Parallel",
+      "method": ""
+    }
+  ],
+  "goals": [],
+  "facts": {
+    "model": "deepseek-v4.1-flash",
+    "engine": "sage-infer",
+    "engine_version": "wave35",
+    "quantization": "MXFP4",
+    "kv_format": "FP4",
+    "draft_method": "DSpark-5",
+    "context": "1048576",
+    "suite_version": "suite-v1",
+    "command": "",
+    "notes": "",
+    "os": "Linux",
+    "os_version": "Ubuntu 26.04.1 LTS",
+    "cpu": "AMD Ryzen Threadripper PRO 9965WX 24-Cores",
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+    "gpus": "4",
+    "gpu_vendor": "NVIDIA",
+    "gpu_arch": "sm_120",
+    "backend": "CUDA",
+    "topology": "4× NVIDIA CUDA GPUs",
+    "gpu_mib": "97887",
+    "ram_mib": "257085"
+  },
+  "rows": [
+    {
+      "id": "answers/right",
+      "title": "Questions with one right answer",
+      "unit": "right",
+      "better": "higher",
+      "group": "answers",
+      "size": "std",
+      "date": "2026-12-30",
+      "machine": "AMD Ryzen Threadripper PRO 9965WX 24-Cores (48 threads), 251 GB, Linux 7.0",
+      "build": "dcc14dc9869871dd3719d292c6a584466999343f63a32a94827cc156b872435b",
+      "source": "run",
+      "facts": {
+        "command": "vok bench run ai/endpoint --out bench/comparable/2026-12-30/vok_official_swarm_512_1024.json --url http://127.0.0.1:8020 --suite swarm --concs 512,1024 --no-thinking --engine sage-infer --engine-version wave35 --quant MXFP4 --kv FP4 --draft DSpark-5"
+      },
+      "values": [
+        {
+          "subject": "engine",
+          "value": 3,
+          "version": "wave35"
+        }
+      ]
+    },
+    {
+      "id": "parallel-512x/all",
+      "title": "All chats together",
+      "unit": "tok/s",
+      "better": "higher",
+      "group": "parallel-512x",
+      "size": "std",
+      "date": "2026-12-30",
+      "machine": "AMD Ryzen Threadripper PRO 9965WX 24-Cores (48 threads), 251 GB, Linux 7.0",
+      "build": "dcc14dc9869871dd3719d292c6a584466999343f63a32a94827cc156b872435b",
+      "source": "run",
+      "facts": {
+        "slots": "512",
+        "prompt_tokens": "35",
+        "cached_tokens": "0",
+        "output_tokens": "419",
+        "decode_ms": "30865",
+        "wall_ms": "36690",
+        "chunks": "47416",
+        "answers_in_one_piece": "0",
+        "warm_first_ms": "0",
+        "watts": "838",
+        "gpu_mib_used": "386392",
+        "answers_right": "true",
+        "command": "vok bench run ai/endpoint --out bench/comparable/2026-12-30/vok_official_swarm_512_1024.json --url http://127.0.0.1:8020 --suite swarm --concs 512,1024 --no-thinking --engine sage-infer --engine-version wave35 --quant MXFP4 --kv FP4 --draft DSpark-5"
+      },
+      "values": [
+        {
+          "subject": "engine",
+          "value": 5854.047424366313,
+          "version": "wave35"
+        }
+      ]
+    },
+    {
+      "id": "parallel-512x/first",
+      "title": "First token",
+      "unit": "ms",
+      "better": "lower",
+      "group": "parallel-512x",
+      "size": "std",
+      "date": "2026-12-30",
+      "machine": "AMD Ryzen Threadripper PRO 9965WX 24-Cores (48 threads), 251 GB, Linux 7.0",
+      "build": "dcc14dc9869871dd3719d292c6a584466999343f63a32a94827cc156b872435b",
+      "source": "run",
+      "facts": {
+        "slots": "512",
+        "prompt_tokens": "35",
+        "cached_tokens": "0",
+        "output_tokens": "419",
+        "decode_ms": "30865",
+        "wall_ms": "36690",
+        "chunks": "47416",
+        "answers_in_one_piece": "0",
+        "warm_first_ms": "0",
+        "watts": "838",
+        "gpu_mib_used": "386392",
+        "answers_right": "true",
+        "command": "vok bench run ai/endpoint --out bench/comparable/2026-12-30/vok_official_swarm_512_1024.json --url http://127.0.0.1:8020 --suite swarm --concs 512,1024 --no-thinking --engine sage-infer --engine-version wave35 --quant MXFP4 --kv FP4 --draft DSpark-5"
+      },
+      "values": [
+        {
+          "subject": "engine",
+          "value": 1502,
+          "version": "wave35"
+        }
+      ]
+    },
+    {
+      "id": "parallel-1024x/all",
+      "title": "All chats together",
+      "unit": "tok/s",
+      "better": "higher",
+      "group": "parallel-1024x",
+      "size": "std",
+      "date": "2026-12-30",
+      "machine": "AMD Ryzen Threadripper PRO 9965WX 24-Cores (48 threads), 251 GB, Linux 7.0",
+      "build": "dcc14dc9869871dd3719d292c6a584466999343f63a32a94827cc156b872435b",
+      "source": "run",
+      "facts": {
+        "slots": "1024",
+        "prompt_tokens": "36",
+        "cached_tokens": "0",
+        "output_tokens": "419",
+        "decode_ms": "40607",
+        "wall_ms": "48074",
+        "chunks": "125417",
+        "answers_in_one_piece": "0",
+        "warm_first_ms": "0",
+        "watts": "1012",
+        "gpu_mib_used": "386392",
+        "answers_right": "true",
+        "command": "vok bench run ai/endpoint --out bench/comparable/2026-12-30/vok_official_swarm_512_1024.json --url http://127.0.0.1:8020 --suite swarm --concs 512,1024 --no-thinking --engine sage-infer --engine-version wave35 --quant MXFP4 --kv FP4 --draft DSpark-5"
+      },
+      "values": [
+        {
+          "subject": "engine",
+          "value": 8942.505304322503,
+          "version": "wave35"
+        }
+      ]
+    },
+    {
+      "id": "parallel-1024x/first",
+      "title": "First token",
+      "unit": "ms",
+      "better": "lower",
+      "group": "parallel-1024x",
+      "size": "std",
+      "date": "2026-12-30",
+      "machine": "AMD Ryzen Threadripper PRO 9965WX 24-Cores (48 threads), 251 GB, Linux 7.0",
+      "build": "dcc14dc9869871dd3719d292c6a584466999343f63a32a94827cc156b872435b",
+      "source": "run",
+      "facts": {
+        "slots": "1024",
+        "prompt_tokens": "36",
+        "cached_tokens": "0",
+        "output_tokens": "419",
+        "decode_ms": "40607",
+        "wall_ms": "48074",
+        "chunks": "125417",
+        "answers_in_one_piece": "0",
+        "warm_first_ms": "0",
+        "watts": "1012",
+        "gpu_mib_used": "386392",
+        "answers_right": "true",
+        "command": "vok bench run ai/endpoint --out bench/comparable/2026-12-30/vok_official_swarm_512_1024.json --url http://127.0.0.1:8020 --suite swarm --concs 512,1024 --no-thinking --engine sage-infer --engine-version wave35 --quant MXFP4 --kv FP4 --draft DSpark-5"
+      },
+      "values": [
+        {
+          "subject": "engine",
+          "value": 2676,
+          "version": "wave35"
+        }
+      ]
+    }
+  ]
+}
