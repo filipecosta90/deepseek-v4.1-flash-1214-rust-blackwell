@@ -1,0 +1,37 @@
+deepseek-v4.1-flash-1214-rust-blackwell
+Copyright 2026 Ombori
+
+This project is derived from and inspired by Tobias Lütke's
+`dgx-station-autoresearch` (https://github.com/tobi/dgx-station-autoresearch),
+licensed under the Apache License, Version 2.0.
+
+Major architectural extensions developed for multi-GPU Blackwell workstation
+hardware (NVIDIA RTX PRO 6000 Blackwell Max-Q & RTX 5090 / SM120 over PCIe
+Gen 5) include:
+- Arbitrary-N multi-GPU Data-Parallel Attention (DP=N) + Expert-Parallel MoE
+  (EP=N) scaling across any GPU count (N = 1..=16, including non-power-of-2
+  topologies such as 2, 3, 5, 7, or 9 GPUs) with zero-contention PCIe Gen 5
+  P2P Ring collectives, 2-hop Pairwise Recursive-Doubling BF16 AllReduce,
+  packed MXFP8 All-Gather, and contiguous BF16-scale Q8 Reduce-Scatter
+- Single-owner TP=N replicated-weight attention for ultra-low-latency C=1
+  decode with Swap-AB block-scaled SM120 MXFP4 MoE + PDL pipelining
+- Native SM120 (`sm_120a`) block-scaled MXFP8 × MXFP4 Tensor Core MoE kernels,
+  slot-coalesced Lightning Indexer, and single-stage FP4 Sparse MLA kernels
+  for full 1,048,576-token context
+- Multi-stream DP=N DSpark-5 speculative decoding with Top-256 radix
+  pre-filtered 1-CTA fused Markov readout, sharded worker markov_head,
+  zero-AG local confidence, lossless stochastic verification, and lossless
+  k=15/31 Copy Drafts (`prediction` API + CPU PredictionIndex cursor)
+- Sharded certified-exact progressive MXFP8 lm_head with 4B/8B BAR1 P2P
+  Cauchy-Schwarz floor & winner reduction
+- Copy-Engine Cold-UVA staging, multi-rank LFU expert swapping, Layer l+1
+  router lookahead prefetch, and Zen 5 AVX-512 MXFP4 CPU-GPU q* co-execution
+  for smaller VRAM rigs (1-3x RTX PRO 6000, 1-8x RTX 5090)
+- Three-tier O_DIRECT KvPark KV persistence (GDDR7 + DDR5 + Gen-5 NVMe) with
+  soft prefix-affinity session pinning, live cross-GPU rebalancing, and
+  concurrent-safe CacheSlide RoPE-decoupled shifted-suffix KV reuse
+- Native Anthropic /v1/messages & /v1/messages/count_tokens server alongside
+  OpenAI /v1/responses & /v1/chat/completions, with automatic KvPark
+  anti-busting (billing-header stripping + exact DSML tool-call recall)
+- 2-Wave 1x-weight-read YOCO parallel cold prefill and native Raw-MXFP8
+  zero-dequant L3-cached host Engram lookup

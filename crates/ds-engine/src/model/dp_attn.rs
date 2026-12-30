@@ -1,0 +1,5475 @@
+//! True Arbitrary-N (`2..=16` GPUs) DP-Attention (`DP=N`) + `EP=N` Ring All-to-All execution.
+//!
+//! Each GPU `r in 0..ep_size` owns its own independent `local_max_batch` (`<= 64`) sequence slots,
+//! pure-GDDR7 `PagedKvSource` (`14.68M` tokens/GPU -> `58.7M` on 4 GPUs, `132M` on 9 GPUs), and
+//! local `prefix_cache` (backed by a shared DDR5 L2 + persistent NVMe L3 `KvParkL3`).
+//!
+//! Global virtual slot mapping:
+//! - `owner_rank = global_slot % ep_size`
+//! - `local_slot = global_slot / ep_size`
+//!
+//! Per transformer layer:
+//! 1. Local Attention + Engram + RoPE + Indexer + Compressor on `b_r` local tokens ONLY (`N`x speedup!).
+//! 2. Zero-contention PCIe Gen 5 variable-length Ring All-Gather (`(N-1)/N` traffic) -> `[B_global, 5120]`.
+//! 3. `EP=N` Routed MXFP4 MoE (`384/N` experts/GPU) + Sliced Shared Expert (`2048/N` cols/GPU) on `[B_global, 5120]`.
+//! 4. Zero-contention PCIe Gen 5 variable-length Ring Reduce-Scatter (`(N-1)/N` traffic) -> local `[b_r, 5120]`.
+//! 5. Local HC-post + next-layer norm on `b_r` local tokens ONLY.
+//! 6. Layer 39 Vocab-Sharded LM Head + 8-byte/row P2P Sharded Greedy Argmax (or chunked gather for sampling).
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Context, Result, ensure};
+use ds_config::ds41;
+use ds_cuda::{CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, UvaPinnedBuf, check_cuda, ffi};
+use half::bf16;
+
+use crate::alined::alined_slice_mut;
+use crate::metrics::{FlightPhase, FlightSubop};
+use crate::nums::{addr_ptr, count_i32, idx_usize};
+
+use super::{
+    EngramFlagGuard, FlightGuard, Gb300ModelRunner, LmHeadMode,
+    uva_store_release,
+};
+
+/// Maximum concurrent global tokens across all `N` DP-Attention GPUs in one decode/short-prefill step.
+pub(super) const DP_MAX_GLOBAL_TOKENS: usize = 8192;
+
+/// Chunked LM-head strip height (`<= 2048` cuts 331 MB `head_weight` reloads from 8x -> 2x at `B=4096`,
+/// while `max_global_b.min(DP_LM_HEAD_CHUNK)` allocates zero extra VRAM on small-VRAM rigs with `max_global_b <= 512`).
+const DP_LM_HEAD_CHUNK: usize = 2048;
+
+/// Maximum cached CUDA Graphs per rank for DP-Attention `(rank_counts, mode)` shapes.
+const DP_MAX_CACHED_GRAPHS: usize = 128;
+
+/// Sentinel flag in `DpGatherVocabChunk.row_off`: compute only the large-strip sharded `lm_head`
+/// GEMM (`<= DP_LM_HEAD_CHUNK` rows) into `dp.local_logits` without gathering to Rank 0 yet.
+const DP_GATHER_GEMM_ONLY_FLAG: usize = 1usize << 63;
+
+/// Sentinel flag in `DpGatherVocabChunk.row_off`: gather only a `<= 64`-row sub-slice already
+/// populated in `dp.local_logits` (`row_off` encodes the local row offset inside `dp.local_logits`).
+const DP_GATHER_SLICE_ONLY_FLAG: usize = 1usize << 62;
+
+/// Mask stripping the `DP_GATHER_*_FLAG` control bits from `DpGatherVocabChunk.row_off`.
+const DP_GATHER_ROW_OFF_MASK: usize = !(DP_GATHER_GEMM_ONLY_FLAG | DP_GATHER_SLICE_ONLY_FLAG);
+
+/// Compact per-GPU GDDR7 scratch buffers for `B_global <= max_global_b` MoE + LM-head execution
+/// (~51.5 MiB/GPU for `max_global_b = 256` on 4 GPUs, ~103 MiB/GPU for `max_global_b = 512` on 9 GPUs).
+#[derive(Debug)]
+pub(crate) struct DpScratch {
+    /// Maximum global tokens supported across all `ep_size` GPUs in one step.
+    pub max_global_b: usize,
+    /// `[max_global_b, 5120]` BF16 gathered FFN/final-norm activations.
+    pub h_norm_global: DeviceBuf<u16>,
+    /// `[max_global_b, 384]` F32 router gate logits.
+    pub gate_logits: DeviceBuf<f32>,
+    /// `[max_global_b, 8]` F32 top-k routing weights.
+    pub moe_weights: DeviceBuf<f32>,
+    /// `[max_global_b, 8]` i32 top-k routed expert IDs.
+    pub moe_indices: DeviceBuf<i32>,
+    /// MoE intermediate activations: MXFP8 (`1.03125 B/elem` for `m >= 2` Swap-AB/prefill) or
+    /// FP16/BF16 (`2 B/elem` for `m <= 16` fallback), stored as `u16` elements for FFI compatibility.
+    pub moe_act: DeviceBuf<u16>,
+    /// `[max_global_b, 2 * shared_local_inter]` BF16 sliced shared-expert gate/up output.
+    pub ffn_gate: DeviceBuf<u16>,
+    /// `[max_global_b, shared_local_inter]` BF16 sliced shared-expert SwiGLU activation.
+    pub ffn_act: DeviceBuf<u16>,
+    /// `[max_global_b, 5120]` BF16 sliced shared-expert output + Reduce-Scatter work buffer.
+    pub sub_out: DeviceBuf<u16>,
+    /// `[max_global_b, 5120]` F32 local routed-expert partial sums.
+    pub sub_out_f32: DeviceBuf<f32>,
+    /// `[max_global_b, head_local_vocab]` F32 sharded LM head output.
+    pub local_logits: DeviceBuf<f32>,
+    /// `[max_global_b]` u32 portable pinned output token IDs (written by `ds_p2p_sharded_sample_f32`).
+    pub out_ids: UvaPinnedBuf<u32>,
+    /// `[max_global_b]` f32 portable pinned inverse temperatures (`0.0` = greedy, `1/T` = Gumbel-Max).
+    pub inv_temps: UvaPinnedBuf<f32>,
+    /// `[max_global_b]` u64 portable pinned per-row SplitMix64 seeds for exact GPU Gumbel-Max sampling.
+    pub rng_seeds: UvaPinnedBuf<u64>,
+    /// Cached whole-step CUDA Graphs keyed by `(rank_counts[0..16], mode_tag)`.
+    pub graphs: HashMap<([u16; 16], u8), CudaGraphExec>,
+    /// Cached B=5 DP-Attention DSpark-5 greedy draft graphs keyed by `owner_rank`.
+    pub draft_graphs: HashMap<usize, CudaGraphExec>,
+    /// Cached B=5 DP-Attention DSpark-5 probabilistic draft graphs keyed by `(owner_rank, k_steps)`.
+    pub draft_prob_graphs: HashMap<(usize, usize), CudaGraphExec>,
+    /// Cached multi-stream DP-Attention DSpark-5 greedy draft graphs keyed by `(rank_counts[0..16], k_steps)`.
+    pub draft_batch_graphs: HashMap<([u16; 16], u8), CudaGraphExec>,
+    /// Hit counts per DP-Attention multi-stream draft shape.
+    pub draft_batch_hits: HashMap<([u16; 16], u8), u32>,
+    /// Hit counts per `(rank_counts[0..16], mode_tag)` so we only capture shapes that repeat or are symmetric.
+    pub shape_hits: HashMap<([u16; 16], u8), u32>,
+    /// Local batch sizes `local_b` whose cuBLASLt heuristics/CUBINs have been pre-warmed on an idle GPU.
+    pub warmed_local_b: HashSet<usize>,
+    /// Global batch sizes `b_global` whose cuBLASLt heuristics/CUBINs have been pre-warmed on an idle GPU.
+    pub warmed_global_b: HashSet<usize>,
+    /// Same pre-warm tracking for the SM-partitioned Green Context (`gc_compute_stream` / `gc_aux_stream`).
+    pub warmed_gc_local_b: HashSet<usize>,
+    pub warmed_gc_global_b: HashSet<usize>,
+    /// Events for multi-slice (4-slice / 8-slice) column-split `W2 + RS` overlap on `swap_stream`.
+    pub ev_w2_slice: [CudaEvent; 8],
+    pub ev_rs_done: CudaEvent,
+    /// Events for Green-Context Dual-Batch Overlap (DBO) ping-pong between Compute and Comm partitions.
+    pub ev_dbo_pack_a: CudaEvent,
+    pub ev_dbo_pack_b: CudaEvent,
+    pub ev_dbo_ag_a: CudaEvent,
+    pub ev_dbo_ag_b: CudaEvent,
+    pub ev_dbo_moe_a: CudaEvent,
+    pub ev_dbo_moe_b: CudaEvent,
+    pub ev_dbo_rs_a: CudaEvent,
+    pub ev_dbo_rs_b: CudaEvent,
+    pub ev_dbo_hc_a: CudaEvent,
+    pub ev_dbo_hc_b: CudaEvent,
+}
+
+impl DpScratch {
+    /// Allocates per-GPU DP-Attention MoE & LM-head scratch buffers.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GDDR7 or portable-pinned allocation errors.
+    pub(crate) fn alloc(
+        max_global_b: usize,
+        shared_local_inter: usize,
+        head_local_vocab: usize,
+    ) -> Result<Self> {
+        let d = ds41::HIDDEN_SIZE;
+        let inter = ds41::MOE_INTERMEDIATE_SIZE;
+        let topk = ds41::NUM_EXPERTS_PER_TOK;
+        // SM120 Swap-AB & prefill write MXFP8 (`inter` FP8 bytes + `inter / 32` UE8M0 scale bytes);
+        // `m <= 16` fallback writes `__half` (`2 B/elem`). Sizing in bytes saves ~105 MiB/GPU at 8192!
+        let moe_act_bytes =
+            (16 * topk * inter * 2).max(max_global_b * topk * (inter + inter / 32));
+        let moe_act_u16_elems = moe_act_bytes.div_ceil(2);
+        Ok(Self {
+            max_global_b,
+            h_norm_global: DeviceBuf::alloc(max_global_b * d)?,
+            gate_logits: DeviceBuf::alloc(max_global_b * ds41::N_ROUTED_EXPERTS)?,
+            moe_weights: DeviceBuf::alloc(max_global_b * topk)?,
+            moe_indices: DeviceBuf::alloc(max_global_b * topk)?,
+            moe_act: DeviceBuf::alloc(moe_act_u16_elems)?,
+            ffn_gate: DeviceBuf::alloc(max_global_b * shared_local_inter * 2)?,
+            ffn_act: DeviceBuf::alloc(max_global_b * shared_local_inter)?,
+            sub_out: DeviceBuf::alloc(max_global_b * d)?,
+            sub_out_f32: DeviceBuf::alloc(max_global_b * d)?,
+            local_logits: DeviceBuf::alloc(max_global_b.min(DP_LM_HEAD_CHUNK) * head_local_vocab.max(1))?,
+            out_ids: UvaPinnedBuf::alloc(max_global_b)?,
+            inv_temps: UvaPinnedBuf::alloc(max_global_b)?,
+            rng_seeds: UvaPinnedBuf::alloc(max_global_b)?,
+            graphs: HashMap::new(),
+            draft_graphs: HashMap::new(),
+            draft_prob_graphs: HashMap::new(),
+            draft_batch_graphs: HashMap::new(),
+            draft_batch_hits: HashMap::new(),
+            shape_hits: HashMap::new(),
+            warmed_local_b: HashSet::new(),
+            warmed_global_b: HashSet::new(),
+            warmed_gc_local_b: HashSet::new(),
+            warmed_gc_global_b: HashSet::new(),
+            ev_w2_slice: [
+                CudaEvent::new()?,
+                CudaEvent::new()?,
+                CudaEvent::new()?,
+                CudaEvent::new()?,
+                CudaEvent::new()?,
+                CudaEvent::new()?,
+                CudaEvent::new()?,
+                CudaEvent::new()?,
+            ],
+            ev_rs_done: CudaEvent::new()?,
+            ev_dbo_pack_a: CudaEvent::new()?,
+            ev_dbo_pack_b: CudaEvent::new()?,
+            ev_dbo_ag_a: CudaEvent::new()?,
+            ev_dbo_ag_b: CudaEvent::new()?,
+            ev_dbo_moe_a: CudaEvent::new()?,
+            ev_dbo_moe_b: CudaEvent::new()?,
+            ev_dbo_rs_a: CudaEvent::new()?,
+            ev_dbo_rs_b: CudaEvent::new()?,
+            ev_dbo_hc_a: CudaEvent::new()?,
+            ev_dbo_hc_b: CudaEvent::new()?,
+        })
+    }
+}
+
+/// Rank-partitioned metadata for one DP-Attention multi-stream DSpark-5 draft step (`nb in 2..=128`).
+#[derive(Debug, Clone)]
+pub(crate) struct DpDsparkDraftBatchCmd {
+    pub nb_global: usize,
+    pub local_nb: usize,
+    pub k_steps: usize,
+    pub rank_counts: [i32; 16],
+    pub tids: Vec<u32>,
+    pub pos: Vec<i32>,
+    pub slots: Vec<i32>,
+    pub start_pos: Vec<i32>,
+    /// Initial `tok_cur` for every packed global stream `[0..nb_global]` (needed on all ranks for sharded Markov).
+    pub out_ids_init: Vec<u32>,
+}
+
+/// Rank-partitioned metadata for one DP-Attention decode / short-prefill / YOCO-prefill step.
+#[derive(Debug, Clone)]
+pub(crate) struct DpWorkerStepCmd {
+    pub local_b: usize,
+    pub b_global: usize,
+    pub engram_row_off: usize,
+    pub rank_counts: [i32; 16],
+    pub token_ids: Vec<u32>,
+    pub pos_ids: Vec<i32>,
+    pub seq_slots: Vec<i32>,
+    pub lm_head_mode: LmHeadMode,
+    pub skip_lm_head: bool,
+    pub encoder_only: bool,
+    pub ctx_bucket: u8,
+    pub inv_temps: Vec<f32>,
+    pub rng_seeds: Vec<u64>,
+}
+
+#[inline]
+fn dp_ctx_bucket(max_pos: i32) -> u8 {
+    if max_pos < 8_192 {
+        0
+    } else if max_pos < 131_072 {
+        1
+    } else {
+        2
+    }
+}
+
+#[inline]
+fn dp_eff_max_ctx(ctx_bucket: u8, max_seq_len: usize) -> usize {
+    match ctx_bucket {
+        0 => 8_192.min(max_seq_len),
+        1 => 131_072.min(max_seq_len),
+        _ => max_seq_len,
+    }
+}
+
+#[inline]
+fn dp_splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn dp_use_dbo(
+    b_global: usize,
+    rank_counts: &[i32; 16],
+    ep_size: usize,
+    skip_lm_head: bool,
+    encoder_only: bool,
+    has_cold_uva: bool,
+) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env_on = *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_DBO").map_or(true, |v| v != "0" && v != "false")
+    });
+    // Wave 23A: Never run 2x-weight-read DBO on YOCO encoder (`encoder_only`) — 2-Half
+    // Sequential-Chunk `Attn/AG` + 1x-weight-read `b_global=4096` MoE + 4-slice W2||Q8-RS
+    // cuts YOCO MoE weight traffic 4.0x while staying 100% CUDA-Graph captured!
+    // Also disable DBO whenever cold UVA staging is active (`has_cold_uva`) so Copy Engine owns `swap_stream`.
+    env_on
+        && !encoder_only
+        && !has_cold_uva
+        && ep_size > 1
+        && skip_lm_head
+        && b_global >= 2048
+        && ds41::HIDDEN_SIZE == 5120
+        && ds41::NUM_EXPERTS_PER_TOK == 6
+        && (0..ep_size).all(|r| rank_counts[r] >= 2)
+}
+
+#[inline]
+pub(super) fn engram_use_raw_mxfp8(b_global: usize) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env_on = *ENABLED.get_or_init(|| {
+        !std::env::var("SAGE_ENGRAM_RAW_MXFP8").is_ok_and(|v| v == "0" || v == "false")
+    });
+    env_on && b_global >= 32
+}
+
+#[inline]
+fn dp_use_gc_decode(
+    b_global: usize,
+    ep_size: usize,
+    skip_lm_head: bool,
+    encoder_only: bool,
+    has_cold_uva: bool,
+) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env_on = *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_GC_DECODE").is_ok_and(|v| v == "1" || v == "true")
+    });
+    env_on
+        && !has_cold_uva
+        && ep_size > 1
+        && !skip_lm_head
+        && !encoder_only
+        && b_global >= 1024
+        && ds41::HIDDEN_SIZE == 5120
+        && ds41::NUM_EXPERTS_PER_TOK == 6
+}
+
+/// Wave 23B: `C=1` Single-Owner `TP=N` Replicated-Weight Attention + Replicated `h_hc` + 1-Shot AR.
+/// Returns `Some(owner_rank)` iff exactly 1 rank has tokens (`1 <= b_global <= 8`), `!encoder_only`,
+/// `ep_size in 2..=16`, and zero cold UVA experts. Works for ANY `owner_rank in 0..ep_size`.
+#[inline]
+pub(super) fn dp_single_owner_tp_rank(
+    b_global: usize,
+    rank_counts: &[i32; 16],
+    ep_size: usize,
+    max_local_batch: usize,
+    encoder_only: bool,
+    has_cold_uva: bool,
+) -> Option<usize> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env_on = *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_C1_TP_ATTN").map_or(true, |v| v != "0" && v != "false")
+    });
+    if !env_on
+        || ep_size <= 1
+        || ep_size > 16
+        || b_global == 0
+        || b_global > 8
+        || b_global > max_local_batch
+        || encoder_only
+        || has_cold_uva
+        || ds41::HIDDEN_SIZE != 5120
+        || ds41::O_GROUPS != 8
+        || ds41::O_LORA_RANK != 1024
+        || ds41::NUM_ATTENTION_HEADS != 64
+        || ds41::HEAD_DIM != 512
+    {
+        return None;
+    }
+    let mut owner: Option<usize> = None;
+    for (r, &cnt) in rank_counts.iter().enumerate().take(ep_size) {
+        if cnt > 0 {
+            if owner.is_some() {
+                return None;
+            }
+            owner = Some(r);
+        }
+    }
+    owner
+}
+
+/// Optional kill-switch for `wq_b` TP sharding (independent of `wo_a + wo_b` TP + replicated `h_hc`).
+#[inline]
+pub(super) fn dp_use_single_owner_tp_wqb() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_C1_TP_WQB").map_or(true, |v| v != "0" && v != "false")
+    })
+}
+
+/// Rotated balanced partition of `total` items across `ep_size` ranks such that `owner_rank`
+/// ALWAYS maps to `rot_r = 0` (`start = 0`, largest share `ceil(total / ep_size)`) -> zero local copy!
+#[inline]
+pub(super) fn dp_rotated_slice(
+    total: usize,
+    ep_size: usize,
+    rank: usize,
+    owner_rank: usize,
+) -> (usize, usize) {
+    let rot_r = (rank + ep_size - owner_rank) % ep_size;
+    let base = total / ep_size;
+    let rem = total % ep_size;
+    let count = base + usize::from(rot_r < rem);
+    let start = rot_r * base + rot_r.min(rem);
+    (start, count)
+}
+
+#[inline]
+fn dp_split_rank_counts(rank_counts: &[i32; 16], ep_size: usize) -> ([i32; 16], [i32; 16], usize, usize) {
+    let mut rc_a = [0i32; 16];
+    let mut rc_b = [0i32; 16];
+    let mut ga = 0usize;
+    let mut gb = 0usize;
+    for r in 0..ep_size.min(16) {
+        let a = rank_counts[r] / 2;
+        let b = rank_counts[r] - a;
+        rc_a[r] = a;
+        rc_b[r] = b;
+        ga += idx_usize(a);
+        gb += idx_usize(b);
+    }
+    (rc_a, rc_b, ga, gb)
+}
+
+#[inline]
+fn dp_use_attn_ag_overlap(
+    b_global: usize,
+    rank_counts: &[i32; 16],
+    ep_size: usize,
+    skip_lm_head: bool,
+    encoder_only: bool,
+    has_cold_uva: bool,
+) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env_on = *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_ATTN_AG_OVERLAP").is_ok_and(|v| v == "1" || v == "true")
+    });
+    if has_cold_uva || ep_size <= 1 || b_global < 1024
+        || ds41::HIDDEN_SIZE != 5120
+        || ds41::NUM_EXPERTS_PER_TOK != 6
+        || !(0..ep_size).all(|r| rank_counts[r] >= 16)
+    {
+        return false;
+    }
+    // Wave 23A / Wave 26: 2-Half Sequential-Chunk Attn/AG for 21-layer YOCO cold prefill
+    // (ON by default; opt-out via `SAGE_YOCO_2WAVE=0`), allowing 2x128 = 256 tok/seq (`b_global=4096`) in ONE MoE pass!
+    if encoder_only {
+        static YOCO_AG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        return *YOCO_AG.get_or_init(|| {
+            let y2w = std::env::var("SAGE_YOCO_2WAVE")
+                .map_or(true, |v| v != "0" && v != "false");
+            let explicit_ag = std::env::var("SAGE_YOCO_ATTN_AG")
+                .is_ok_and(|v| v == "1" || v == "true");
+            y2w || explicit_ag
+        });
+    }
+    env_on && !skip_lm_head
+}
+
+/// Split per-rank counts for 2-Half Attention/AG overlap:
+/// - `encoder_only`: exact 50% / 50% split (`c / 2` + `c - c / 2`) matching 2-wave YOCO token packing.
+/// - decode: asymmetric 62.5% / 37.5% (5/8 + 3/8, 16-row aligned) split per rank.
+#[inline]
+fn dp_split_attn_ag_counts(
+    rank_counts: &[i32; 16],
+    ep_size: usize,
+    encoder_only: bool,
+) -> ([i32; 16], [i32; 16], [i32; 16], [i32; 16]) {
+    let mut off0 = [0i32; 16];
+    let mut rc0 = [0i32; 16];
+    let mut off1 = [0i32; 16];
+    let mut rc1 = [0i32; 16];
+    let mut cur = 0i32;
+    for r in 0..ep_size.min(16) {
+        let c = rank_counts[r];
+        let c0 = if encoder_only {
+            (c / 2).max(1)
+        } else if c >= 32 {
+            let raw0 = (c * 5) / 8;
+            ((raw0 + 8) & !15).clamp(16, c - 16)
+        } else {
+            (c / 2).max(1)
+        };
+        off0[r] = cur;
+        rc0[r] = c0;
+        off1[r] = cur + c0;
+        rc1[r] = c - c0;
+        cur += c;
+    }
+    (off0, rc0, off1, rc1)
+}
+
+#[inline]
+pub(super) fn dp_graph_key(rank_counts: &[i32; 16], ep_size: usize, mode_tag: u8) -> ([u16; 16], u8) {
+    let mut k = [0u16; 16];
+    for r in 0..ep_size.min(16) {
+        k[r] = u16::try_from(rank_counts[r].max(0)).unwrap_or(u16::MAX);
+    }
+    (k, mode_tag)
+}
+
+#[inline]
+pub(super) fn is_symmetric_counts(rank_counts: &[i32; 16], ep_size: usize) -> bool {
+    if ep_size <= 1 {
+        return true;
+    }
+    let c0 = rank_counts[0];
+    // Symmetric full batch (e.g. [16,16,16,16], [32,32,32,32], [64,64,64,64]) OR single-owner batch (e.g. [1,0,0,0], [6,0,0,0]).
+    let all_equal = c0 > 0 && (1..ep_size).all(|r| rank_counts[r] == c0);
+    let non_zero = (0..ep_size).filter(|&r| rank_counts[r] > 0).count();
+    all_equal || non_zero == 1
+}
+
+/// RAII guard for Rank-0 multi-GPU cuBLASLt micro-autotuning on idle warmup streams.
+struct CublasLtAutotuneGuard(bool);
+
+impl CublasLtAutotuneGuard {
+    fn enter(allow: bool) -> Self {
+        if allow {
+            // SAFETY: thread-local flag in `ds_cublaslt.cu`; only enabled on Rank 0's idle
+            // non-capturing warmup stream (`select_best_lt_algo` also re-checks stream capture).
+            unsafe {
+                ffi::ds_cublaslt_set_allow_autotune(1);
+            }
+        }
+        Self(allow)
+    }
+}
+
+impl Drop for CublasLtAutotuneGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: resets thread-local flag in `ds_cublaslt.cu`.
+            unsafe {
+                ffi::ds_cublaslt_set_allow_autotune(0);
+            }
+        }
+    }
+}
+
+impl Gb300ModelRunner {
+    /// Returns whether true arbitrary-N DP-Attention (`DP=N`) is active on this runner.
+    #[inline]
+    #[must_use]
+    pub const fn dp_attn_enabled(&self) -> bool {
+        self.dp_attn_enabled
+    }
+
+    /// Maps a global scheduler sequence slot to `(owner_rank, local_slot)`.
+    #[inline]
+    #[must_use]
+    pub(super) const fn dp_slot_owner(&self, global_slot: usize) -> (usize, usize) {
+        if self.dp_attn_enabled && self.ep_size > 1 {
+            (global_slot % self.ep_size, global_slot / self.ep_size)
+        } else {
+            (0, global_slot)
+        }
+    }
+
+    /// Pre-warms every cuBLASLt heuristic plan & lazy CUBIN module for `(local_b, b_global)` on this
+    /// rank's IDLE GPU BEFORE Layer 0 launches any P2P Ring collective.
+    ///
+    /// Prevents AB-BA deadlocks where one GPU acquires `libcublasLt`'s global mutex and synchronizes
+    /// its context during lazy heuristic/CUBIN loading while another GPU is spinning in a P2P Ring!
+    pub(super) fn warm_dp_cublaslt_plans(&mut self, local_b: usize, b_global: usize) -> Result<()> {
+        self.warm_dp_cublaslt_plans_on(local_b, b_global, false)
+    }
+
+    pub(super) fn warm_dp_cublaslt_plans_on(
+        &mut self,
+        local_b: usize,
+        b_global: usize,
+        use_gc: bool,
+    ) -> Result<()> {
+        let (need_local, need_global) = match self.dp_scratch.as_ref() {
+            Some(dp) => {
+                let (wl, wg) = if use_gc {
+                    (&dp.warmed_gc_local_b, &dp.warmed_gc_global_b)
+                } else {
+                    (&dp.warmed_local_b, &dp.warmed_global_b)
+                };
+                (
+                    local_b > 0 && !wl.contains(&local_b),
+                    b_global > 0 && !wg.contains(&b_global),
+                )
+            }
+            None => return Ok(()),
+        };
+        if !need_local && !need_global {
+            return Ok(());
+        }
+        let Some(l0) = self.layers.first() else {
+            return Ok(());
+        };
+        // Wave 30B: On Rank 0 for high-batch shapes (`local_b >= 512`, i.e. `C=2048..8192`),
+        // enable cuBLASLt micro-autotuning on the idle warmup stream so winning algos are
+        // cached in the process-wide `lt_disk_cache()` and persisted to `cublaslt-sm120-v1.bin`
+        // before peer ranks warm their idle GPUs.
+        let _autotune_guard = CublasLtAutotuneGuard::enter(self.ep_rank == 0 && local_b >= 512);
+        let dp = self.dp_scratch.as_ref().expect("checked Some");
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let (st_main, st_aux) = if use_gc {
+            (&self.gc_compute_stream, &self.gc_aux_stream)
+        } else {
+            (&self.stream, &self.aux_stream)
+        };
+        let s = st_main.raw();
+        let aux = st_aux.raw();
+
+        if need_local {
+            let b = count_i32(local_b);
+            let qr_kv_stride = count_i32(l0.wq_a_kv.n);
+            // SAFETY: dummy plan-warmup GEMMs on idle scratch buffers sized for `local_b <= scratch.max_batch`.
+            unsafe {
+                let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                    self.scratch.h_norm.as_ptr(),
+                    l0.wq_a_kv.weight.as_ptr(),
+                    l0.wq_a_kv.scale_swizzled.as_ptr(),
+                    self.scratch.qr.as_ptr().cast_mut(),
+                    b,
+                    count_i32(l0.wq_a_kv.n),
+                    count_i32(l0.wq_a_kv.k),
+                    s,
+                );
+                let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                    self.scratch.qr_norm.as_ptr(),
+                    l0.wq_b.weight.as_ptr(),
+                    l0.wq_b.scale_swizzled.as_ptr(),
+                    self.scratch.q.as_ptr().cast_mut(),
+                    b,
+                    count_i32(l0.wq_b.n),
+                    count_i32(l0.wq_b.k),
+                    s,
+                );
+                let _ = ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                    self.scratch.qr.as_ptr(),
+                    qr_kv_stride,
+                    l0.q_norm.as_ptr(),
+                    l0.wq_b.weight.as_ptr(),
+                    l0.wq_b.scale_swizzled.as_ptr(),
+                    self.scratch.q.as_ptr().cast_mut(),
+                    b,
+                    count_i32(l0.wq_b.n),
+                    count_i32(l0.wq_b.k),
+                    ds41::RMS_NORM_EPS,
+                    s,
+                );
+                let _ = ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+                    l0.wo_a.weight.as_ptr(),
+                    l0.wo_a.scale_swizzled.as_ptr(),
+                    self.scratch.o_lora.as_ptr().cast_mut(),
+                    b,
+                    count_i32(ds41::O_GROUPS),
+                    count_i32(ds41::O_LORA_RANK),
+                    count_i32(ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS),
+                    s,
+                );
+                let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                    self.scratch.o_lora.as_ptr(),
+                    l0.wo_b.weight.as_ptr(),
+                    l0.wo_b.scale_swizzled.as_ptr(),
+                    self.scratch.sub_out.as_ptr().cast_mut(),
+                    b,
+                    count_i32(l0.wo_b.n),
+                    count_i32(l0.wo_b.k),
+                    s,
+                );
+                if local_b > 8 {
+                    let _ = ffi::ds_cublaslt_bf16_gemm_f32(
+                        self.scratch.h_norm.as_ptr(),
+                        l0.gate_weight.as_ptr(),
+                        self.scratch.gate_logits.as_ptr().cast_mut(),
+                        b,
+                        count_i32(ds41::N_ROUTED_EXPERTS),
+                        d,
+                        s,
+                    );
+                }
+                if let Some(eng_l) = self.layers.iter().find(|l| l.engram.is_some())
+                    && let Some(ref eng) = eng_l.engram
+                {
+                    let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                        self.engram_emb_ptr_at(eng.layer_hash_idx, 0),
+                        eng.wkv.weight.as_ptr(),
+                        eng.wkv.scale_swizzled.as_ptr(),
+                        self.scratch.engram_kv_proj.as_ptr().cast_mut(),
+                        b,
+                        count_i32(eng.wkv.n),
+                        count_i32(eng.wkv.k),
+                        s,
+                    );
+                    let (a_fp8_raw, a_sf_raw) =
+                        self.engram_raw_mxfp8_ptrs_at(eng.layer_hash_idx, local_b, 0);
+                    let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16_raw_mxfp8(
+                        a_fp8_raw,
+                        a_sf_raw,
+                        eng.wkv.weight.as_ptr(),
+                        eng.wkv.scale_swizzled.as_ptr(),
+                        self.scratch.engram_kv_proj.as_ptr().cast_mut(),
+                        b,
+                        count_i32(eng.wkv.n),
+                        count_i32(eng.wkv.k),
+                        s,
+                    );
+                }
+                if let Some(idx_l) = self
+                    .layers
+                    .iter()
+                    .find(|l| l.indexer.is_some() && l.compressor.is_some())
+                {
+                    if let Some(ref comp) = idx_l.compressor {
+                        let _ = ffi::ds_cublaslt_bf16_gemm_f32(
+                            self.scratch.h_norm.as_ptr(),
+                            comp.wkv.as_ptr(),
+                            self.scratch.comp_kv_f32.as_ptr().cast_mut(),
+                            b,
+                            count_i32(ds41::HEAD_DIM),
+                            d,
+                            aux,
+                        );
+                    }
+                    if let Some(ref idx) = idx_l.indexer {
+                        if let Some(ref wk) = idx.wk {
+                            let _ = ffi::ds_cublaslt_bf16_gemm_f32(
+                                self.scratch.comp_latent.as_ptr(),
+                                wk.as_ptr(),
+                                self.scratch.idx_k_raw_f32.as_ptr().cast_mut(),
+                                b,
+                                count_i32(ds41::INDEX_HEAD_DIM),
+                                count_i32(ds41::HEAD_DIM),
+                                aux,
+                            );
+                        }
+                        let _ = ffi::ds_cublaslt_bf16_gemm_f32(
+                            self.scratch.h_norm.as_ptr(),
+                            idx.weights_proj.as_ptr(),
+                            self.scratch.idx_w_f32.as_ptr().cast_mut(),
+                            b,
+                            count_i32(ds41::INDEX_N_HEADS),
+                            d,
+                            aux,
+                        );
+                        let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                            idx.wq_b.weight.as_ptr(),
+                            idx.wq_b.scale_swizzled.as_ptr(),
+                            self.scratch.idx_q_bf16.as_ptr().cast_mut(),
+                            b,
+                            count_i32(idx.wq_b.n),
+                            count_i32(idx.wq_b.k),
+                            s,
+                        );
+                    }
+                }
+                if super::batch_size_overlaps_dspark_seed(local_b)
+                    && let Some(ref dsp) = self.dspark
+                {
+                    let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
+                        dsp.main_hidden.as_ptr(),
+                        dsp.main_proj.weight.as_ptr(),
+                        dsp.main_proj.scale_swizzled.as_ptr(),
+                        dsp.main_x_raw.as_ptr().cast_mut(),
+                        b,
+                        count_i32(dsp.main_proj.n),
+                        count_i32(dsp.main_proj.k),
+                        aux,
+                    );
+                    if let Some(dlayer) = dsp.layers.first() {
+                        let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
+                            dsp.main_x.as_ptr(),
+                            dlayer.wkv.weight.as_ptr(),
+                            dlayer.wkv.scale_swizzled.as_ptr(),
+                            dsp.main_kv_raw.as_ptr().cast_mut(),
+                            b,
+                            count_i32(dlayer.wkv.n),
+                            count_i32(dlayer.wkv.k),
+                            aux,
+                        );
+                    }
+                }
+            }
+        }
+
+        if need_global {
+            let bg = count_i32(b_global);
+            // SAFETY: dummy plan-warmup GEMMs on idle DP scratch buffers sized for `b_global <= dp.max_global_b`.
+            unsafe {
+                if b_global >= 16 {
+                    let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16_moe_prequant_aux(
+                        l0.shared_w13.weight.as_ptr(),
+                        l0.shared_w13.scale_swizzled.as_ptr(),
+                        dp.ffn_gate.as_ptr().cast_mut(),
+                        bg,
+                        count_i32(l0.shared_w13.n),
+                        count_i32(l0.shared_w13.k),
+                        aux,
+                    );
+                } else {
+                    let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
+                        dp.h_norm_global.as_ptr(),
+                        l0.shared_w13.weight.as_ptr(),
+                        l0.shared_w13.scale_swizzled.as_ptr(),
+                        dp.ffn_gate.as_ptr().cast_mut(),
+                        bg,
+                        count_i32(l0.shared_w13.n),
+                        count_i32(l0.shared_w13.k),
+                        aux,
+                    );
+                }
+                let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                    l0.shared_w2.weight.as_ptr(),
+                    l0.shared_w2.scale_swizzled.as_ptr(),
+                    dp.sub_out.as_ptr().cast_mut(),
+                    bg,
+                    count_i32(l0.shared_w2.n),
+                    count_i32(l0.shared_w2.k),
+                    aux,
+                );
+                if b_global > 8 && b_global < 16 {
+                    let _ = ffi::ds_cublaslt_bf16_gemm_f32(
+                        dp.h_norm_global.as_ptr(),
+                        l0.gate_weight.as_ptr(),
+                        dp.gate_logits.as_ptr().cast_mut(),
+                        bg,
+                        count_i32(ds41::N_ROUTED_EXPERTS),
+                        d,
+                        s,
+                    );
+                }
+                if b_global <= super::DSPARK_MAX_BATCH_TOKENS
+                    && let Some(ref dsp) = self.dspark
+                    && let Some(dlayer) = dsp.layers.first()
+                {
+                    let _ = ffi::ds_cublaslt_bf16_gemm_f32(
+                        dp.h_norm_global.as_ptr(),
+                        dlayer.gate_weight.as_ptr(),
+                        dp.gate_logits.as_ptr().cast_mut(),
+                        bg,
+                        count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
+                        d,
+                        s,
+                    );
+                    if b_global >= 16 {
+                        let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16_moe_prequant_aux(
+                            dlayer.shared_w13.weight.as_ptr(),
+                            dlayer.shared_w13.scale_swizzled.as_ptr(),
+                            dp.ffn_gate.as_ptr().cast_mut(),
+                            bg,
+                            count_i32(dlayer.shared_w13.n),
+                            count_i32(dlayer.shared_w13.k),
+                            aux,
+                        );
+                    }
+                    if local_b > 8 && local_b <= dsp.batch_scratch.max_tokens {
+                        let _ = ffi::ds_cublaslt_bf16_gemm_f32(
+                            dsp.batch_scratch.h_norm.as_ptr(),
+                            dlayer.gate_weight.as_ptr(),
+                            dsp.batch_scratch.gate_logits.as_ptr().cast_mut(),
+                            count_i32(local_b),
+                            count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
+                            d,
+                            s,
+                        );
+                    }
+                    // Pre-warm Tensor-Core DSpark Markov head GEMM (`beta=1.0`, `ldc = 5 * head_local_vocab`)
+                    // on idle GPU before any P2P Ring collective to prevent cuBLASLt AB-BA deadlocks.
+                    if self.head_weight.is_some() && b_global.is_multiple_of(ds41::DSPARK_BLOCK_SIZE) {
+                        let nb_est = b_global / ds41::DSPARK_BLOCK_SIZE;
+                        let m_head_shard = dsp.markov_head_shard_ptr(self.head_vocab_offset);
+                        let row_stride = count_i32(ds41::DSPARK_BLOCK_SIZE * self.head_local_vocab);
+                        let mut s_off = 0usize;
+                        while s_off < nb_est {
+                            let cur_s = (nb_est - s_off).min(64);
+                            if cur_s >= 8 {
+                                let _ = ffi::ds_cublaslt_bf16_gemm_f32_strided_add(
+                                    dsp.markov_emb_tmp.as_ptr(),
+                                    m_head_shard,
+                                    dp.local_logits.as_ptr().cast_mut(),
+                                    count_i32(cur_s),
+                                    count_i32(self.head_local_vocab),
+                                    count_i32(ds41::DSPARK_MARKOV_RANK),
+                                    row_stride,
+                                    s,
+                                );
+                            }
+                            s_off += cur_s;
+                        }
+                    }
+                }
+                if b_global <= super::PROGRESSIVE_LM_HEAD_MAX_M
+                    && let Some(ref prog) = self.progressive_lm_head
+                {
+                    let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                        prog.w_mxfp8.as_ptr(),
+                        prog.w_scale_swizzled.as_ptr(),
+                        prog.ws_coarse_bf16.as_ptr().cast_mut(),
+                        bg,
+                        count_i32(self.head_local_vocab),
+                        d,
+                        s,
+                    );
+                }
+                if let Some(ref head) = self.head_weight {
+                    let full_c = b_global.min(DP_LM_HEAD_CHUNK);
+                    let rem_c = b_global % DP_LM_HEAD_CHUNK;
+                    let gather_c = b_global.min(self.scratch.max_batch.min(64));
+                    for cur in [full_c, rem_c, gather_c] {
+                        if cur > 0 {
+                            let _ = ffi::ds_cublaslt_bf16_gemm_f32(
+                                dp.h_norm_global.as_ptr(),
+                                head.as_ptr(),
+                                dp.local_logits.as_ptr().cast_mut(),
+                                count_i32(cur),
+                                count_i32(self.head_local_vocab),
+                                d,
+                                s,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        st_main.sync()?;
+        st_aux.sync()?;
+        if let Some(ref mut dp_mut) = self.dp_scratch {
+            let (wl, wg) = if use_gc {
+                (&mut dp_mut.warmed_gc_local_b, &mut dp_mut.warmed_gc_global_b)
+            } else {
+                (&mut dp_mut.warmed_local_b, &mut dp_mut.warmed_global_b)
+            };
+            if need_local {
+                wl.insert(local_b);
+            }
+            if need_global {
+                wg.insert(b_global);
+            }
+        }
+        Ok(())
+    }
+
+    fn warm_dp_dbo_plans(
+        &mut self,
+        local_b: usize,
+        b_global: usize,
+        rank_counts: &[i32; 16],
+        ep_size: usize,
+    ) -> Result<()> {
+        self.warm_dp_cublaslt_plans_on(local_b, b_global, true)?;
+        let (rc_a, rc_b, ga, gb) = dp_split_rank_counts(rank_counts, ep_size);
+        let la = idx_usize(rc_a[self.ep_rank]);
+        let lb2 = idx_usize(rc_b[self.ep_rank]);
+        self.warm_dp_cublaslt_plans_on(la, ga, true)?;
+        if lb2 != la || gb != ga {
+            self.warm_dp_cublaslt_plans_on(lb2, gb, true)?;
+        }
+        Ok(())
+    }
+
+    fn warm_dp_dbo_plans_synced(
+        &mut self,
+        local_b: usize,
+        b_global: usize,
+        rank_counts: &[i32; 16],
+        ep_size: usize,
+    ) -> Result<()> {
+        let autotune_sync = rank_counts[0] >= 512;
+        if autotune_sync
+            && self.ep_rank != 0
+            && let Some(ref bar) = self.ep_barrier
+        {
+            bar.wait();
+        }
+        let warm_res = self.warm_dp_dbo_plans(local_b, b_global, rank_counts, ep_size);
+        if autotune_sync
+            && self.ep_rank == 0
+            && let Some(ref bar) = self.ep_barrier
+        {
+            bar.wait();
+        }
+        if let Some(ref bar) = self.ep_barrier {
+            bar.wait();
+        }
+        warm_res
+    }
+
+    fn warm_dp_step_plans(
+        &mut self,
+        warm_local_b: usize,
+        b_global: usize,
+        attn_ag_halves: Option<(usize, usize)>,
+        use_gc: bool,
+    ) -> Result<()> {
+        self.warm_dp_cublaslt_plans_on(warm_local_b, b_global, use_gc)?;
+        if let Some((h0, h1)) = attn_ag_halves {
+            self.warm_dp_cublaslt_plans_on(h0, 0, use_gc)?;
+            if h1 != h0 {
+                self.warm_dp_cublaslt_plans_on(h1, 0, use_gc)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn warm_dp_step_plans_synced(
+        &mut self,
+        warm_local_b: usize,
+        b_global: usize,
+        rank0_local_b: i32,
+        attn_ag_halves: Option<(usize, usize)>,
+        use_gc: bool,
+    ) -> Result<()> {
+        let autotune_sync = rank0_local_b >= 512;
+        if autotune_sync
+            && self.ep_rank != 0
+            && let Some(ref bar) = self.ep_barrier
+        {
+            bar.wait();
+        }
+        let warm_res = self.warm_dp_step_plans(warm_local_b, b_global, attn_ag_halves, use_gc);
+        if autotune_sync
+            && self.ep_rank == 0
+            && let Some(ref bar) = self.ep_barrier
+        {
+            bar.wait();
+        }
+        if let Some(ref bar) = self.ep_barrier {
+            bar.wait();
+        }
+        warm_res
+    }
+
+    /// Records the EP=N Ring All-Gather -> Routed MXFP4 MoE + Sliced Shared Expert -> Ring Reduce-Scatter
+    /// portion of layer `lid` across all `ep_size` GPUs for `b_global` tokens.
+    pub(super) fn record_layer_moe_dp(
+        &self,
+        lid: usize,
+        b_global: usize,
+        rank_counts: &[i32; 16],
+        stream: &CudaStream,
+        moe_prof: Option<&[CudaEvent; 6]>,
+    ) -> Result<()> {
+        self.record_layer_moe_dp_streams(
+            lid,
+            b_global,
+            rank_counts,
+            stream,
+            &self.aux_stream,
+            &self.swap_stream,
+            false,
+            false,
+            moe_prof,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn record_layer_moe_dp_streams(
+        &self,
+        lid: usize,
+        b_global: usize,
+        rank_counts: &[i32; 16],
+        stream: &CudaStream,
+        aux_stream: &CudaStream,
+        comm_stream: &CudaStream,
+        use_4slice_gc: bool,
+        skip_ag: bool,
+        moe_prof: Option<&[CudaEvent; 6]>,
+    ) -> Result<()> {
+        let dp = self
+            .dp_scratch
+            .as_ref()
+            .context("dp_scratch not allocated for DP-Attention")?;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let s = stream.raw();
+        let layer = &self.layers[lid];
+        let n_loaded = count_i32(layer.n_routed_experts);
+        let shared_inter = count_i32(layer.shared_w2.k);
+
+        let local_b = idx_usize(rank_counts[self.ep_rank]);
+        // On 4x RTX PRO 6000 (`uva_expert_slab.is_none()`), keep `b_global >= 16` packed MXFP8 unchanged.
+        // On `<4`-GPU rigs with cold UVA experts, keep `b_global <= MAX_CPU_SPLIT_B` (16) on the BF16
+        // path so `dp.h_norm_global` feeds both Layer `l+1` Router Lookahead and AVX-512 `q*` CPU split!
+        let min_packed_b = if layer.uva_expert_slab.is_some() {
+            super::MAX_CPU_SPLIT_B + 1
+        } else {
+            16
+        };
+        let use_packed_mxfp8 = b_global >= min_packed_b
+            && ds41::HIDDEN_SIZE == 5120
+            && ds41::NUM_EXPERTS_PER_TOK == 6
+            && self.ep_size > 1;
+
+        if use_packed_mxfp8 {
+            // High-concurrency DP=N path (B_global > 32):
+            // 1. Local Router Gate + TopK ONLY on this rank's `local_b` tokens (N x less router compute!).
+            // 2. Pack local `h_norm[local_b, 5120]` -> MXFP8 + UE8M0 scales + routes (5,328 B/tok vs 10,240 B/tok BF16)
+            //    directly into this rank's slice of `dp.h_norm_global` (in-place -> 0 local copy, 0 extra VRAM!).
+            // 3. 1.92x smaller PCIe 5.0 Ring All-Gather (`ds_p2p_allgather_var_bytes`).
+            // 4. Unpack into contiguous `(a_fp8, a_sf)` + `dp.moe_{indices,weights}` -> feed BOTH `shared_w13`
+            //    (`aux_stream`, zero BF16 quant!) and SM120 `moe_prefill_w13` (`main_stream`, zero BF16 quant!).
+            const PACKED_ROW_BYTES: usize =
+                ds41::HIDDEN_SIZE + (ds41::HIDDEN_SIZE >> 5) + ds41::NUM_EXPERTS_PER_TOK * 8;
+            if !skip_ag {
+                let mut my_tok_off = 0usize;
+                for r in 0..self.ep_rank {
+                    my_tok_off += idx_usize(rank_counts[r]);
+                }
+                if local_b > 0 {
+                    check_cuda(
+                        // SAFETY: live device buffers sized for `local_b <= scratch.max_batch`.
+                        unsafe {
+                            if local_b <= 8 {
+                                ffi::ds_bf16_gate_coop_f32(
+                                    self.scratch.h_norm.as_ptr(),
+                                    layer.gate_weight.as_ptr(),
+                                    self.scratch.gate_logits.as_ptr().cast_mut(),
+                                    count_i32(local_b),
+                                    count_i32(ds41::N_ROUTED_EXPERTS),
+                                    d,
+                                    s,
+                                )
+                            } else {
+                                ffi::ds_cublaslt_bf16_gemm_f32(
+                                    self.scratch.h_norm.as_ptr(),
+                                    layer.gate_weight.as_ptr(),
+                                    self.scratch.gate_logits.as_ptr().cast_mut(),
+                                    count_i32(local_b),
+                                    count_i32(ds41::N_ROUTED_EXPERTS),
+                                    d,
+                                    s,
+                                )
+                            }
+                        },
+                        "dp_local_moe_gate_proj",
+                    )?;
+                    check_cuda(
+                        // SAFETY: live device buffers sized for `local_b`.
+                        unsafe {
+                            ffi::ds_moe_gate_topk(
+                                self.scratch.gate_logits.as_ptr(),
+                                layer.gate_bias.as_ptr(),
+                                self.scratch.moe_weights.as_ptr().cast_mut(),
+                                self.scratch.moe_indices.as_ptr().cast_mut(),
+                                count_i32(local_b),
+                                count_i32(ds41::N_ROUTED_EXPERTS),
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                ds41::ROUTED_SCALING_FACTOR,
+                                s,
+                            )
+                        },
+                        "dp_local_moe_gate_topk",
+                    )?;
+                    check_cuda(
+                        // SAFETY: `dp.h_norm_global` has `10,240 B/tok >= 5,328 B/tok`; writing in-place at `my_tok_off`.
+                        unsafe {
+                            let dst_u8 = dp
+                                .h_norm_global
+                                .as_ptr()
+                                .cast::<u8>()
+                                .cast_mut()
+                                .add(my_tok_off * PACKED_ROW_BYTES);
+                            ffi::ds_moe_pack_bf16_to_mxfp8_routes(
+                                self.scratch.h_norm.as_ptr(),
+                                self.scratch.moe_indices.as_ptr(),
+                                self.scratch.moe_weights.as_ptr(),
+                                dst_u8,
+                                count_i32(local_b),
+                                d,
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                s,
+                            )
+                        },
+                        "dp_pack_mxfp8_routes",
+                    )?;
+                }
+                check_cuda(
+                    // SAFETY: in-place Ring AG (`local_src = null`) over `b_global * 5328` bytes inside `dp.h_norm_global`.
+                    unsafe {
+                        ffi::ds_p2p_allgather_var_bytes(
+                            count_i32(self.ep_rank),
+                            std::ptr::null(),
+                            dp.h_norm_global.as_ptr().cast::<u8>().cast_mut(),
+                            rank_counts.as_ptr(),
+                            count_i32(PACKED_ROW_BYTES),
+                            s,
+                        )
+                    },
+                    "dp_p2p_allgather_mxfp8_routes",
+                )?;
+            }
+            if let Some(ev) = moe_prof {
+                ev[0].record(stream)?;
+            }
+            check_cuda(
+                // SAFETY: unpacks `[b_global, 5328]` into internal `(a_fp8, a_sf)` + `dp.moe_{indices,weights}`.
+                unsafe {
+                    ffi::ds_moe_unpack_mxfp8_routes(
+                        dp.h_norm_global.as_ptr().cast::<u8>(),
+                        dp.moe_indices.as_ptr().cast_mut(),
+                        dp.moe_weights.as_ptr().cast_mut(),
+                        count_i32(b_global),
+                        d,
+                        count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                        s,
+                    )
+                },
+                "dp_unpack_mxfp8_routes",
+            )?;
+            if let Some(ev) = moe_prof {
+                ev[1].record(stream)?;
+            }
+
+            // Fork aux_stream for sliced shared expert reading pre-quantized `(a_fp8, a_sf)` directly!
+            self.ev_fork_shared.record(stream)?;
+            self.ev_fork_shared.wait_on(aux_stream)?;
+            check_cuda(
+                // SAFETY: `a_fp8` is read-only across `aux_stream` (`shared_w13`) and `main_stream` (`moe_prefill_w13`).
+                unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_moe_prequant_aux(
+                        layer.shared_w13.weight.as_ptr(),
+                        layer.shared_w13.scale_swizzled.as_ptr(),
+                        dp.ffn_gate.as_ptr().cast_mut(),
+                        count_i32(b_global),
+                        count_i32(layer.shared_w13.n),
+                        count_i32(layer.shared_w13.k),
+                        aux_stream.raw(),
+                    )
+                },
+                "dp_shared_w13_prequant_aux",
+            )?;
+            check_cuda(
+                // SAFETY: live device buffers on `aux_stream`.
+                unsafe {
+                    ffi::ds_swiglu_stacked_mxfp8_aux(
+                        dp.ffn_gate.as_ptr(),
+                        count_i32(b_global),
+                        shared_inter,
+                        ds41::SWIGLU_LIMIT,
+                        aux_stream.raw(),
+                    )
+                },
+                "dp_shared_swiglu_aux",
+            )?;
+            check_cuda(
+                // SAFETY: live device buffers on `aux_stream`.
+                unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                        layer.shared_w2.weight.as_ptr(),
+                        layer.shared_w2.scale_swizzled.as_ptr(),
+                        dp.sub_out.as_ptr().cast_mut(),
+                        count_i32(b_global),
+                        count_i32(layer.shared_w2.n),
+                        count_i32(layer.shared_w2.k),
+                        aux_stream.raw(),
+                    )
+                },
+                "dp_shared_w2_aux",
+            )?;
+            self.ev_join_ffn.record(aux_stream)?;
+
+            // Main stream: SM120 routed MXFP4 MoE directly on pre-quantized `(a_fp8, a_sf)`!
+            // Wave 24 Pillar 1: When this rank has cold UVA experts, stage active cold experts via
+            // Copy Engine H2D DMA (`swap_stream`) into the GDDR7 staging ring instead of strided SM cp.async!
+            if layer.uva_expert_slab.is_some()
+                && self
+                    .prefill_scratch
+                    .as_ref()
+                    .is_some_and(|p| p.cold_stage_slab.is_some())
+            {
+                self.record_layer_moe_dp_staged_cold(
+                    lid,
+                    b_global,
+                    std::ptr::null(),
+                    stream,
+                )?;
+                self.ev_join_ffn.wait_on(stream)?;
+                if let Some(ev) = moe_prof {
+                    ev[2].record(stream)?;
+                    ev[3].record(stream)?;
+                    ev[4].record(stream)?;
+                }
+            } else if b_global >= 128 && ds41::HIDDEN_SIZE == 5120 {
+                check_cuda(
+                    // SAFETY: live device buffers on `stream`; `(a_fp8, a_sf)` populated by `ds_moe_unpack_mxfp8_routes`.
+                    unsafe {
+                        ffi::ds_moe_prefill_mxfp4_w13_prequant(
+                            layer.expert_ptr_table.as_ptr(),
+                            dp.moe_indices.as_ptr(),
+                            dp.moe_weights.as_ptr(),
+                            dp.moe_act.as_ptr().cast_mut(),
+                            dp.sub_out_f32.as_ptr().cast_mut(),
+                            count_i32(b_global),
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                            n_loaded,
+                            d,
+                            count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                            ds41::SWIGLU_LIMIT,
+                            s,
+                        )
+                    },
+                    "dp_moe_prefill_w13_prequant",
+                )?;
+                // Join `aux_stream` (shared_w2 already completed during W13!) before launching W2 + RS slices.
+                self.ev_join_ffn.wait_on(stream)?;
+                if let Some(ev) = moe_prof {
+                    ev[2].record(stream)?;
+                }
+
+                // Wave 21B-2: With 3-level hardware priority (`swap_stream = Highest`) + `blks = 16`,
+                // 4-slice column-split W2 (`10/10/10/10` = 1280 cols/slice) hides 75% of Q8 Ring RS
+                // behind W2 for ALL `b_global >= 1024` (not just GC decode!) with 1.0x expert weight
+                // reads (`act_fp8` = 14.6 MB stays 100% in 96 MiB L2) and 100% CUDA-Graph safety!
+                let _ = use_4slice_gc;
+                let slice_4: [(i32, i32); 4] = [(0, 10), (10, 10), (20, 10), (30, 10)];
+                let slice_2: [(i32, i32); 2] = if b_global >= 512 {
+                    [(0, 18), (18, 22)]
+                } else if b_global >= 256 {
+                    [(0, 30), (30, 10)]
+                } else {
+                    [(0, 20), (20, 20)]
+                };
+                let slice_blks: &[(i32, i32)] = if b_global >= 1024 {
+                    &slice_4
+                } else {
+                    &slice_2
+                };
+                for (sl, &(blk_off, n_blks)) in slice_blks.iter().enumerate() {
+                    let col_off = blk_off * 128;
+                    let cols_slice = n_blks * 128;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_moe_prefill_mxfp4_w2_colslice_prequant(
+                                layer.expert_ptr_table.as_ptr(),
+                                dp.moe_act.as_ptr().cast_mut(),
+                                dp.sub_out_f32.as_ptr().cast_mut(),
+                                count_i32(b_global),
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                n_loaded,
+                                d,
+                                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                blk_off,
+                                n_blks,
+                                s,
+                            )
+                        },
+                        "dp_moe_prefill_w2_slice",
+                    )?;
+                    if let Some(ev) = moe_prof {
+                        if sl == 0 {
+                            ev[3].record(stream)?;
+                        }
+                        if sl + 1 == slice_blks.len() {
+                            ev[4].record(stream)?;
+                        }
+                    }
+                    dp.ev_w2_slice[sl].record(stream)?;
+                    dp.ev_w2_slice[sl].wait_on(comm_stream)?;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_p2p_reducescatter_var_colslice_add_f32_to_bf16(
+                                count_i32(self.ep_rank),
+                                dp.sub_out.as_ptr().cast_mut(),
+                                dp.sub_out_f32.as_ptr(),
+                                self.scratch.sub_out.as_ptr().cast_mut(),
+                                rank_counts.as_ptr(),
+                                d,
+                                col_off,
+                                cols_slice,
+                                comm_stream.raw(),
+                            )
+                        },
+                        "dp_p2p_reducescatter_slice",
+                    )?;
+                }
+                dp.ev_rs_done.record(comm_stream)?;
+                dp.ev_rs_done.wait_on(stream)?;
+                if let Some(ev) = moe_prof {
+                    ev[5].record(stream)?;
+                }
+                return Ok(());
+            } else {
+            check_cuda(
+                // SAFETY: live device buffers on `stream`; `(a_fp8, a_sf)` populated by `ds_moe_unpack_mxfp8_routes`.
+                unsafe {
+                    ffi::ds_moe_prefill_mxfp4_forward_prequant(
+                        layer.expert_ptr_table.as_ptr(),
+                        dp.moe_indices.as_ptr(),
+                        dp.moe_weights.as_ptr(),
+                        dp.moe_act.as_ptr().cast_mut(),
+                        dp.sub_out_f32.as_ptr().cast_mut(),
+                        count_i32(b_global),
+                        count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                        n_loaded,
+                        d,
+                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        ds41::SWIGLU_LIMIT,
+                        s,
+                    )
+                },
+                "dp_moe_prefill_prequant",
+            )?;
+            self.ev_join_ffn.wait_on(stream)?;
+            if let Some(ev) = moe_prof {
+                ev[2].record(stream)?;
+                ev[3].record(stream)?;
+                ev[4].record(stream)?;
+            }
+            }
+        } else {
+            // 1. Zero-contention 1-to-1 Ring All-Gather: local scratch.h_norm[b_r, 5120] -> dp.h_norm_global[b_global, 5120]
+            check_cuda(
+                // SAFETY: live per-rank buffers sized for `b_global <= dp.max_global_b`.
+                unsafe {
+                    ffi::ds_p2p_allgather_var_bf16(
+                        count_i32(self.ep_rank),
+                        self.scratch.h_norm.as_ptr(),
+                        dp.h_norm_global.as_ptr().cast_mut(),
+                        rank_counts.as_ptr(),
+                        d,
+                        s,
+                    )
+                },
+                "dp_p2p_allgather_h_norm",
+            )?;
+            if let Some(ev) = moe_prof {
+                ev[0].record(stream)?;
+                ev[1].record(stream)?;
+            }
+
+            // 2. Fork aux_stream for sliced shared expert (1/N cols/GPU) on all `b_global` tokens!
+            self.ev_fork_shared.record(stream)?;
+            self.ev_fork_shared.wait_on(&self.aux_stream)?;
+            check_cuda(
+                // SAFETY: live device buffers on `aux_stream`.
+                unsafe {
+                    if b_global == 1 {
+                        ffi::ds_fp8_block32_gemm_bf16(
+                            dp.h_norm_global.as_ptr(),
+                            layer.shared_w13.weight.as_ptr(),
+                            layer.shared_w13.scale.as_ptr(),
+                            dp.ffn_gate.as_ptr().cast_mut(),
+                            1,
+                            count_i32(layer.shared_w13.n),
+                            count_i32(layer.shared_w13.k),
+                            self.aux_stream.raw(),
+                        )
+                    } else {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
+                            dp.h_norm_global.as_ptr(),
+                            layer.shared_w13.weight.as_ptr(),
+                            layer.shared_w13.scale_swizzled.as_ptr(),
+                            dp.ffn_gate.as_ptr().cast_mut(),
+                            count_i32(b_global),
+                            count_i32(layer.shared_w13.n),
+                            count_i32(layer.shared_w13.k),
+                            self.aux_stream.raw(),
+                        )
+                    }
+                },
+                "dp_shared_w13_aux",
+            )?;
+            check_cuda(
+                // SAFETY: live device buffers on `aux_stream`.
+                unsafe {
+                    if b_global == 1 {
+                        ffi::ds_swiglu_stacked_bf16(
+                            dp.ffn_gate.as_ptr(),
+                            dp.ffn_act.as_ptr().cast_mut(),
+                            1,
+                            shared_inter,
+                            ds41::SWIGLU_LIMIT,
+                            self.aux_stream.raw(),
+                        )
+                    } else {
+                        ffi::ds_swiglu_stacked_mxfp8_aux(
+                            dp.ffn_gate.as_ptr(),
+                            count_i32(b_global),
+                            shared_inter,
+                            ds41::SWIGLU_LIMIT,
+                            self.aux_stream.raw(),
+                        )
+                    }
+                },
+                "dp_shared_swiglu_aux",
+            )?;
+            check_cuda(
+                // SAFETY: live device buffers on `aux_stream`.
+                unsafe {
+                    if b_global == 1 {
+                        ffi::ds_fp8_block32_gemm_bf16(
+                            dp.ffn_act.as_ptr(),
+                            layer.shared_w2.weight.as_ptr(),
+                            layer.shared_w2.scale.as_ptr(),
+                            dp.sub_out.as_ptr().cast_mut(),
+                            1,
+                            count_i32(layer.shared_w2.n),
+                            count_i32(layer.shared_w2.k),
+                            self.aux_stream.raw(),
+                        )
+                    } else {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                            layer.shared_w2.weight.as_ptr(),
+                            layer.shared_w2.scale_swizzled.as_ptr(),
+                            dp.sub_out.as_ptr().cast_mut(),
+                            count_i32(b_global),
+                            count_i32(layer.shared_w2.n),
+                            count_i32(layer.shared_w2.k),
+                            self.aux_stream.raw(),
+                        )
+                    }
+                },
+                "dp_shared_w2_aux",
+            )?;
+            self.ev_join_ffn.record(&self.aux_stream)?;
+
+            // 3. Main stream: router gate + top-k + EP=N routed MXFP4 MoE (`384/N` experts/GPU).
+            check_cuda(
+                // SAFETY: live device buffers on `stream`.
+                unsafe {
+                    if b_global <= 8 {
+                        ffi::ds_bf16_gate_coop_f32(
+                            dp.h_norm_global.as_ptr(),
+                            layer.gate_weight.as_ptr(),
+                            dp.gate_logits.as_ptr().cast_mut(),
+                            count_i32(b_global),
+                            count_i32(ds41::N_ROUTED_EXPERTS),
+                            d,
+                            s,
+                        )
+                    } else {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            dp.h_norm_global.as_ptr(),
+                            layer.gate_weight.as_ptr(),
+                            dp.gate_logits.as_ptr().cast_mut(),
+                            count_i32(b_global),
+                            count_i32(ds41::N_ROUTED_EXPERTS),
+                            d,
+                            s,
+                        )
+                    }
+                },
+                "dp_moe_gate_proj",
+            )?;
+            check_cuda(
+                // SAFETY: live device buffers on `stream`.
+                unsafe {
+                    ffi::ds_moe_gate_topk(
+                        dp.gate_logits.as_ptr(),
+                        layer.gate_bias.as_ptr(),
+                        dp.moe_weights.as_ptr().cast_mut(),
+                        dp.moe_indices.as_ptr().cast_mut(),
+                        count_i32(b_global),
+                        count_i32(ds41::N_ROUTED_EXPERTS),
+                        count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                        ds41::ROUTED_SCALING_FACTOR,
+                        s,
+                    )
+                },
+                "dp_moe_gate_topk",
+            )?;
+            if layer.uva_expert_slab.is_some()
+                && self
+                    .prefill_scratch
+                    .as_ref()
+                    .is_some_and(|p| p.cold_stage_slab.is_some())
+            {
+                self.record_layer_moe_dp_staged_cold(
+                    lid,
+                    b_global,
+                    dp.h_norm_global.as_ptr(),
+                    stream,
+                )?;
+            } else {
+                check_cuda(
+                    // SAFETY: live device buffers on `stream`; handles all `b_global in 1..=4096` cleanly!
+                    unsafe {
+                        ffi::ds_moe_grouped_mxfp4_forward(
+                            dp.h_norm_global.as_ptr(),
+                            layer.expert_ptr_table.as_ptr(),
+                            dp.moe_indices.as_ptr(),
+                            dp.moe_weights.as_ptr(),
+                            dp.moe_act.as_ptr().cast_mut(),
+                            dp.sub_out_f32.as_ptr().cast_mut(),
+                            self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
+                            self.scratch.moe_group_ws.as_ptr().cast_mut(),
+                            std::ptr::null_mut(),
+                            count_i32(b_global),
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                            n_loaded,
+                            d,
+                            count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                            ds41::SWIGLU_LIMIT,
+                            s,
+                        )
+                    },
+                    "dp_moe_grouped_mxfp4",
+                )?;
+            }
+
+            self.ev_join_ffn.wait_on(stream)?;
+            if let Some(ev) = moe_prof {
+                ev[2].record(stream)?;
+                ev[3].record(stream)?;
+                ev[4].record(stream)?;
+            }
+        }
+
+        // 4. Zero-contention 1-to-1 Ring Reduce-Scatter: folds `(dp.sub_out + dp.sub_out_f32)` across
+        //    all `N` GPUs and writes ONLY this rank's `[b_r, 5120]` directly into `self.scratch.sub_out`!
+        check_cuda(
+            // SAFETY: live buffers sized for `b_global` and `b_r`.
+            unsafe {
+                ffi::ds_p2p_reducescatter_var_add_f32_to_bf16(
+                    count_i32(self.ep_rank),
+                    dp.sub_out.as_ptr().cast_mut(),
+                    dp.sub_out_f32.as_ptr(),
+                    self.scratch.sub_out.as_ptr().cast_mut(),
+                    rank_counts.as_ptr(),
+                    d,
+                    s,
+                )
+            },
+            "dp_p2p_reducescatter_ffn",
+        )?;
+        if let Some(ev) = moe_prof {
+            ev[5].record(stream)?;
+        }
+        Ok(())
+    }
+
+    /// Wave 24 + Wave 33C: Copy-Engine double-buffered Cold-UVA MoE staging + Layer `l+1` Router
+    /// Lookahead Prefetch + Zen 5 AVX-512 CPU-GPU `q*` Co-Execution for DP-Attention (`N=2,3`).
+    fn record_layer_moe_dp_staged_cold(
+        &self,
+        lid: usize,
+        b_global: usize,
+        a_bf16_opt: *const u16,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dp = self
+            .dp_scratch
+            .as_ref()
+            .context("dp_scratch not allocated for staged cold MoE")?;
+        self.record_layer_moe_staged_cold_core(
+            lid,
+            b_global,
+            a_bf16_opt,
+            dp.moe_indices.as_ptr(),
+            dp.moe_weights.as_ptr(),
+            dp.moe_act.as_ptr().cast_mut(),
+            dp.sub_out_f32.as_ptr().cast_mut(),
+            stream,
+        )
+    }
+
+    /// Unified Wave 33C `<4`-GPU & Single-GPU Staged Cold-UVA MoE executor shared by DP-Attention
+    /// (`dp_attn.rs`) and Single-GPU replicated FFN (`layers.rs`):
+    /// - Phase 0: `ds_moe_dp_staged_prepare_and_hbm` runs HBM MoE on `stream` immediately while CPU
+    ///   wakes on `ev_routes_ready` (~15 us).
+    /// - Step A: Consumes any cold experts already prefetched into ping-pong lookahead bank `lid & 1`
+    ///   with ZERO PCIe DMA (waits only on `ev_lookahead_dma_done[lid & 1]`).
+    /// - Step B: When `n_rem >= 2`, `b <= MAX_CPU_SPLIT_B`, `!a_bf16_opt.is_null()`, and
+    ///   `SAGE_COLD_CPU_SPLIT` is ON, partitions remaining cold experts via `cpu_mxfp4::choose_cpu_split_k`
+    ///   (assigning lowest-`B_e` cold experts to Zen 5 AVX-512 `ColdCpuExecutor` in parallel with GPU
+    ///   Copy-Engine H2D DMA + SM120 Tensor Cores for higher-`B_e` cold experts, then folds CPU partials
+    ///   via `ds_add_uva_f32_inplace`).
+    /// - Step C: When `lid + 1 < layers.len()`, `b <= MAX_CPU_SPLIT_B`, `!a_bf16_opt.is_null()`, and
+    ///   `SAGE_COLD_LOOKAHEAD` is ON, runs Layer `lid + 1` router lookahead into dedicated 24 KiB
+    ///   `d_lookahead_logits` -> `ds_moe_lookahead_select_cold_topk` -> async `swap_stream` H2D DMA
+    ///   into ping-pong bank `(lid + 1) & 1`, overlapping next-layer cold PCIe transfers behind
+    ///   Layer `lid + 1` Attention + Indexer + MLA + Shared Expert + HBM MoE!
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "unified staged-cold + lookahead + CPU-GPU co-execution sequence keeping exact stream/event ordering visible in one place"
+    )]
+    pub(super) fn record_layer_moe_staged_cold_core(
+        &self,
+        lid: usize,
+        b: usize,
+        a_bf16_opt: *const u16,
+        moe_indices: *const i32,
+        moe_weights: *const f32,
+        moe_act: *mut u16,
+        sub_out_f32: *mut f32,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        struct CpuColdCandidate {
+            u: usize,
+            uva_slot: i16,
+            tok_idxs: Vec<usize>,
+            tok_wts: Vec<f32>,
+        }
+
+        let prefill = self
+            .prefill_scratch
+            .as_ref()
+            .context("prefill_scratch not allocated for staged cold MoE")?;
+        let stage_slab = prefill
+            .cold_stage_slab
+            .as_ref()
+            .context("cold_stage_slab not allocated")?;
+        let layer = &self.layers[lid];
+        let uva_slab = layer
+            .uva_expert_slab
+            .as_ref()
+            .context("uva_expert_slab not allocated")?;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let n_loaded = count_i32(layer.n_routed_experts);
+        let topk = ds41::NUM_EXPERTS_PER_TOK;
+        let s = stream.raw();
+        let swap_s = self.swap_stream.raw();
+        // SAFETY: `d_layer_used_mask` has `NUM_HIDDEN_LAYERS * 6` u64 entries owned by this rank.
+        let used_mask_ptr = unsafe {
+            self.scratch
+                .d_layer_used_mask
+                .as_ptr()
+                .cast_mut()
+                .add(lid * 6)
+        };
+        check_cuda(
+            // SAFETY: live device/UVA buffers owned by this rank for the step.
+            unsafe {
+                ffi::ds_moe_dp_staged_prepare_and_hbm(
+                    a_bf16_opt,
+                    layer.expert_ptr_table.as_ptr(),
+                    layer.expert_hbm_mask.as_ptr(),
+                    moe_indices,
+                    moe_weights,
+                    moe_act,
+                    sub_out_f32,
+                    prefill.d_cold_meta_uva.as_ptr().cast_mut(),
+                    used_mask_ptr,
+                    prefill.ev_routes_ready.raw(),
+                    count_i32(b),
+                    count_i32(topk),
+                    n_loaded,
+                    d,
+                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                    ds41::SWIGLU_LIMIT,
+                    s,
+                )
+            },
+            "moe_staged_prepare_and_hbm",
+        )?;
+        // Flush pushbuffer immediately so GPU executes HBM MoE + aux shared expert while CPU wakes!
+        let _ = stream.is_idle();
+        prefill.ev_routes_ready.sync()?;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+
+        let cold_meta = prefill.d_cold_meta_uva.as_slice();
+        let n_uva = idx_usize(cold_meta[0].max(0)).min(ds41::N_ROUTED_EXPERTS);
+
+        // Publish up to 8 cold expert misses for Pillar 2 inter-step LFU/LRU hot-expert swapping.
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "contiguous 8-entry write into this rank's layer-indexed UVA miss table"
+        )]
+        // SAFETY: `d_layer_uva_miss` has `NUM_HIDDEN_LAYERS * 8` i32 entries; single-threaded per rank.
+        unsafe {
+            let miss_p = self.scratch.d_layer_uva_miss.as_ptr().cast_mut().add(lid * 8);
+            for j in 0..8 {
+                let e_id = if j < n_uva { cold_meta[1 + j] } else { -1 };
+                miss_p.add(j).write(e_id);
+            }
+        }
+
+        let cold_la = prefill.cold_lookahead.as_ref();
+
+        // Step A: Consume any Layer `lid` cold experts already prefetched in ping-pong bank `lid & 1`!
+        let mut hit_u: Vec<usize> = Vec::new();
+        let mut rem_u: Vec<usize> = Vec::with_capacity(n_uva);
+        if let Some(la) = cold_la
+            && la.lookahead_per_bank > 0
+        {
+            let la_bank = lid & 1;
+            let (la_match, la_count, la_ids, la_dma_armed) = {
+                let mut banks = la.banks.lock();
+                if lid == 0 {
+                    // Fresh step at Layer 0: clear any stale lookahead metadata from a prior step.
+                    if banks[0].layer_id != 0 {
+                        banks[0].layer_id = usize::MAX;
+                        banks[0].count = 0;
+                        banks[0].dma_armed = false;
+                    }
+                    if banks[1].layer_id != 1 {
+                        banks[1].layer_id = usize::MAX;
+                        banks[1].count = 0;
+                        banks[1].dma_armed = false;
+                    }
+                }
+                let st = &mut banks[la_bank];
+                let matched = st.layer_id == lid && st.count > 0;
+                let info = (matched, st.count, st.expert_ids, st.dma_armed);
+                // Consume this bank's prediction regardless of hit/miss so it never aliases a later step.
+                st.layer_id = usize::MAX;
+                st.count = 0;
+                st.dma_armed = false;
+                info
+            };
+
+            if la_match && n_uva > 0 {
+                for u in 0..n_uva {
+                    let e_cold = cold_meta[1 + u];
+                    if la_ids[..la_count].contains(&e_cold) {
+                        hit_u.push(u);
+                    } else {
+                        rem_u.push(u);
+                    }
+                }
+                if !hit_u.is_empty() {
+                    if la_dma_armed {
+                        la.ev_lookahead_dma_done[la_bank].wait_on(stream)?;
+                    }
+                    let mut se_la = [-1i32; 16];
+                    for (j, &eid) in la_ids[..la_count].iter().enumerate() {
+                        se_la[j] = eid;
+                    }
+                    let la_slot_off = la.lookahead_base_slot + la_bank * la.lookahead_per_bank;
+                    // SAFETY: `la_slot_off + la.lookahead_per_bank <= raw_stage_slots` stays strictly inside `stage_slab`.
+                    let la_bank_base = unsafe { stage_slab.as_ptr().add(la_slot_off * super::EXP_STRIDE) };
+                    for (u_first, u_last) in group_contiguous_u_runs(&hit_u) {
+                        let t_start = cold_meta[1 + ds41::N_ROUTED_EXPERTS + u_first];
+                        let t_end = cold_meta[1 + 2 * ds41::N_ROUTED_EXPERTS + u_last];
+                        check_cuda(
+                            // SAFETY: live device buffers; `la_bank_base` holds prefetched experts `se_la[..la_count]`.
+                            unsafe {
+                                ffi::ds_moe_dp_staged_cold_range(
+                                    layer.expert_ptr_table.as_ptr(),
+                                    la_bank_base,
+                                    se_la.as_ptr(),
+                                    count_i32(la_count),
+                                    moe_weights,
+                                    moe_act,
+                                    sub_out_f32,
+                                    t_start,
+                                    t_end,
+                                    count_i32(b),
+                                    count_i32(topk),
+                                    n_loaded,
+                                    d,
+                                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                    ds41::SWIGLU_LIMIT,
+                                    s,
+                                )
+                            },
+                            "moe_cold_lookahead_hit_range",
+                        )?;
+                    }
+                    la.ev_lookahead_comp_done[la_bank].record(stream)?;
+                    la.banks.lock()[la_bank].comp_armed = true;
+                }
+            } else {
+                rem_u.extend(0..n_uva);
+            }
+        } else {
+            rem_u.extend(0..n_uva);
+        }
+
+        // Step B: Zen 5 AVX-512 CPU-GPU `q*` Co-Execution split for remaining cold experts
+        // when `n_rem >= 2`, `b <= MAX_CPU_SPLIT_B`, `!a_bf16_opt.is_null()`, and `SAGE_COLD_CPU_SPLIT` is ON.
+        let mut cpu_cands: Vec<CpuColdCandidate> = Vec::new();
+        let mut gpu_u: Vec<usize> = Vec::with_capacity(rem_u.len());
+        let mut bounce_guard: Option<parking_lot::MutexGuard<'_, super::ColdCpuBounceBufs>> = None;
+
+        let can_cpu_split = rem_u.len() >= 2
+            && b > 0
+            && b <= super::MAX_CPU_SPLIT_B
+            && !a_bf16_opt.is_null()
+            && layer.n_routed_experts == ds41::N_ROUTED_EXPERTS
+            && ds41::HIDDEN_SIZE == super::cpu_mxfp4::HIDDEN_DIM
+            && ds41::MOE_INTERMEDIATE_SIZE == super::cpu_mxfp4::MOE_INTER_DIM
+            && super::cold_cpu_split_enabled(self.ep_size);
+
+        let (t_cpu_us, t_dma_us) = super::cold_cpu_split_timings_us(self.ep_size);
+        let target_n_cpu = if can_cpu_split {
+            super::cpu_mxfp4::choose_cpu_split_k(rem_u.len(), t_cpu_us, t_dma_us)
+        } else {
+            0
+        };
+
+        if target_n_cpu > 0
+            && let Some(la) = cold_la
+            && la.cpu_executor.is_some()
+        {
+            let mut guard = la.cpu_bounce.lock();
+            // `ev_routes_ready.sync()` already guaranteed `a_bf16_opt`, `moe_indices`, and `moe_weights`
+            // are finalized in GDDR7 and any prior layer's `ds_add_uva_f32_inplace` finished reading `cpu_out_uva`.
+            check_cuda(
+                // SAFETY: `a_bf16_opt` holds `[b, HIDDEN_SIZE]` BF16 and `h_norm_uva` is sized for `MAX_CPU_SPLIT_B`.
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2h(
+                        guard.h_norm_uva.as_mut_ptr().cast(),
+                        a_bf16_opt.cast(),
+                        b * ds41::HIDDEN_SIZE * std::mem::size_of::<u16>(),
+                        swap_s,
+                    )
+                },
+                "moe_cold_cpu_d2h_h_norm",
+            )?;
+            check_cuda(
+                // SAFETY: `moe_indices` holds `[b, topk]` i32 and `indices_uva` is sized for `MAX_CPU_SPLIT_B * 8`.
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2h(
+                        guard.indices_uva.as_mut_ptr().cast(),
+                        moe_indices.cast(),
+                        b * topk * std::mem::size_of::<i32>(),
+                        swap_s,
+                    )
+                },
+                "moe_cold_cpu_d2h_indices",
+            )?;
+            check_cuda(
+                // SAFETY: `moe_weights` holds `[b, topk]` f32 and `weights_uva` is sized for `MAX_CPU_SPLIT_B * 8`.
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2h(
+                        guard.weights_uva.as_mut_ptr().cast(),
+                        moe_weights.cast(),
+                        b * topk * std::mem::size_of::<f32>(),
+                        swap_s,
+                    )
+                },
+                "moe_cold_cpu_d2h_weights",
+            )?;
+            la.ev_cpu_inputs_ready.record(&self.swap_stream)?;
+            let _ = self.swap_stream.is_idle();
+            la.ev_cpu_inputs_ready.sync()?;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+
+            let idx_host = &guard.indices_uva.as_slice()[..b * topk];
+            let wt_host = &guard.weights_uva.as_slice()[..b * topk];
+
+            let mut backed_cands: Vec<CpuColdCandidate> = Vec::with_capacity(rem_u.len());
+            for &u in &rem_u {
+                let e_cold = cold_meta[1 + u];
+                let backed_slot = if e_cold >= 0
+                    && idx_usize(e_cold) < layer.uva_backing_slot.len()
+                    && layer.uva_backing_slot[idx_usize(e_cold)] >= 0
+                {
+                    Some(layer.uva_backing_slot[idx_usize(e_cold)])
+                } else {
+                    None
+                };
+                if let Some(uva_slot) = backed_slot {
+                    let mut tok_idxs = Vec::new();
+                    let mut tok_wts = Vec::new();
+                    for tok in 0..b {
+                        let base = tok * topk;
+                        for k in 0..topk {
+                            if idx_host[base + k] == e_cold {
+                                tok_idxs.push(tok);
+                                tok_wts.push(wt_host[base + k]);
+                            }
+                        }
+                    }
+                    if tok_idxs.is_empty() {
+                        gpu_u.push(u);
+                    } else {
+                        backed_cands.push(CpuColdCandidate {
+                            u,
+                            uva_slot,
+                            tok_idxs,
+                            tok_wts,
+                        });
+                    }
+                } else {
+                    gpu_u.push(u);
+                }
+            }
+
+            // Prefer lower-token-count cold experts (`B_e = 1..2`, pure memory-bandwidth bound) on
+            // Zen 5 DDR5 + AVX-512, keeping higher-`B_e` experts on GPU CE-DMA + SM120 Tensor Cores!
+            backed_cands.sort_by_key(|c| (c.tok_idxs.len(), c.u));
+            let take_cpu = target_n_cpu.min(backed_cands.len());
+            let gpu_tail = backed_cands.split_off(take_cpu);
+            cpu_cands = backed_cands;
+            for c in gpu_tail {
+                gpu_u.push(c.u);
+            }
+            gpu_u.sort_unstable();
+            if !cpu_cands.is_empty() {
+                bounce_guard = Some(guard);
+            }
+        } else {
+            gpu_u = rem_u;
+        }
+
+        let uva_bytes = uva_slab.as_slice();
+        let (cpu_ran, lookahead_launched) = {
+            let mut cpu_job: Option<super::cpu_mxfp4::ColdCpuJob<'_>> = None;
+            if !cpu_cands.is_empty()
+                && let Some(la) = cold_la
+                && let Some(ref cpu_exec) = la.cpu_executor
+                && let Some(ref mut guard) = bounce_guard
+            {
+                let b_ref = &mut **guard;
+                let x_slice = &b_ref.h_norm_uva.as_slice()[..b * ds41::HIDDEN_SIZE];
+                let out_slice = &mut b_ref.cpu_out_uva.as_mut_slice()[..b * ds41::HIDDEN_SIZE];
+                let mut tasks = Vec::with_capacity(cpu_cands.len());
+                for cand in &cpu_cands {
+                    let slot_off = crate::nums::dim_usize(cand.uva_slot) * super::EXP_STRIDE;
+                    let expert = super::cpu_mxfp4::Mxfp4ExpertSlice::from_uva_slab_slot(
+                        &uva_bytes[slot_off..slot_off + super::EXP_STRIDE],
+                    )?;
+                    tasks.push(super::cpu_mxfp4::ColdExpertTask {
+                        expert,
+                        token_indices: &cand.tok_idxs,
+                        token_weights: &cand.tok_wts,
+                    });
+                }
+                cpu_job = Some(cpu_exec.spawn_experts_batch_bf16(
+                    &tasks,
+                    x_slice,
+                    ds41::HIDDEN_SIZE,
+                    ds41::SWIGLU_LIMIT,
+                    out_slice,
+                    true,
+                )?);
+            }
+
+            // GPU Copy-Engine staged cold loop for `gpu_u` (runs in parallel with `cpu_job`!).
+            if !gpu_u.is_empty() {
+                let total_slots = prefill.cold_stage_banks * prefill.cold_stage_per_bank;
+                let max_ev = prefill.ev_stage_dma_done.len();
+                let (num_banks, bank_slots) = if total_slots >= 8 && max_ev >= 4 {
+                    let nb = (total_slots / 4).clamp(2, max_ev);
+                    (nb, total_slots / nb)
+                } else {
+                    (prefill.cold_stage_banks.max(1), prefill.cold_stage_per_bank.max(1))
+                };
+                let n_gpu = gpu_u.len();
+                let chunk_max = if n_gpu <= 4 {
+                    1
+                } else if n_gpu <= 12 {
+                    2
+                } else {
+                    4
+                }
+                .min(bank_slots)
+                .min(16)
+                .max(1);
+
+                let mut g_idx = 0usize;
+                while g_idx < n_gpu {
+                    let g_end = (g_idx + chunk_max).min(n_gpu);
+                    let batch_u = &gpu_u[g_idx..g_end];
+                    let b_len = batch_u.len();
+                    let mut se = [-1i32; 16];
+                    let mut uva_slots = [-1i16; 16];
+                    let mut all_backed = true;
+                    for (j, &u) in batch_u.iter().enumerate() {
+                        let e_cold = cold_meta[1 + u];
+                        se[j] = e_cold;
+                        if e_cold >= 0
+                            && idx_usize(e_cold) < layer.uva_backing_slot.len()
+                            && layer.uva_backing_slot[idx_usize(e_cold)] >= 0
+                        {
+                            uva_slots[j] = layer.uva_backing_slot[idx_usize(e_cold)];
+                        } else {
+                            all_backed = false;
+                        }
+                    }
+
+                    let runs = group_contiguous_u_runs(batch_u);
+                    if all_backed && num_banks >= 2 && bank_slots >= b_len {
+                        let cursor = prefill
+                            .stage_bank_cursor
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let bank = cursor % num_banks;
+                        if prefill.stage_bank_used[bank].load(std::sync::atomic::Ordering::Relaxed) {
+                            prefill.ev_stage_comp_done[bank].wait_on(&self.swap_stream)?;
+                        }
+                        // SAFETY: `bank * bank_slots + b_len <= total_slots <= lookahead_base_slot`
+                        // stays strictly inside the normal prefix of `stage_slab`.
+                        let bank_base = unsafe {
+                            stage_slab.as_ptr().add(bank * bank_slots * super::EXP_STRIDE)
+                        };
+                        for (j, &uva_slot) in uva_slots[..b_len].iter().enumerate() {
+                            // SAFETY: disjoint expert slot inside `bank`.
+                            let dst_p = unsafe { bank_base.cast_mut().add(j * super::EXP_STRIDE) };
+                            // SAFETY: live host UVA backing slot inside `uva_slab`.
+                            let src_p = unsafe {
+                                uva_slab
+                                    .as_ptr()
+                                    .add(crate::nums::dim_usize(uva_slot) * super::EXP_STRIDE)
+                            };
+                            check_cuda(
+                                // SAFETY: non-overlapping live device and pinned UVA buffers of `EXP_STRIDE` bytes.
+                                unsafe {
+                                    ffi::ds_cuda_memcpy_h2d(
+                                        dst_p.cast(),
+                                        src_p.cast(),
+                                        super::EXP_STRIDE,
+                                        swap_s,
+                                    )
+                                },
+                                "moe_cold_stage_h2d",
+                            )?;
+                        }
+                        prefill.ev_stage_dma_done[bank].record(&self.swap_stream)?;
+                        prefill.ev_stage_dma_done[bank].wait_on(stream)?;
+                        for (u_first, u_last) in runs {
+                            let t_start = cold_meta[1 + ds41::N_ROUTED_EXPERTS + u_first];
+                            let t_end = cold_meta[1 + 2 * ds41::N_ROUTED_EXPERTS + u_last];
+                            check_cuda(
+                                // SAFETY: live device buffers; `bank_base` holds staged experts `se[..b_len]`.
+                                unsafe {
+                                    ffi::ds_moe_dp_staged_cold_range(
+                                        layer.expert_ptr_table.as_ptr(),
+                                        bank_base,
+                                        se.as_ptr(),
+                                        count_i32(b_len),
+                                        moe_weights,
+                                        moe_act,
+                                        sub_out_f32,
+                                        t_start,
+                                        t_end,
+                                        count_i32(b),
+                                        count_i32(topk),
+                                        n_loaded,
+                                        d,
+                                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                        ds41::SWIGLU_LIMIT,
+                                        s,
+                                    )
+                                },
+                                "moe_cold_staged_range",
+                            )?;
+                        }
+                        prefill.ev_stage_comp_done[bank].record(stream)?;
+                        prefill.stage_bank_used[bank].store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        for (u_first, u_last) in runs {
+                            let t_start = cold_meta[1 + ds41::N_ROUTED_EXPERTS + u_first];
+                            let t_end = cold_meta[1 + 2 * ds41::N_ROUTED_EXPERTS + u_last];
+                            check_cuda(
+                                // SAFETY: direct UVA fallback over live device buffers for `[t_start, t_end)`.
+                                unsafe {
+                                    ffi::ds_moe_dp_staged_cold_range(
+                                        layer.expert_ptr_table.as_ptr(),
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        0,
+                                        moe_weights,
+                                        moe_act,
+                                        sub_out_f32,
+                                        t_start,
+                                        t_end,
+                                        count_i32(b),
+                                        count_i32(topk),
+                                        n_loaded,
+                                        d,
+                                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                        ds41::SWIGLU_LIMIT,
+                                        s,
+                                    )
+                                },
+                                "moe_cold_direct_fallback",
+                            )?;
+                        }
+                    }
+                    g_idx = g_end;
+                }
+            }
+
+            // Step C-1: Launch Layer `lid + 1` Router Lookahead GEMM + cold top-k selector on `stream`
+            // using live `a_bf16_opt` as the residual proxy (`h_l ~= h_{l+1}`) into dedicated 24 KiB
+            // `la.d_lookahead_logits` (NEVER clobbering Layer `lid`'s live `gate_logits`!).
+            let mut la_launched = false;
+            if let Some(la) = cold_la
+                && la.lookahead_per_bank > 0
+                && lid + 1 < self.layers.len()
+                && b > 0
+                && b <= super::MAX_CPU_SPLIT_B
+                && !a_bf16_opt.is_null()
+                && super::cold_lookahead_enabled(self.ep_size)
+            {
+                let next_layer = &self.layers[lid + 1];
+                if next_layer.uva_expert_slab.is_some()
+                    && next_layer.n_routed_experts == ds41::N_ROUTED_EXPERTS
+                {
+                    check_cuda(
+                        // SAFETY: `a_bf16_opt` holds `[b, 5120]` BF16, `next_layer.gate_weight` is `[384, 5120]`,
+                        // and `la.d_lookahead_logits` is dedicated `[MAX_CPU_SPLIT_B, 384]` F32.
+                        unsafe {
+                            if b <= 8 {
+                                ffi::ds_bf16_gate_coop_f32(
+                                    a_bf16_opt,
+                                    next_layer.gate_weight.as_ptr(),
+                                    la.d_lookahead_logits.as_ptr().cast_mut(),
+                                    count_i32(b),
+                                    count_i32(ds41::N_ROUTED_EXPERTS),
+                                    d,
+                                    s,
+                                )
+                            } else {
+                                ffi::ds_cublaslt_bf16_gemm_f32(
+                                    a_bf16_opt,
+                                    next_layer.gate_weight.as_ptr(),
+                                    la.d_lookahead_logits.as_ptr().cast_mut(),
+                                    count_i32(b),
+                                    count_i32(ds41::N_ROUTED_EXPERTS),
+                                    d,
+                                    s,
+                                )
+                            }
+                        },
+                        "moe_lookahead_gate_proj",
+                    )?;
+                    check_cuda(
+                        // SAFETY: live device/UVA buffers sized for `b <= MAX_CPU_SPLIT_B` and `max_k <= 8`.
+                        unsafe {
+                            ffi::ds_moe_lookahead_select_cold_topk(
+                                la.d_lookahead_logits.as_ptr(),
+                                next_layer.gate_bias.as_ptr(),
+                                next_layer.expert_hbm_mask.as_ptr(),
+                                next_layer.expert_ptr_table.as_ptr(),
+                                la.d_lookahead_meta_uva.as_ptr().cast_mut(),
+                                count_i32(b),
+                                count_i32(la.lookahead_per_bank),
+                                s,
+                            )
+                        },
+                        "moe_lookahead_select_cold_topk",
+                    )?;
+                    la.ev_lookahead_ready.record(stream)?;
+                    la_launched = true;
+                }
+            }
+
+            // Wait for Zen 5 AVX-512 `cpu_job` to complete before releasing borrows on `bounce_guard`.
+            let did_cpu = if let Some(job) = cpu_job {
+                job.wait();
+                true
+            } else {
+                false
+            };
+            (did_cpu, la_launched)
+        };
+
+        // Step B-join: Accumulate Zen 5 AVX-512 CPU expert partials directly into GPU `sub_out_f32`!
+        if cpu_ran {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            let cpu_out_ptr = bounce_guard
+                .as_ref()
+                .expect("bounce_guard held while cpu_ran is true")
+                .cpu_out_uva
+                .as_ptr();
+            check_cuda(
+                // SAFETY: `cpu_job.wait()` + Release fence guarantees `cpu_out_uva` is finalized,
+                // and `sub_out_f32` is live on `stream` with `b * HIDDEN_SIZE` elements.
+                unsafe {
+                    ffi::ds_add_uva_f32_inplace(
+                        sub_out_f32,
+                        cpu_out_ptr,
+                        count_i32(b * ds41::HIDDEN_SIZE),
+                        s,
+                    )
+                },
+                "moe_cold_add_cpu_uva_f32",
+            )?;
+        }
+        drop(bounce_guard);
+
+        // Step C-2: Read Layer `lid + 1` lookahead predictions and enqueue async Copy-Engine H2D DMA
+        // on `swap_stream` into ping-pong bank `(lid + 1) & 1`, overlapping behind Layer `lid + 1` Attn!
+        if lookahead_launched
+            && let Some(la) = cold_la
+            && let Some(next_uva_slab) = self.layers[lid + 1].uva_expert_slab.as_ref()
+        {
+            let _ = stream.is_idle();
+            la.ev_lookahead_ready.sync()?;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+
+            let next_lid = lid + 1;
+            let next_layer = &self.layers[next_lid];
+            let next_bank = next_lid & 1;
+            let meta = la.d_lookahead_meta_uva.as_slice();
+            let n_pred = idx_usize(meta[0].max(0)).min(la.lookahead_per_bank).min(super::COLD_LOOKAHEAD_K);
+
+            let mut pred_ids = [-1i32; super::COLD_LOOKAHEAD_K];
+            let mut pred_uva_slots = [-1i16; super::COLD_LOOKAHEAD_K];
+            let mut staged_cnt = 0usize;
+            for j in 0..n_pred {
+                let e_pred = meta[1 + j];
+                if e_pred >= 0
+                    && idx_usize(e_pred) < next_layer.uva_backing_slot.len()
+                    && next_layer.uva_backing_slot[idx_usize(e_pred)] >= 0
+                    && !pred_ids[..staged_cnt].contains(&e_pred)
+                {
+                    pred_ids[staged_cnt] = e_pred;
+                    pred_uva_slots[staged_cnt] = next_layer.uva_backing_slot[idx_usize(e_pred)];
+                    staged_cnt += 1;
+                }
+            }
+
+            if staged_cnt > 0 {
+                let comp_armed = la.banks.lock()[next_bank].comp_armed;
+                if comp_armed {
+                    la.ev_lookahead_comp_done[next_bank].wait_on(&self.swap_stream)?;
+                }
+                let la_slot_off = la.lookahead_base_slot + next_bank * la.lookahead_per_bank;
+                // SAFETY: `la_slot_off + staged_cnt <= raw_stage_slots` stays strictly inside `stage_slab`.
+                let dst_bank_base = unsafe { stage_slab.as_ptr().add(la_slot_off * super::EXP_STRIDE) };
+                for (j, &uva_slot) in pred_uva_slots[..staged_cnt].iter().enumerate() {
+                    // SAFETY: disjoint expert slot inside lookahead bank `next_bank`.
+                    let dst_p = unsafe { dst_bank_base.cast_mut().add(j * super::EXP_STRIDE) };
+                    // SAFETY: live host UVA backing slot inside `next_uva_slab`.
+                    let src_p = unsafe {
+                        next_uva_slab
+                            .as_ptr()
+                            .add(crate::nums::dim_usize(uva_slot) * super::EXP_STRIDE)
+                    };
+                    check_cuda(
+                        // SAFETY: non-overlapping live device and pinned UVA buffers of `EXP_STRIDE` bytes.
+                        unsafe {
+                            ffi::ds_cuda_memcpy_h2d(
+                                dst_p.cast(),
+                                src_p.cast(),
+                                super::EXP_STRIDE,
+                                swap_s,
+                            )
+                        },
+                        "moe_lookahead_stage_h2d",
+                    )?;
+                }
+                la.ev_lookahead_dma_done[next_bank].record(&self.swap_stream)?;
+                let mut banks = la.banks.lock();
+                banks[next_bank] = super::LookaheadBankState {
+                    layer_id: next_lid,
+                    count: staged_cnt,
+                    expert_ids: pred_ids,
+                    dma_armed: true,
+                    comp_armed: false,
+                };
+            } else {
+                let mut banks = la.banks.lock();
+                banks[next_bank].layer_id = usize::MAX;
+                banks[next_bank].count = 0;
+                banks[next_bank].dma_armed = false;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Wave 23B: Zero-AG, 1-shot-AR MoE stage for single-owner `TP=N` mode (`1 <= b_global <= 8`).
+    /// `self.scratch.h_norm` is already bit-identical on all ranks and `act_fp8_aux/act_sf_aux` is
+    /// pre-quantized by `tp_hc_post_attn_pre_ffn_norm` (`out_extra=4`) when `b_global >= 2`!
+    fn record_layer_moe_single_owner_tp(
+        &self,
+        lid: usize,
+        b_global: usize,
+        stream: &CudaStream,
+        aux_stream: &CudaStream,
+    ) -> Result<()> {
+        let dp = self
+            .dp_scratch
+            .as_ref()
+            .context("dp_scratch not allocated for DP-Attention")?;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let s = stream.raw();
+        let aux = aux_stream.raw();
+        let layer = &self.layers[lid];
+        let n_loaded = count_i32(layer.n_routed_experts);
+        let shared_inter = count_i32(layer.shared_w2.k);
+
+        // `ev_fork_ffn` was already waited on `aux_stream` in `record_layer_attn_single_owner_tp`!
+        // Enqueue sliced shared expert on `aux_stream` immediately behind `hc_ffn_mixes_aux`.
+        check_cuda(
+            // SAFETY: `act_fp8_aux/sf_aux` prequantized by `out_extra=4` for `b_global >= 2`.
+            unsafe {
+                if b_global == 1 {
+                    ffi::ds_fp8_block32_gemm_bf16(
+                        self.scratch.h_norm.as_ptr(),
+                        layer.shared_w13.weight.as_ptr(),
+                        layer.shared_w13.scale.as_ptr(),
+                        dp.ffn_gate.as_ptr().cast_mut(),
+                        1,
+                        count_i32(layer.shared_w13.n),
+                        count_i32(layer.shared_w13.k),
+                        aux,
+                    )
+                } else {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                        layer.shared_w13.weight.as_ptr(),
+                        layer.shared_w13.scale_swizzled.as_ptr(),
+                        dp.ffn_gate.as_ptr().cast_mut(),
+                        count_i32(b_global),
+                        count_i32(layer.shared_w13.n),
+                        count_i32(layer.shared_w13.k),
+                        aux,
+                    )
+                }
+            },
+            "tp_shared_w13_aux",
+        )?;
+        check_cuda(
+            // SAFETY: live device buffers on `aux_stream`.
+            unsafe {
+                if b_global == 1 {
+                    ffi::ds_swiglu_stacked_bf16(
+                        dp.ffn_gate.as_ptr(),
+                        dp.ffn_act.as_ptr().cast_mut(),
+                        1,
+                        shared_inter,
+                        ds41::SWIGLU_LIMIT,
+                        aux,
+                    )
+                } else {
+                    ffi::ds_swiglu_stacked_mxfp8_aux(
+                        dp.ffn_gate.as_ptr(),
+                        count_i32(b_global),
+                        shared_inter,
+                        ds41::SWIGLU_LIMIT,
+                        aux,
+                    )
+                }
+            },
+            "tp_shared_swiglu_aux",
+        )?;
+        check_cuda(
+            // SAFETY: live device buffers on `aux_stream`.
+            unsafe {
+                if b_global == 1 {
+                    ffi::ds_fp8_block32_gemm_bf16(
+                        dp.ffn_act.as_ptr(),
+                        layer.shared_w2.weight.as_ptr(),
+                        layer.shared_w2.scale.as_ptr(),
+                        dp.sub_out.as_ptr().cast_mut(),
+                        1,
+                        count_i32(layer.shared_w2.n),
+                        count_i32(layer.shared_w2.k),
+                        aux,
+                    )
+                } else {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                        layer.shared_w2.weight.as_ptr(),
+                        layer.shared_w2.scale_swizzled.as_ptr(),
+                        dp.sub_out.as_ptr().cast_mut(),
+                        count_i32(b_global),
+                        count_i32(layer.shared_w2.n),
+                        count_i32(layer.shared_w2.k),
+                        aux,
+                    )
+                }
+            },
+            "tp_shared_w2_aux",
+        )?;
+        self.ev_join_ffn.record(aux_stream)?;
+
+        // Main stream: router + Swap-AB PDL MoE reading local replicated `self.scratch.h_norm` directly!
+        check_cuda(
+            // SAFETY: `self.scratch.h_norm` is bit-identical across all ranks.
+            unsafe {
+                ffi::ds_bf16_gate_coop_f32(
+                    self.scratch.h_norm.as_ptr(),
+                    layer.gate_weight.as_ptr(),
+                    dp.gate_logits.as_ptr().cast_mut(),
+                    count_i32(b_global),
+                    count_i32(ds41::N_ROUTED_EXPERTS),
+                    d,
+                    s,
+                )
+            },
+            "tp_moe_gate_proj",
+        )?;
+        check_cuda(
+            // SAFETY: live device buffers sized for `b_global <= 8`.
+            unsafe {
+                ffi::ds_moe_gate_topk(
+                    dp.gate_logits.as_ptr(),
+                    layer.gate_bias.as_ptr(),
+                    dp.moe_weights.as_ptr().cast_mut(),
+                    dp.moe_indices.as_ptr().cast_mut(),
+                    count_i32(b_global),
+                    count_i32(ds41::N_ROUTED_EXPERTS),
+                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                    ds41::ROUTED_SCALING_FACTOR,
+                    s,
+                )
+            },
+            "tp_moe_gate_topk",
+        )?;
+        check_cuda(
+            // SAFETY: live device buffers; PDL + fused `sub_out_f32` zeroing active for `m in 2..=8`.
+            unsafe {
+                ffi::ds_moe_grouped_mxfp4_forward(
+                    self.scratch.h_norm.as_ptr(),
+                    layer.expert_ptr_table.as_ptr(),
+                    dp.moe_indices.as_ptr(),
+                    dp.moe_weights.as_ptr(),
+                    dp.moe_act.as_ptr().cast_mut(),
+                    dp.sub_out_f32.as_ptr().cast_mut(),
+                    self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
+                    self.scratch.moe_group_ws.as_ptr().cast_mut(),
+                    std::ptr::null_mut(),
+                    count_i32(b_global),
+                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                    n_loaded,
+                    d,
+                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                    ds41::SWIGLU_LIMIT,
+                    s,
+                )
+            },
+            "tp_moe_routed_mxfp4",
+        )?;
+
+        // Wait for `hc_ffn_mixes_aux + shared_w13 + swiglu + shared_w2`, then 1-shot BF16 AllReduce!
+        self.ev_join_ffn.wait_on(stream)?;
+        check_cuda(
+            // SAFETY: deterministic rank-order 1-shot (b<=6) / Ring (b=7,8) AR -> bit-identical `scratch.sub_out`!
+            unsafe {
+                ffi::ds_p2p_allreduce_add_f32_to_bf16(
+                    count_i32(self.ep_rank),
+                    dp.sub_out.as_ptr(),
+                    dp.sub_out_f32.as_ptr(),
+                    self.scratch.sub_out.as_ptr().cast_mut(),
+                    count_i32(b_global * ds41::HIDDEN_SIZE),
+                    s,
+                )
+            },
+            "tp_moe_p2p_allreduce",
+        )?;
+        Ok(())
+    }
+
+    /// Records a full 40-layer DP-Attention + EP=N step (100% CUDA-Graph capturable!).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the exact per-step DP-Attention dimensions for graph capture"
+    )]
+    pub(super) fn record_dp_full_step(
+        &self,
+        local_b: usize,
+        b_global: usize,
+        engram_row_off: usize,
+        rank_counts: &[i32; 16],
+        lm_head_mode: LmHeadMode,
+        skip_lm_head: bool,
+        encoder_only: bool,
+        ctx_bucket: u8,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dp = self
+            .dp_scratch
+            .as_ref()
+            .context("dp_scratch not allocated for DP-Attention")?;
+        let eff_max_ctx = dp_eff_max_ctx(ctx_bucket, self.scratch.max_seq_len);
+        let n_layers = self.layers.len();
+        let active_layers = if encoder_only {
+            super::ENC_SWA_LAYERS.min(n_layers)
+        } else {
+            n_layers
+        };
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let s = stream.raw();
+
+        let has_cold_uva = self.loaded_uva_experts > 0;
+        if dp_use_dbo(
+            b_global,
+            rank_counts,
+            self.ep_size,
+            skip_lm_head,
+            encoder_only,
+            has_cold_uva,
+        ) {
+            return self.record_dp_full_step_dbo(
+                local_b,
+                b_global,
+                engram_row_off,
+                rank_counts,
+                lm_head_mode,
+                skip_lm_head,
+                encoder_only,
+                ctx_bucket,
+                stream,
+            );
+        }
+
+        let use_gc_dec = dp_use_gc_decode(
+            b_global,
+            self.ep_size,
+            skip_lm_head,
+            encoder_only,
+            has_cold_uva,
+        );
+        let aux_st = if use_gc_dec {
+            &self.gc_aux_stream
+        } else {
+            &self.aux_stream
+        };
+        let comm_st = if use_gc_dec {
+            &self.gc_comm_stream
+        } else {
+            &self.swap_stream
+        };
+
+        let use_attn_ag = dp_use_attn_ag_overlap(
+            b_global,
+            rank_counts,
+            self.ep_size,
+            skip_lm_head,
+            encoder_only,
+            has_cold_uva,
+        );
+
+        let single_owner_tp = dp_single_owner_tp_rank(
+            b_global,
+            rank_counts,
+            self.ep_size,
+            self.scratch.max_batch,
+            encoder_only,
+            has_cold_uva,
+        );
+
+        let mut dspark_seed_inflight = false;
+        let allow_dspark_seed = skip_lm_head || (local_b <= 1024 && b_global <= 2048);
+        let engram_raw_cap_rows = engram_use_raw_mxfp8(b_global).then_some(b_global);
+        if let Some(owner_rank) = single_owner_tp {
+            // Wave 23B: `C=1` Single-Owner `TP=N` Replicated-Weight Attention + Replicated `h_hc`
+            // + 1-Shot Direct P2P AllReduce (ZERO MoE AG, ZERO Final Norm AG, 100% CUDA-Graph safe!).
+            let is_owner = self.ep_rank == owner_rank;
+            for lid in 0..active_layers {
+                self.record_layer_attn_single_owner_tp(
+                    lid,
+                    b_global,
+                    owner_rank,
+                    allow_dspark_seed,
+                    eff_max_ctx,
+                    stream,
+                    aux_st,
+                )?;
+                self.record_layer_moe_single_owner_tp(lid, b_global, stream, aux_st)?;
+                let is_last = lid + 1 == active_layers;
+                let norm_dst = if is_last {
+                    Some(dp.h_norm_global.as_ptr().cast_mut())
+                } else {
+                    None
+                };
+                dspark_seed_inflight |= self.record_layer_post_moe_local_dp_slice_out(
+                    lid,
+                    0,
+                    b_global,
+                    true,
+                    is_owner && allow_dspark_seed,
+                    norm_dst,
+                    stream,
+                    aux_st,
+                )?;
+            }
+        } else if use_attn_ag {
+            // Wave 21A / 23A: 2-Half Full-Attention Overlap (`AG_0 || Attn_H1`) with 1.0x full-batch
+            // MoE reads + 4-slice W2/Q8-RS overlap — 100% CUDA-Graph safe!
+            const PACKED_ROW_BYTES: usize =
+                ds41::HIDDEN_SIZE + (ds41::HIDDEN_SIZE >> 5) + ds41::NUM_EXPERTS_PER_TOK * 8;
+            let (off0, rc0, off1, rc1) =
+                dp_split_attn_ag_counts(rank_counts, self.ep_size, encoder_only);
+            let h0 = idx_usize(rc0[self.ep_rank]);
+            let h1 = idx_usize(rc1[self.ep_rank]);
+            let my_off0 = idx_usize(off0[self.ep_rank]);
+            let my_off1 = idx_usize(off1[self.ep_rank]);
+            let ag_buf = dp.h_norm_global.as_ptr().cast::<u8>().cast_mut();
+
+            let mut skipped_last_post_moe = false;
+            for lid in 0..active_layers {
+                if lid > 0 && h0 > 0 {
+                    let _ = self.record_layer_post_moe_local_dp_slice(
+                        lid - 1,
+                        0,
+                        h0,
+                        true,
+                        false,
+                        stream,
+                    )?;
+                }
+                if encoder_only
+                    && lid + 1 == active_layers
+                    && lid > 0
+                    && self.layers[lid].engram.is_none()
+                {
+                    // Wave 27A: Final YOCO encoder layer (L20) — write `window_kv[20]` and
+                    // `paged_kv[3]` for both halves, then skip dead `wq_b`, Indexer score/topk,
+                    // Sparse MLA, `wo_a/wo_b`, P2P AG, Layer 20 MoE + Shared FFN, P2P RS, and `hc_post_ffn`!
+                    if h0 > 0 {
+                        self.record_layer_attn_kv_only_slice(lid, 0, h0, stream, aux_st)?;
+                    }
+                    if h1 > 0 {
+                        let _ = self.record_layer_post_moe_local_dp_slice(
+                            lid - 1,
+                            h0,
+                            h1,
+                            true,
+                            false,
+                            stream,
+                        )?;
+                        self.record_layer_attn_kv_only_slice(lid, h0, h1, stream, aux_st)?;
+                    }
+                    skipped_last_post_moe = true;
+                    break;
+                }
+                if h0 > 0 {
+                    let _ = self.record_layer_attn_inner_slice(
+                        lid,
+                        0,
+                        h0,
+                        engram_row_off,
+                        engram_raw_cap_rows,
+                        true,
+                        true,
+                        false,
+                        false,
+                        eff_max_ctx,
+                        stream,
+                        aux_st,
+                        None,
+                    )?;
+                    self.record_dp_gate_pack_slice(lid, 0, h0, my_off0, ag_buf, stream)?;
+                }
+                dp.ev_dbo_pack_a.record(stream)?;
+                dp.ev_dbo_pack_a.wait_on(comm_st)?;
+                check_cuda(
+                    unsafe {
+                        ffi::ds_p2p_allgather_var_bytes_strided(
+                            count_i32(self.ep_rank),
+                            std::ptr::null(),
+                            ag_buf,
+                            off0.as_ptr(),
+                            rc0.as_ptr(),
+                            count_i32(PACKED_ROW_BYTES),
+                            comm_st.raw(),
+                        )
+                    },
+                    "dp_p2p_ag_half0_strided",
+                )?;
+
+                if lid > 0 && h1 > 0 {
+                    let _ = self.record_layer_post_moe_local_dp_slice(
+                        lid - 1,
+                        h0,
+                        h1,
+                        true,
+                        false,
+                        stream,
+                    )?;
+                }
+                if h1 > 0 {
+                    let _ = self.record_layer_attn_inner_slice(
+                        lid,
+                        h0,
+                        h1,
+                        engram_row_off,
+                        engram_raw_cap_rows,
+                        true,
+                        true,
+                        false,
+                        true,
+                        eff_max_ctx,
+                        stream,
+                        aux_st,
+                        None,
+                    )?;
+                    self.record_dp_gate_pack_slice(lid, h0, h1, my_off1, ag_buf, stream)?;
+                }
+                dp.ev_dbo_pack_b.record(stream)?;
+                dp.ev_dbo_pack_b.wait_on(comm_st)?;
+                check_cuda(
+                    unsafe {
+                        ffi::ds_p2p_allgather_var_bytes_strided(
+                            count_i32(self.ep_rank),
+                            std::ptr::null(),
+                            ag_buf,
+                            off1.as_ptr(),
+                            rc1.as_ptr(),
+                            count_i32(PACKED_ROW_BYTES),
+                            comm_st.raw(),
+                        )
+                    },
+                    "dp_p2p_ag_half1_strided",
+                )?;
+                dp.ev_dbo_ag_b.record(comm_st)?;
+                dp.ev_dbo_ag_b.wait_on(stream)?;
+
+                self.record_layer_moe_dp_streams(
+                    lid,
+                    b_global,
+                    rank_counts,
+                    stream,
+                    aux_st,
+                    comm_st,
+                    true,
+                    true,
+                    None,
+                )?;
+            }
+            if !skipped_last_post_moe && local_b > 0 {
+                let _ = self.record_layer_post_moe_local_dp(
+                    active_layers - 1,
+                    local_b,
+                    true,
+                    false,
+                    stream,
+                )?;
+            }
+        } else {
+            for lid in 0..active_layers {
+                if encoder_only
+                    && lid + 1 == active_layers
+                    && lid > 0
+                    && self.layers[lid].engram.is_none()
+                {
+                    // Wave 27A: Final YOCO encoder layer (L20) — write `window_kv[20]` and
+                    // `paged_kv[3]`, then skip dead attention body, P2P AG, MoE, P2P RS, and `hc_post_ffn`!
+                    if local_b > 0 {
+                        self.record_layer_attn_kv_only_slice(lid, 0, local_b, stream, aux_st)?;
+                    }
+                    break;
+                }
+                if local_b > 0 {
+                    let _ = self.record_layer_attn_inner_slice(
+                        lid,
+                        0,
+                        local_b,
+                        engram_row_off,
+                        engram_raw_cap_rows,
+                        true,
+                        true,
+                        allow_dspark_seed,
+                        false,
+                        eff_max_ctx,
+                        stream,
+                        aux_st,
+                        None,
+                    )?;
+                }
+                self.record_layer_moe_dp_streams(
+                    lid,
+                    b_global,
+                    rank_counts,
+                    stream,
+                    aux_st,
+                    comm_st,
+                    use_gc_dec,
+                    false,
+                    None,
+                )?;
+                if local_b > 0 {
+                    dspark_seed_inflight |= self.record_layer_post_moe_local_dp_slice_out(
+                        lid,
+                        0,
+                        local_b,
+                        true,
+                        allow_dspark_seed,
+                        None,
+                        stream,
+                        aux_st,
+                    )?;
+                }
+            }
+        }
+
+        if !skip_lm_head && !encoder_only && self.head_weight.is_some() {
+            if single_owner_tp.is_none() {
+                // Gather Layer-39 final_norm output [b_r, 5120] -> dp.h_norm_global[b_global, 5120]
+                check_cuda(
+                    // SAFETY: live device buffers on `stream`.
+                    unsafe {
+                        ffi::ds_p2p_allgather_var_bf16(
+                            count_i32(self.ep_rank),
+                            self.scratch.h_norm.as_ptr(),
+                            dp.h_norm_global.as_ptr().cast_mut(),
+                            rank_counts.as_ptr(),
+                            d,
+                            s,
+                        )
+                    },
+                    "dp_p2p_allgather_final_norm",
+                )?;
+            }
+            // Certified-exact MXFP8 progressive LM head (`b_global <= 16`) OR chunked BF16 vocab-sharded
+            // LM head (`<= 2048` rows/strip -> cuts `head_weight` reloads 4x at B=4096!).
+            // For `FullLogitsArgmax` (top_p < 1 / masked / reject), LM head runs on-demand per chunk below.
+            self.record_dp_lm_head_select(b_global, lm_head_mode, stream)?;
+        }
+        if dspark_seed_inflight {
+            self.ev_join_ffn.wait_on(stream)?;
+        }
+        Ok(())
+    }
+
+    /// Records the sharded Layer-39 `lm_head` + P2P winner selection on `stream` (100% CUDA-Graph safe!).
+    ///
+    /// - `LmHeadMode::ProgressiveMxfp8Greedy`: certified-exact SM120 MXFP8 coarse GEMM + 4 B/row BAR1
+    ///   P2P global floor reduce + exact BF16 candidate refine + 8 B/row BAR1 P2P winner reduce
+    ///   (supports both greedy `inv_t == 0` and exact Gumbel-Max `inv_t > 0`, `b_global <= 16`).
+    /// - `LmHeadMode::ShardedGreedyArgmax`: chunked BF16 sharded GEMM + 8 B/row P2P sample/argmax.
+    fn record_dp_lm_head_select(
+        &self,
+        b_global: usize,
+        lm_head_mode: LmHeadMode,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dp = self
+            .dp_scratch
+            .as_ref()
+            .context("dp_scratch not allocated for DP lm_head")?;
+        let Some(ref head) = self.head_weight else {
+            return Ok(());
+        };
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let s = stream.raw();
+        if lm_head_mode == LmHeadMode::ProgressiveMxfp8Greedy
+            && b_global <= super::PROGRESSIVE_LM_HEAD_MAX_M
+            && let Some(ref prog) = self.progressive_lm_head
+        {
+            check_cuda(
+                // SAFETY: all device & portable-pinned buffers are owned by `self` and sized for
+                // `b_global <= PROGRESSIVE_LM_HEAD_MAX_M`, `head_local_vocab`, and `HIDDEN_SIZE`.
+                // `ws_x_mxfp8`/`ws_x_sf` are unused (kernel uses cuBLASLt's main prequant buffers).
+                unsafe {
+                    ffi::ds_p2p_progressive_lm_head_select_mxfp8_bf16(
+                        count_i32(self.ep_rank),
+                        count_i32(self.head_vocab_offset),
+                        count_i32(self.head_local_vocab),
+                        count_i32(b_global),
+                        d,
+                        dp.h_norm_global.as_ptr(),
+                        head.as_ptr(),
+                        prog.w_mxfp8.as_ptr(),
+                        prog.w_scale_swizzled.as_ptr(),
+                        prog.w_row_meta.as_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        prog.ws_x_meta.as_ptr().cast_mut(),
+                        prog.ws_coarse_bf16.as_ptr().cast_mut(),
+                        prog.ws_cand_ids.as_ptr().cast_mut(),
+                        prog.ws_cand_count.as_ptr().cast_mut(),
+                        prog.ws_floor_key.as_ptr().cast_mut(),
+                        count_i32(super::PROGRESSIVE_LM_HEAD_MAX_CANDS),
+                        dp.inv_temps.as_ptr(),
+                        dp.rng_seeds.as_ptr(),
+                        dp.out_ids.as_ptr().cast_mut(),
+                        s,
+                    )
+                },
+                "dp_p2p_progressive_lm_head_mxfp8",
+            )?;
+            return Ok(());
+        }
+        if matches!(
+            lm_head_mode,
+            LmHeadMode::ShardedGreedyArgmax | LmHeadMode::ProgressiveMxfp8Greedy
+        ) {
+            let mut row_off = 0usize;
+            while row_off < b_global {
+                let cur = (b_global - row_off).min(DP_LM_HEAD_CHUNK);
+                check_cuda(
+                    // SAFETY: `row_off + cur <= b_global <= dp.max_global_b`; `dp.local_logits` holds `>= cur` rows.
+                    unsafe {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            dp.h_norm_global.as_ptr().add(row_off * ds41::HIDDEN_SIZE),
+                            head.as_ptr(),
+                            dp.local_logits.as_ptr().cast_mut(),
+                            count_i32(cur),
+                            count_i32(self.head_local_vocab),
+                            d,
+                            s,
+                        )
+                    },
+                    "dp_lm_head_sharded",
+                )?;
+                check_cuda(
+                    // SAFETY: zero-bandwidth 8-byte/row P2P exact greedy or Gumbel-Max sampler!
+                    unsafe {
+                        ffi::ds_p2p_sharded_sample_f32(
+                            count_i32(self.ep_rank),
+                            dp.local_logits.as_ptr(),
+                            dp.inv_temps.as_ptr().add(row_off),
+                            dp.rng_seeds.as_ptr().add(row_off),
+                            dp.out_ids.as_ptr().cast_mut().add(row_off),
+                            count_i32(cur),
+                            count_i32(self.head_vocab_offset),
+                            count_i32(self.head_local_vocab),
+                            s,
+                        )
+                    },
+                    "dp_lm_head_sharded_sample",
+                )?;
+                row_off += cur;
+            }
+        }
+        Ok(())
+    }
+
+    /// Local router gate + top-k + in-place MXFP8+routes pack for one DBO micro-batch slice.
+    fn record_dp_gate_pack_slice(
+        &self,
+        lid: usize,
+        local_row_off: usize,
+        local_b: usize,
+        my_tok_off: usize,
+        ag_buf_base: *mut u8,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        if local_b == 0 {
+            return Ok(());
+        }
+        const PACKED_ROW_BYTES: usize =
+            ds41::HIDDEN_SIZE + (ds41::HIDDEN_SIZE >> 5) + ds41::NUM_EXPERTS_PER_TOK * 8;
+        let layer = &self.layers[lid];
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let s = stream.raw();
+        // SAFETY: `scratch.h_norm` holds `>= local_row_off + local_b` rows; `ag_buf_base` holds `>= my_tok_off + local_b` packed rows.
+        unsafe {
+            let h_norm_p = self.scratch.h_norm.as_ptr().add(local_row_off * ds41::HIDDEN_SIZE);
+            check_cuda(
+                if local_b <= 8 {
+                    ffi::ds_bf16_gate_coop_f32(
+                        h_norm_p,
+                        layer.gate_weight.as_ptr(),
+                        self.scratch.gate_logits.as_ptr().cast_mut(),
+                        count_i32(local_b),
+                        count_i32(ds41::N_ROUTED_EXPERTS),
+                        d,
+                        s,
+                    )
+                } else {
+                    ffi::ds_cublaslt_bf16_gemm_f32(
+                        h_norm_p,
+                        layer.gate_weight.as_ptr(),
+                        self.scratch.gate_logits.as_ptr().cast_mut(),
+                        count_i32(local_b),
+                        count_i32(ds41::N_ROUTED_EXPERTS),
+                        d,
+                        s,
+                    )
+                },
+                "dbo_local_moe_gate_proj",
+            )?;
+            check_cuda(
+                ffi::ds_moe_gate_topk(
+                    self.scratch.gate_logits.as_ptr(),
+                    layer.gate_bias.as_ptr(),
+                    self.scratch.moe_weights.as_ptr().cast_mut(),
+                    self.scratch.moe_indices.as_ptr().cast_mut(),
+                    count_i32(local_b),
+                    count_i32(ds41::N_ROUTED_EXPERTS),
+                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                    ds41::ROUTED_SCALING_FACTOR,
+                    s,
+                ),
+                "dbo_local_moe_gate_topk",
+            )?;
+            let dst_u8 = ag_buf_base.add(my_tok_off * PACKED_ROW_BYTES);
+            check_cuda(
+                ffi::ds_moe_pack_bf16_to_mxfp8_routes(
+                    h_norm_p,
+                    self.scratch.moe_indices.as_ptr(),
+                    self.scratch.moe_weights.as_ptr(),
+                    dst_u8,
+                    count_i32(local_b),
+                    d,
+                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                    s,
+                ),
+                "dbo_pack_mxfp8_routes",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Unpack + concurrent sliced shared expert (`aux`) + full-width routed MXFP4 MoE (`comp`)
+    /// for one DBO micro-batch slice, writing into disjoint `(sub_bf16, sub_f32)` halves.
+    #[expect(clippy::too_many_arguments)]
+    fn record_dp_moe_compute_slice(
+        &self,
+        lid: usize,
+        b_sub_global: usize,
+        ag_buf_base: *const u8,
+        sub_bf16_out: *mut u16,
+        sub_f32_out: *mut f32,
+        comp: &CudaStream,
+        aux: &CudaStream,
+    ) -> Result<()> {
+        let dp = self
+            .dp_scratch
+            .as_ref()
+            .context("dp_scratch not allocated for DBO")?;
+        let layer = &self.layers[lid];
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let n_loaded = count_i32(layer.n_routed_experts);
+        let shared_inter = count_i32(layer.shared_w2.k);
+        let s = comp.raw();
+        let a = aux.raw();
+
+        check_cuda(
+            // SAFETY: unpacks `[b_sub_global, 5328]` into internal `(a_fp8, a_sf)` + `dp.moe_{indices,weights}`.
+            unsafe {
+                ffi::ds_moe_unpack_mxfp8_routes(
+                    ag_buf_base,
+                    dp.moe_indices.as_ptr().cast_mut(),
+                    dp.moe_weights.as_ptr().cast_mut(),
+                    count_i32(b_sub_global),
+                    d,
+                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                    s,
+                )
+            },
+            "dbo_unpack_mxfp8_routes",
+        )?;
+
+        self.ev_fork_shared.record(comp)?;
+        self.ev_fork_shared.wait_on(aux)?;
+        check_cuda(
+            // SAFETY: live device buffers on `aux`; reads pre-quantized `(a_fp8, a_sf)`.
+            unsafe {
+                ffi::ds_cublaslt_mxfp8_gemm_bf16_moe_prequant_aux(
+                    layer.shared_w13.weight.as_ptr(),
+                    layer.shared_w13.scale_swizzled.as_ptr(),
+                    dp.ffn_gate.as_ptr().cast_mut(),
+                    count_i32(b_sub_global),
+                    count_i32(layer.shared_w13.n),
+                    count_i32(layer.shared_w13.k),
+                    a,
+                )
+            },
+            "dbo_shared_w13_aux",
+        )?;
+        check_cuda(
+            // SAFETY: live device buffers on `aux`.
+            unsafe {
+                ffi::ds_swiglu_stacked_mxfp8_aux(
+                    dp.ffn_gate.as_ptr(),
+                    count_i32(b_sub_global),
+                    shared_inter,
+                    ds41::SWIGLU_LIMIT,
+                    a,
+                )
+            },
+            "dbo_shared_swiglu_aux",
+        )?;
+        check_cuda(
+            // SAFETY: writes disjoint `[b_sub_global, 5120]` BF16 slice into `sub_bf16_out`.
+            unsafe {
+                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                    layer.shared_w2.weight.as_ptr(),
+                    layer.shared_w2.scale_swizzled.as_ptr(),
+                    sub_bf16_out,
+                    count_i32(b_sub_global),
+                    count_i32(layer.shared_w2.n),
+                    count_i32(layer.shared_w2.k),
+                    a,
+                )
+            },
+            "dbo_shared_w2_aux",
+        )?;
+        self.ev_join_ffn.record(aux)?;
+
+        // Single full-width W13 + W2 (ZERO column-split re-reads since RS overlaps 100% with the other micro-batch!).
+        check_cuda(
+            // SAFETY: writes disjoint `[b_sub_global, 5120]` F32 slice into `sub_f32_out`.
+            unsafe {
+                ffi::ds_moe_prefill_mxfp4_forward_prequant(
+                    layer.expert_ptr_table.as_ptr(),
+                    dp.moe_indices.as_ptr(),
+                    dp.moe_weights.as_ptr(),
+                    dp.moe_act.as_ptr().cast_mut(),
+                    sub_f32_out,
+                    count_i32(b_sub_global),
+                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                    n_loaded,
+                    d,
+                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                    ds41::SWIGLU_LIMIT,
+                    s,
+                )
+            },
+            "dbo_moe_prefill_prequant",
+        )?;
+        self.ev_join_ffn.wait_on(comp)?;
+        Ok(())
+    }
+
+    /// True SM-Partitioned CUDA Green Context Dual-Batch Overlap (DBO) across all 40 layers!
+    ///
+    /// Splits `[0..b_global]` into Microbatch A and Microbatch B ping-ponging across:
+    /// - Compute Green Context (`172 SMs`, `comp` + `aux`): `Attn_A -> Attn_B -> MoE_A -> MoE_B`
+    /// - Comm Green Context (`16 SMs`, `comm`, zero SM starvation): `AG_A -> AG_B -> RS_A -> RS_B`
+    ///
+    /// Hides ~100% of BOTH PCIe Gen 5 Ring All-Gather AND Ring Reduce-Scatter behind Attention + MoE compute
+    /// with ZERO extra VRAM, ZERO token reordering, and 100% CUDA-Graph capture compatibility!
+    #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn record_dp_full_step_dbo(
+        &self,
+        _local_b: usize,
+        b_global: usize,
+        engram_row_off: usize,
+        rank_counts: &[i32; 16],
+        lm_head_mode: LmHeadMode,
+        skip_lm_head: bool,
+        encoder_only: bool,
+        ctx_bucket: u8,
+        comp: &CudaStream,
+    ) -> Result<()> {
+        const PACKED_ROW_BYTES: usize =
+            ds41::HIDDEN_SIZE + (ds41::HIDDEN_SIZE >> 5) + ds41::NUM_EXPERTS_PER_TOK * 8;
+        let dp = self
+            .dp_scratch
+            .as_ref()
+            .context("dp_scratch not allocated for DBO")?;
+        let eff_max_ctx = dp_eff_max_ctx(ctx_bucket, self.scratch.max_seq_len);
+        let n_layers = if encoder_only {
+            super::ENC_SWA_LAYERS.min(self.layers.len())
+        } else {
+            self.layers.len()
+        };
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let aux = &self.gc_aux_stream;
+        let comm = &self.gc_comm_stream;
+
+        let (rc_a, rc_b, global_a, global_b) = dp_split_rank_counts(rank_counts, self.ep_size);
+        let local_a = idx_usize(rc_a[self.ep_rank]);
+        let local_b2 = idx_usize(rc_b[self.ep_rank]);
+        let mut my_off_a = 0usize;
+        let mut my_off_b = 0usize;
+        for r in 0..self.ep_rank {
+            my_off_a += idx_usize(rc_a[r]);
+            my_off_b += idx_usize(rc_b[r]);
+        }
+
+        // Disjoint halves inside existing `dp.h_norm_global`, `dp.sub_out`, `dp.sub_out_f32`, `scratch.sub_out`!
+        let ag_half_bytes = (dp.max_global_b / 2) * ds41::HIDDEN_SIZE * 2;
+        let ag_buf_a = dp.h_norm_global.as_ptr().cast::<u8>().cast_mut();
+        // SAFETY: `ag_half_bytes` is the exact midpoint of `dp.h_norm_global` (`20 MiB` at 4096) and 256B-aligned.
+        let ag_buf_b = unsafe { ag_buf_a.add(ag_half_bytes) };
+        let sub_bf16_a = dp.sub_out.as_ptr().cast_mut();
+        let sub_f32_a = dp.sub_out_f32.as_ptr().cast_mut();
+        // SAFETY: `global_a + global_b == b_global <= dp.max_global_b`.
+        let (sub_bf16_b, sub_f32_b) = unsafe {
+            (
+                sub_bf16_a.add(global_a * ds41::HIDDEN_SIZE),
+                sub_f32_a.add(global_a * ds41::HIDDEN_SIZE),
+            )
+        };
+        let local_sub_a = self.scratch.sub_out.as_ptr().cast_mut();
+        // SAFETY: `local_a + local_b2 == local_b <= scratch.max_batch`.
+        let local_sub_b = unsafe { local_sub_a.add(local_a * ds41::HIDDEN_SIZE) };
+        let engram_raw_cap_rows = engram_use_raw_mxfp8(b_global).then_some(b_global);
+
+        for lid in 0..n_layers {
+            // 1. PostMoE_A(lid-1) + Attn_A(lid) + Gate/Pack_A -> fork AG_A on `comm`!
+            if lid > 0 {
+                dp.ev_dbo_rs_a.wait_on(comp)?;
+                dp.ev_dbo_hc_a.wait_on(comp)?;
+                let _ = self.record_layer_post_moe_local_dp_slice(
+                    lid - 1,
+                    0,
+                    local_a,
+                    true,
+                    false,
+                    comp,
+                )?;
+            }
+            let _ = self.record_layer_attn_inner_slice(
+                lid,
+                0,
+                local_a,
+                engram_row_off,
+                engram_raw_cap_rows,
+                true,
+                true,
+                false,
+                false,
+                eff_max_ctx,
+                comp,
+                aux,
+                None,
+            )?;
+            dp.ev_dbo_hc_a.record(aux)?;
+            self.record_dp_gate_pack_slice(lid, 0, local_a, my_off_a, ag_buf_a, comp)?;
+            dp.ev_dbo_pack_a.record(comp)?;
+            dp.ev_dbo_pack_a.wait_on(comm)?;
+            check_cuda(
+                // SAFETY: `ag_buf_a` holds `global_a * PACKED_ROW_BYTES`; `comm` runs on isolated Comm GreenCtx!
+                unsafe {
+                    ffi::ds_p2p_allgather_var_bytes(
+                        count_i32(self.ep_rank),
+                        std::ptr::null(),
+                        ag_buf_a,
+                        rc_a.as_ptr(),
+                        count_i32(PACKED_ROW_BYTES),
+                        comm.raw(),
+                    )
+                },
+                "dbo_p2p_ag_a",
+            )?;
+            dp.ev_dbo_ag_a.record(comm)?;
+
+            // 2. PostMoE_B(lid-1) + Attn_B(lid) + Gate/Pack_B (OVERLAPS WITH AG_A!) -> fork AG_B on `comm`!
+            if lid > 0 {
+                dp.ev_dbo_rs_b.wait_on(comp)?;
+                dp.ev_dbo_hc_b.wait_on(comp)?;
+                let _ = self.record_layer_post_moe_local_dp_slice(
+                    lid - 1,
+                    local_a,
+                    local_b2,
+                    true,
+                    false,
+                    comp,
+                )?;
+            }
+            let _ = self.record_layer_attn_inner_slice(
+                lid,
+                local_a,
+                local_b2,
+                engram_row_off,
+                engram_raw_cap_rows,
+                true,
+                true,
+                false,
+                true,
+                eff_max_ctx,
+                comp,
+                aux,
+                None,
+            )?;
+            dp.ev_dbo_hc_b.record(aux)?;
+            self.record_dp_gate_pack_slice(lid, local_a, local_b2, my_off_b, ag_buf_b, comp)?;
+            dp.ev_dbo_pack_b.record(comp)?;
+            dp.ev_dbo_pack_b.wait_on(comm)?;
+            check_cuda(
+                // SAFETY: `ag_buf_b` holds `global_b * PACKED_ROW_BYTES`, completely disjoint from `ag_buf_a`!
+                unsafe {
+                    ffi::ds_p2p_allgather_var_bytes(
+                        count_i32(self.ep_rank),
+                        std::ptr::null(),
+                        ag_buf_b,
+                        rc_b.as_ptr(),
+                        count_i32(PACKED_ROW_BYTES),
+                        comm.raw(),
+                    )
+                },
+                "dbo_p2p_ag_b",
+            )?;
+            dp.ev_dbo_ag_b.record(comm)?;
+
+            // 3. MoE_A(lid) (OVERLAPS WITH AG_B!) -> fork RS_A on `comm`!
+            dp.ev_dbo_ag_a.wait_on(comp)?;
+            self.record_dp_moe_compute_slice(
+                lid,
+                global_a,
+                ag_buf_a,
+                sub_bf16_a,
+                sub_f32_a,
+                comp,
+                aux,
+            )?;
+            dp.ev_dbo_moe_a.record(comp)?;
+            dp.ev_dbo_moe_a.wait_on(comm)?;
+            check_cuda(
+                // SAFETY: reduces disjoint half A `(sub_bf16_a + sub_f32_a)` directly into `local_sub_a`.
+                unsafe {
+                    ffi::ds_p2p_reducescatter_var_add_f32_to_bf16(
+                        count_i32(self.ep_rank),
+                        sub_bf16_a,
+                        sub_f32_a,
+                        local_sub_a,
+                        rc_a.as_ptr(),
+                        d,
+                        comm.raw(),
+                    )
+                },
+                "dbo_p2p_rs_a",
+            )?;
+            dp.ev_dbo_rs_a.record(comm)?;
+
+            // 4. MoE_B(lid) (OVERLAPS WITH RS_A!) -> fork RS_B on `comm`!
+            dp.ev_dbo_ag_b.wait_on(comp)?;
+            self.record_dp_moe_compute_slice(
+                lid,
+                global_b,
+                ag_buf_b,
+                sub_bf16_b,
+                sub_f32_b,
+                comp,
+                aux,
+            )?;
+            dp.ev_dbo_moe_b.record(comp)?;
+            dp.ev_dbo_moe_b.wait_on(comm)?;
+            check_cuda(
+                // SAFETY: reduces disjoint half B `(sub_bf16_b + sub_f32_b)` directly into `local_sub_b`.
+                unsafe {
+                    ffi::ds_p2p_reducescatter_var_add_f32_to_bf16(
+                        count_i32(self.ep_rank),
+                        sub_bf16_b,
+                        sub_f32_b,
+                        local_sub_b,
+                        rc_b.as_ptr(),
+                        d,
+                        comm.raw(),
+                    )
+                },
+                "dbo_p2p_rs_b",
+            )?;
+            dp.ev_dbo_rs_b.record(comm)?;
+        }
+
+        // Final layer post-MoE + RMSNorm for both micro-batches (re-assembles contiguous `scratch.h_norm[0..local_b]`).
+        dp.ev_dbo_rs_a.wait_on(comp)?;
+        dp.ev_dbo_hc_a.wait_on(comp)?;
+        let _ = self.record_layer_post_moe_local_dp_slice(
+            n_layers - 1,
+            0,
+            local_a,
+            true,
+            false,
+            comp,
+        )?;
+        dp.ev_dbo_rs_b.wait_on(comp)?;
+        dp.ev_dbo_hc_b.wait_on(comp)?;
+        let _ = self.record_layer_post_moe_local_dp_slice(
+            n_layers - 1,
+            local_a,
+            local_b2,
+            true,
+            false,
+            comp,
+        )?;
+
+        if !skip_lm_head && self.head_weight.is_some() {
+            let s = comp.raw();
+            check_cuda(
+                // SAFETY: live device buffers on `comp`; `comm` is idle after `ev_dbo_rs_b`.
+                unsafe {
+                    ffi::ds_p2p_allgather_var_bf16(
+                        count_i32(self.ep_rank),
+                        self.scratch.h_norm.as_ptr(),
+                        dp.h_norm_global.as_ptr().cast_mut(),
+                        rank_counts.as_ptr(),
+                        d,
+                        s,
+                    )
+                },
+                "dbo_p2p_allgather_final_norm",
+            )?;
+            self.record_dp_lm_head_select(b_global, lm_head_mode, comp)?;
+        }
+        Ok(())
+    }
+
+    /// Executes one DP-Attention real-KV step on Rank 0 (coordinating workers `1..ep_size`).
+    /// Supports both decode (`skip_lm_head = false`) and packed short prefill (`skip_lm_head = true`),
+    /// across arbitrary `1 <= B_global <= dp_max_global_b` (up to 256 on 4 GPUs, 512 on 8-9 GPUs!).
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "coordinates rank partitioning, Engram gather, graph launch/capture, and sampling in one linear path"
+    )]
+    pub(super) fn dp_forward_real_step_inner<F: FnOnce()>(
+        &mut self,
+        token_ids: &[u32],
+        pos_ids: &[i32],
+        seq_slots: &[i32],
+        engram_histories: &[[i64; 3]],
+        temperatures: &[f32],
+        top_ps: &[f32],
+        rng_states: &mut [u64],
+        skip_lm_head: bool,
+        encoder_only: bool,
+        force_full_logits: bool,
+        batch_reject_rows: &[super::decode::BatchRejectRow],
+        post_step_hook: F,
+    ) -> Result<Vec<u32>> {
+        let b_global = token_ids.len();
+        let dp_max = self.dp_scratch.as_ref().map_or(0, |d| d.max_global_b);
+        ensure!(
+            b_global > 0 && b_global <= dp_max,
+            "dp_forward_real_step b_global ({b_global}) out of range 1..={dp_max}"
+        );
+        self.flush_async_prefill()?;
+        self.ensure_kv_pages_writable_batch(pos_ids, seq_slots)?;
+
+        let ep_n = self.ep_size;
+        let mut rank_counts = [0i32; 16];
+        let mut per_rank_indices: Vec<Vec<usize>> = (0..ep_n).map(|_| Vec::new()).collect();
+        for (i, &gslot_i) in seq_slots.iter().enumerate() {
+            let gslot = idx_usize(gslot_i);
+            let (owner, lslot) = self.dp_slot_owner(gslot);
+            ensure!(
+                lslot < self.scratch.max_batch,
+                "dp local_slot ({lslot}) >= scratch.max_batch ({}) for gslot={gslot}",
+                self.scratch.max_batch
+            );
+            per_rank_indices[owner].push(i);
+        }
+        let mut rank_offsets = [0usize; 16];
+        let mut cur_off = 0usize;
+        for r in 0..ep_n {
+            let cnt = per_rank_indices[r].len();
+            ensure!(
+                cnt <= self.scratch.max_batch,
+                "DP rank {r} received {cnt} tokens > local max_batch {}",
+                self.scratch.max_batch
+            );
+            rank_offsets[r] = cur_off;
+            rank_counts[r] = count_i32(cnt);
+            cur_off += cnt;
+        }
+
+        // Pack all `b_global` tokens in rank-contiguous order for Engram gather and sampling un-permutation.
+        let mut packed_tids = Vec::with_capacity(b_global);
+        let mut packed_hists = Vec::with_capacity(b_global);
+        let mut packed_orig_idx = Vec::with_capacity(b_global);
+        for r in 0..ep_n {
+            for &orig_i in &per_rank_indices[r] {
+                packed_tids.push(token_ids[orig_i]);
+                packed_hists.push(engram_histories[orig_i]);
+                packed_orig_idx.push(orig_i);
+            }
+        }
+
+        let flight = FlightGuard::enter(
+            self.metrics.as_ref(),
+            if skip_lm_head {
+                FlightPhase::PrefillSmall
+            } else {
+                FlightPhase::DecodeBatched
+            },
+            b_global,
+        );
+        flight.set_subop(FlightSubop::GpuExec);
+
+        self.engram_epoch = self.engram_epoch.wrapping_add(1);
+        if self.engram_epoch == 0 {
+            self.engram_epoch = 1;
+        }
+        let epoch = self.engram_epoch;
+
+        let has_cold_uva = self.loaded_uva_experts > 0;
+        let single_owner_tp = dp_single_owner_tp_rank(
+            b_global,
+            &rank_counts,
+            ep_n,
+            self.scratch.max_batch,
+            encoder_only,
+            has_cold_uva,
+        );
+
+        // Populate Rank 0's local input arrays (`local_b = rank_counts[0]`).
+        // In Wave 23B single-owner TP mode, replicate `packed_tids[..b_global]` even when owner != 0.
+        let local_b0 = per_rank_indices[0].len();
+        if local_b0 > 0 {
+            let d_tids = self.scratch.d_token_ids.as_mut_slice();
+            let d_pos = self.scratch.d_pos_ids.as_mut_slice();
+            let d_slots = self.scratch.d_seq_slots.as_mut_slice();
+            for (li, &orig_i) in per_rank_indices[0].iter().enumerate() {
+                let lslot = idx_usize(seq_slots[orig_i]) / ep_n;
+                d_tids[li] = token_ids[orig_i];
+                d_pos[li] = pos_ids[orig_i];
+                d_slots[li] = count_i32(lslot);
+            }
+        } else if single_owner_tp.is_some() {
+            self.scratch.d_token_ids.as_mut_slice()[..b_global].copy_from_slice(&packed_tids);
+        }
+        // SAFETY: live portable pinned flag cell owned by Rank 0.
+        unsafe {
+            uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
+        }
+
+        let mask_rows = self.logit_mask_rows;
+        self.logit_mask_rows = 0;
+        let max_pos = pos_ids.iter().copied().max().unwrap_or(0);
+        let ctx_bucket = dp_ctx_bucket(max_pos);
+        let eff_max_ctx = dp_eff_max_ctx(ctx_bucket, self.scratch.max_seq_len);
+        // Exact GPU-side sharded greedy or Gumbel-Max sampling (`top_p >= 0.9999`, zero vocab gather!):
+        // handles BOTH `temp == 0` AND `temp > 0` (e.g. DeepSeek's native `temp=1.0, top_p=1.0`
+        // or `temp=0.6, top_p=1.0`) inside the exact same CUDA Graph with 8-byte/row P2P exchange!
+        let can_sharded_sample = !skip_lm_head
+            && mask_rows == 0
+            && !force_full_logits
+            && batch_reject_rows.is_empty()
+            && top_ps.iter().all(|&p| p >= 0.9999);
+        let can_progressive_mxfp8 = can_sharded_sample
+            && self.progressive_lm_head.is_some()
+            && b_global <= super::PROGRESSIVE_LM_HEAD_MAX_M
+            && self.head_local_vocab.is_multiple_of(32)
+            && ds41::HIDDEN_SIZE.is_multiple_of(32);
+        let lm_head_mode = if can_progressive_mxfp8 {
+            LmHeadMode::ProgressiveMxfp8Greedy
+        } else if can_sharded_sample {
+            LmHeadMode::ShardedGreedyArgmax
+        } else {
+            LmHeadMode::FullLogitsArgmax
+        };
+        let mut packed_inv_temps = Vec::new();
+        let mut packed_rng_seeds = Vec::new();
+        if can_sharded_sample {
+            packed_inv_temps.resize(b_global, 0.0f32);
+            packed_rng_seeds.resize(b_global, 0u64);
+            for (packed_i, &orig_i) in packed_orig_idx.iter().enumerate() {
+                let t = temperatures.get(orig_i).copied().unwrap_or(0.0);
+                if t > 1e-4 {
+                    packed_inv_temps[packed_i] = 1.0 / t;
+                    let seed = if let Some(st) = rng_states.get_mut(orig_i) {
+                        dp_splitmix64_next(st)
+                    } else {
+                        0x9E37_79B9_7F4A_7C15u64.wrapping_mul((packed_i as u64).wrapping_add(1))
+                    };
+                    packed_rng_seeds[packed_i] = seed;
+                }
+            }
+            if let Some(ref mut dp) = self.dp_scratch {
+                dp.inv_temps.as_mut_slice()[..b_global].copy_from_slice(&packed_inv_temps);
+                dp.rng_seeds.as_mut_slice()[..b_global].copy_from_slice(&packed_rng_seeds);
+            }
+        }
+        let base_mode_tag: u8 = if encoder_only {
+            3
+        } else if skip_lm_head {
+            2
+        } else if lm_head_mode == LmHeadMode::ProgressiveMxfp8Greedy {
+            4
+        } else if lm_head_mode == LmHeadMode::ShardedGreedyArgmax {
+            1
+        } else {
+            0
+        };
+        let use_dbo = dp_use_dbo(
+            b_global,
+            &rank_counts,
+            ep_n,
+            skip_lm_head,
+            encoder_only,
+            has_cold_uva,
+        );
+        let use_gc_dec = !use_dbo
+            && dp_use_gc_decode(b_global, ep_n, skip_lm_head, encoder_only, has_cold_uva);
+        let mode_tag: u8 =
+            base_mode_tag | (ctx_bucket << 3) | (u8::from(use_gc_dec) << 7);
+        let gkey = dp_graph_key(&rank_counts, ep_n, mode_tag);
+
+        // Dispatch lockstep DP step to all worker ranks `1..ep_size`.
+        if let Some(ref mut pool) = self.ep_pool {
+            pool.dispatch(|wi| {
+                let r = wi + 1;
+                let lb = per_rank_indices[r].len();
+                let mut wtids = if single_owner_tp.is_some() {
+                    packed_tids.clone()
+                } else {
+                    Vec::with_capacity(lb)
+                };
+                let mut wpos = Vec::with_capacity(lb);
+                let mut wslots = Vec::with_capacity(lb);
+                for &orig_i in &per_rank_indices[r] {
+                    let (_, lslot) = (r, idx_usize(seq_slots[orig_i]) / ep_n);
+                    if single_owner_tp.is_none() {
+                        wtids.push(token_ids[orig_i]);
+                    }
+                    wpos.push(pos_ids[orig_i]);
+                    wslots.push(count_i32(lslot));
+                }
+                super::ep_mesh::EpCommand::DpForwardRealStep(DpWorkerStepCmd {
+                    local_b: lb,
+                    b_global,
+                    engram_row_off: rank_offsets[r],
+                    rank_counts,
+                    token_ids: wtids,
+                    pos_ids: wpos,
+                    seq_slots: wslots,
+                    lm_head_mode,
+                    skip_lm_head,
+                    encoder_only,
+                    ctx_bucket,
+                    inv_temps: packed_inv_temps.clone(),
+                    rng_seeds: packed_rng_seeds.clone(),
+                })
+            });
+        }
+
+        let use_raw_engram = engram_use_raw_mxfp8(b_global);
+        let engram_raw_cap_rows = use_raw_engram.then_some(b_global);
+        let gather_engram = |eng_idx: usize,
+                             ptrs: [(usize, usize, usize, usize); 2],
+                             hasher: &ds_engram::EngramHasher,
+                             engram_emb_uva: &mut [UvaPinnedBuf<u16>; 2]|
+         -> Result<()> {
+            let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+            // SAFETY: immutable mmap backed by `self.store` for the full lifetime of `self`.
+            let (w_bytes, s_bytes) = unsafe {
+                (
+                    std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                    std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
+                )
+            };
+            if use_raw_engram {
+                let fp8_bytes = b_global * ds_engram::ENGRAM_RAW_FP8_BYTES_PER_TOK;
+                let sf_bytes = b_global * ds_engram::ENGRAM_RAW_SCALE_BYTES_PER_TOK;
+                let buf_u16 = engram_emb_uva[eng_idx].as_mut_slice();
+                let total_bytes = buf_u16.len() * std::mem::size_of::<u16>();
+                ensure!(
+                    fp8_bytes + sf_bytes <= total_bytes,
+                    "dp engram raw MXFP8 buffer too small: need {}, have {}",
+                    fp8_bytes + sf_bytes,
+                    total_bytes
+                );
+                // SAFETY: `buf_u16` is an exclusively borrowed, page-aligned `u16` staging buffer.
+                let buf_u8 = unsafe {
+                    std::slice::from_raw_parts_mut(buf_u16.as_mut_ptr().cast::<u8>(), total_bytes)
+                };
+                let (out_fp8, rest) = buf_u8.split_at_mut(fp8_bytes);
+                let out_scales = &mut rest[..sf_bytes];
+                hasher.hash_and_gather_raw_mxfp8(
+                    eng_idx,
+                    &packed_tids,
+                    &packed_hists,
+                    w_bytes,
+                    s_bytes,
+                    out_fp8,
+                    out_scales,
+                )
+            } else {
+                let out_u16 = &mut engram_emb_uva[eng_idx].as_mut_slice()
+                    [..b_global * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
+                let out_bf16: &mut [bf16] =
+                    alined_slice_mut(out_u16).context("dp engram bf16 destination")?;
+                hasher.hash_and_gather_dequant_bf16(
+                    eng_idx,
+                    &packed_tids,
+                    &packed_hists,
+                    w_bytes,
+                    s_bytes,
+                    out_bf16,
+                )
+            }
+        };
+
+        let prof_enabled = {
+            static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *PROF.get_or_init(|| {
+                std::env::var("SAGE_STEP_PROFILE").is_ok_and(|v| v == "1" || v == "true")
+            })
+        };
+        let t_step0 = if prof_enabled {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let mut eng0_ms = 0.0f64;
+        let mut eng1_ms = 0.0f64;
+        let mut post_ms = 0.0f64;
+        let mut sync_ms = 0.0f64;
+
+        if has_cold_uva && !self.pending_swaps.is_empty() {
+            self.commit_completed_hot_swaps()?;
+        }
+        let graph_hit = !use_dbo
+            && !has_cold_uva
+            && self
+                .dp_scratch
+                .as_ref()
+                .is_some_and(|d| d.graphs.contains_key(&gkey));
+        if use_dbo {
+            // SM-partitioned CUDA Green Context Dual-Batch Overlap (DBO) for Prefill / YOCO:
+            // 2-microbatch ping-pong hiding 100% of AG + RS (+14% TTFT).
+            if let (Some(ptrs), Some(hasher)) =
+                (self.engram_table_ptrs, self.engram_hasher.as_deref())
+            {
+                let te0 = prof_enabled.then(std::time::Instant::now);
+                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                if let Some(t) = te0 {
+                    eng0_ms = t.elapsed().as_secs_f64() * 1e3;
+                }
+                let te1 = prof_enabled.then(std::time::Instant::now);
+                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                if let Some(t) = te1 {
+                    eng1_ms = t.elapsed().as_secs_f64() * 1e3;
+                }
+            }
+            // SAFETY: live portable pinned flag cells.
+            unsafe {
+                let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                uva_store_release(rp, epoch);
+                uva_store_release(rp.add(1), epoch);
+            }
+            self.warm_dp_dbo_plans_synced(local_b0, b_global, &rank_counts, ep_n)?;
+            self.record_dp_full_step(
+                local_b0,
+                b_global,
+                0,
+                &rank_counts,
+                lm_head_mode,
+                skip_lm_head,
+                encoder_only,
+                ctx_bucket,
+                &self.gc_compute_stream,
+            )?;
+            let _ = self.gc_compute_stream.is_idle();
+            let tp = prof_enabled.then(std::time::Instant::now);
+            post_step_hook();
+            if let Some(t) = tp {
+                post_ms = t.elapsed().as_secs_f64() * 1e3;
+            }
+            let ts = prof_enabled.then(std::time::Instant::now);
+            self.gc_compute_stream.sync()?;
+            if let Some(t) = ts {
+                sync_ms = t.elapsed().as_secs_f64() * 1e3;
+            }
+        } else if graph_hit {
+            {
+                let launch_st = if use_gc_dec {
+                    &self.gc_compute_stream
+                } else {
+                    &self.stream
+                };
+                self.dp_scratch
+                    .as_ref()
+                    .expect("checked Some")
+                    .graphs[&gkey]
+                    .launch(launch_st)?;
+                let _ = launch_st.is_idle();
+            }
+            if let (Some(ptrs), Some(hasher)) =
+                (self.engram_table_ptrs, self.engram_hasher.as_deref())
+            {
+                let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                let mut guard = EngramFlagGuard {
+                    ready_ptr: rp,
+                    epoch,
+                    done0: false,
+                    done1: false,
+                };
+                let te0 = prof_enabled.then(std::time::Instant::now);
+                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                if let Some(t) = te0 {
+                    eng0_ms = t.elapsed().as_secs_f64() * 1e3;
+                }
+                // SAFETY: live portable pinned flag cell.
+                unsafe { uva_store_release(rp, epoch); }
+                guard.done0 = true;
+                let te1 = prof_enabled.then(std::time::Instant::now);
+                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                if let Some(t) = te1 {
+                    eng1_ms = t.elapsed().as_secs_f64() * 1e3;
+                }
+                // SAFETY: `d_engram_ready` holds 2 words.
+                let rp1 = unsafe { rp.add(1) };
+                // SAFETY: live portable pinned flag cell.
+                unsafe { uva_store_release(rp1, epoch); }
+                guard.done1 = true;
+            }
+            let tp = prof_enabled.then(std::time::Instant::now);
+            post_step_hook();
+            if let Some(t) = tp {
+                post_ms = t.elapsed().as_secs_f64() * 1e3;
+            }
+            let ts = prof_enabled.then(std::time::Instant::now);
+            if use_gc_dec {
+                self.gc_compute_stream.sync()?;
+            } else {
+                self.stream.sync()?;
+            }
+            if let Some(t) = ts {
+                sync_ms = t.elapsed().as_secs_f64() * 1e3;
+            }
+        } else {
+            if use_gc_dec {
+                // SM-partitioned CUDA Green Context Decode (`172 Compute SMs` + `16 Comm SMs`):
+                // Pre-warm plans on GC streams, launch eager step asynchronously, overlap 100% of
+                // Engram gather behind Layers 0..13, then capture the GC CUDA Graph!
+                let attn_ag_halves = dp_use_attn_ag_overlap(
+                    b_global,
+                    &rank_counts,
+                    ep_n,
+                    skip_lm_head,
+                    encoder_only,
+                    has_cold_uva,
+                )
+                .then(|| {
+                    let (_, rc0, _, rc1) =
+                        dp_split_attn_ag_counts(&rank_counts, ep_n, encoder_only);
+                    (idx_usize(rc0[0]), idx_usize(rc1[0]))
+                });
+                self.warm_dp_step_plans_synced(
+                    local_b0,
+                    b_global,
+                    rank_counts[0],
+                    attn_ag_halves,
+                    true,
+                )?;
+                self.record_dp_full_step(
+                    local_b0,
+                    b_global,
+                    0,
+                    &rank_counts,
+                    lm_head_mode,
+                    skip_lm_head,
+                    encoder_only,
+                    ctx_bucket,
+                    &self.gc_compute_stream,
+                )?;
+                let _ = self.gc_compute_stream.is_idle();
+                if let (Some(ptrs), Some(hasher)) =
+                    (self.engram_table_ptrs, self.engram_hasher.as_deref())
+                {
+                    let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                    let mut guard = EngramFlagGuard {
+                        ready_ptr: rp,
+                        epoch,
+                        done0: false,
+                        done1: false,
+                    };
+                    let te0 = prof_enabled.then(std::time::Instant::now);
+                    gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                    if let Some(t) = te0 {
+                        eng0_ms = t.elapsed().as_secs_f64() * 1e3;
+                    }
+                    // SAFETY: live portable pinned flag cell.
+                    unsafe { uva_store_release(rp, epoch); }
+                    guard.done0 = true;
+                    let te1 = prof_enabled.then(std::time::Instant::now);
+                    gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                    if let Some(t) = te1 {
+                        eng1_ms = t.elapsed().as_secs_f64() * 1e3;
+                    }
+                    // SAFETY: `d_engram_ready` holds 2 words.
+                    let rp1 = unsafe { rp.add(1) };
+                    // SAFETY: live portable pinned flag cell.
+                    unsafe { uva_store_release(rp1, epoch); }
+                    guard.done1 = true;
+                } else {
+                    let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                    // SAFETY: live portable pinned flag cell 0.
+                    unsafe { uva_store_release(rp, epoch); }
+                    // SAFETY: `d_engram_ready` holds 2 words.
+                    let rp1 = unsafe { rp.add(1) };
+                    // SAFETY: live portable pinned flag cell 1.
+                    unsafe { uva_store_release(rp1, epoch); }
+                }
+                let tp = prof_enabled.then(std::time::Instant::now);
+                post_step_hook();
+                if let Some(t) = tp {
+                    post_ms = t.elapsed().as_secs_f64() * 1e3;
+                }
+                let ts = prof_enabled.then(std::time::Instant::now);
+                self.gc_compute_stream.sync()?;
+                if let Some(t) = ts {
+                    sync_ms = t.elapsed().as_secs_f64() * 1e3;
+                }
+            } else {
+            let tp = prof_enabled.then(std::time::Instant::now);
+            post_step_hook();
+            if let Some(t) = tp {
+                post_ms = t.elapsed().as_secs_f64() * 1e3;
+            }
+            if let (Some(ptrs), Some(hasher)) =
+                (self.engram_table_ptrs, self.engram_hasher.as_deref())
+            {
+                let te0 = prof_enabled.then(std::time::Instant::now);
+                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                if let Some(t) = te0 {
+                    eng0_ms = t.elapsed().as_secs_f64() * 1e3;
+                }
+                let te1 = prof_enabled.then(std::time::Instant::now);
+                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                if let Some(t) = te1 {
+                    eng1_ms = t.elapsed().as_secs_f64() * 1e3;
+                }
+            }
+            // SAFETY: live portable pinned flag cells.
+            unsafe {
+                let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                uva_store_release(rp, epoch);
+                uva_store_release(rp.add(1), epoch);
+            }
+            // Pre-warm all cuBLASLt heuristics & lazy CUBINs on this idle GPU before Layer 0's P2P Ring!
+            let warm_local_b0 = if single_owner_tp.is_some() {
+                b_global
+            } else {
+                local_b0
+            };
+            let attn_ag_halves = dp_use_attn_ag_overlap(
+                b_global,
+                &rank_counts,
+                ep_n,
+                skip_lm_head,
+                encoder_only,
+                has_cold_uva,
+            )
+            .then(|| {
+                let (_, rc0, _, rc1) = dp_split_attn_ag_counts(&rank_counts, ep_n, encoder_only);
+                (idx_usize(rc0[0]), idx_usize(rc1[0]))
+            });
+            self.warm_dp_step_plans_synced(
+                warm_local_b0,
+                b_global,
+                rank_counts[0],
+                attn_ag_halves,
+                false,
+            )?;
+            let phase_prof = {
+                static PP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *PP.get_or_init(|| {
+                    std::env::var("SAGE_PHASE_PROFILE").is_ok_and(|v| v == "1" || v == "true")
+                })
+            };
+            if phase_prof && self.ep_rank == 0 && !encoder_only && single_owner_tp.is_none() {
+                let n_layers = self.layers.len();
+                let mut l_evs: Vec<[CudaEvent; 9]> = Vec::with_capacity(n_layers);
+                let mut a_evs: Vec<[CudaEvent; 6]> = Vec::with_capacity(n_layers);
+                for _ in 0..n_layers {
+                    l_evs.push([
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                    ]);
+                    a_evs.push([
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                    ]);
+                }
+                let lm_ev0 = CudaEvent::new_timed()?;
+                let lm_ev1 = CudaEvent::new_timed()?;
+                let dp = self.dp_scratch.as_ref().context("dp_scratch")?;
+                let d = count_i32(ds41::HIDDEN_SIZE);
+                let s = self.stream.raw();
+                let allow_dspark_seed = skip_lm_head || (local_b0 <= 1024 && b_global <= 2048);
+                let mut dspark_seed_inflight = false;
+                for lid in 0..n_layers {
+                    l_evs[lid][0].record(&self.stream)?;
+                    if local_b0 > 0 {
+                        let _ = self.record_layer_attn_inner(
+                            lid,
+                            local_b0,
+                            0,
+                            engram_raw_cap_rows,
+                            true,
+                            true,
+                            eff_max_ctx,
+                            &self.stream,
+                            Some(&a_evs[lid]),
+                        )?;
+                    }
+                    l_evs[lid][1].record(&self.stream)?;
+                    let m_arr = [
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                        CudaEvent::new_timed()?,
+                    ];
+                    self.record_layer_moe_dp(lid, b_global, &rank_counts, &self.stream, Some(&m_arr))?;
+                    let [m0, m1, m2, m3, m4, m5] = m_arr;
+                    l_evs[lid][2] = m0;
+                    l_evs[lid][3] = m1;
+                    l_evs[lid][4] = m2;
+                    l_evs[lid][5] = m3;
+                    l_evs[lid][6] = m4;
+                    l_evs[lid][7] = m5;
+                    if local_b0 > 0 {
+                        dspark_seed_inflight |= self.record_layer_post_moe_local_dp(
+                            lid,
+                            local_b0,
+                            true,
+                            allow_dspark_seed,
+                            &self.stream,
+                        )?;
+                    }
+                    l_evs[lid][8].record(&self.stream)?;
+                }
+                lm_ev0.record(&self.stream)?;
+                if !skip_lm_head && self.head_weight.is_some() {
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_p2p_allgather_var_bf16(
+                                count_i32(self.ep_rank),
+                                self.scratch.h_norm.as_ptr(),
+                                dp.h_norm_global.as_ptr().cast_mut(),
+                                rank_counts.as_ptr(),
+                                d,
+                                s,
+                            )
+                        },
+                        "dp_p2p_allgather_final_norm",
+                    )?;
+                    self.record_dp_lm_head_select(b_global, lm_head_mode, &self.stream)?;
+                }
+                if dspark_seed_inflight {
+                    self.ev_join_ffn.wait_on(&self.stream)?;
+                }
+                lm_ev1.record(&self.stream)?;
+                let ts = prof_enabled.then(std::time::Instant::now);
+                self.stream.sync()?;
+                if let Some(t) = ts {
+                    sync_ms = t.elapsed().as_secs_f64() * 1e3;
+                }
+                let (
+                    mut attn_us,
+                    mut ag_us,
+                    mut unp_us,
+                    mut w13_us,
+                    mut w2s0_us,
+                    mut w2s1_us,
+                    mut rsexp_us,
+                    mut post_us,
+                ) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                let (mut awqa, mut awqb, mut aidx, mut amla, mut awo, mut ahc) =
+                    (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                for (lid, ev) in l_evs.iter().enumerate() {
+                    attn_us += ev[1].elapsed_us(&ev[0]).unwrap_or(0.0);
+                    ag_us += ev[2].elapsed_us(&ev[1]).unwrap_or(0.0);
+                    unp_us += ev[3].elapsed_us(&ev[2]).unwrap_or(0.0);
+                    w13_us += ev[4].elapsed_us(&ev[3]).unwrap_or(0.0);
+                    w2s0_us += ev[5].elapsed_us(&ev[4]).unwrap_or(0.0);
+                    w2s1_us += ev[6].elapsed_us(&ev[5]).unwrap_or(0.0);
+                    rsexp_us += ev[7].elapsed_us(&ev[6]).unwrap_or(0.0);
+                    post_us += ev[8].elapsed_us(&ev[7]).unwrap_or(0.0);
+                    if local_b0 > 0 {
+                        let ae = &a_evs[lid];
+                        awqa += ae[0].elapsed_us(&ev[0]).unwrap_or(0.0);
+                        awqb += ae[1].elapsed_us(&ae[0]).unwrap_or(0.0);
+                        aidx += ae[2].elapsed_us(&ae[1]).unwrap_or(0.0);
+                        amla += ae[3].elapsed_us(&ae[2]).unwrap_or(0.0);
+                        awo += ae[4].elapsed_us(&ae[3]).unwrap_or(0.0);
+                        ahc += ae[5].elapsed_us(&ae[4]).unwrap_or(0.0);
+                    }
+                }
+                let lm_us = lm_ev1.elapsed_us(&lm_ev0).unwrap_or(0.0);
+                let tot_ms =
+                    (attn_us + ag_us + unp_us + w13_us + w2s0_us + w2s1_us + rsexp_us + post_us + lm_us)
+                        * 1e-3;
+                tracing::info!(
+                    b_global,
+                    local_b0,
+                    tot_ms = format_args!("{tot_ms:.2}"),
+                    attn = format_args!("{:.2} (wqa={:.2} wqb={:.2} idx={:.2} mla={:.2} wo={:.2} hc={:.2})", attn_us*1e-3, awqa*1e-3, awqb*1e-3, aidx*1e-3, amla*1e-3, awo*1e-3, ahc*1e-3),
+                    ag = format_args!("{:.2}", ag_us * 1e-3),
+                    unp = format_args!("{:.2}", unp_us * 1e-3),
+                    w13 = format_args!("{:.2}", w13_us * 1e-3),
+                    w2s0 = format_args!("{:.2}", w2s0_us * 1e-3),
+                    w2s1 = format_args!("{:.2}", w2s1_us * 1e-3),
+                    rs_exp = format_args!("{:.2}", rsexp_us * 1e-3),
+                    post = format_args!("{:.2}", post_us * 1e-3),
+                    lm = format_args!("{:.2}", lm_us * 1e-3),
+                    "SAGE_PHASE_PROFILE"
+                );
+            } else {
+                self.record_dp_full_step(
+                    local_b0,
+                    b_global,
+                    0,
+                    &rank_counts,
+                    lm_head_mode,
+                    skip_lm_head,
+                    encoder_only,
+                    ctx_bucket,
+                    &self.stream,
+                )?;
+                let ts = prof_enabled.then(std::time::Instant::now);
+                self.stream.sync()?;
+                if let Some(t) = ts {
+                    sync_ms = t.elapsed().as_secs_f64() * 1e3;
+                }
+            }
+            }
+
+            // Capture CUDA Graph on symmetric shapes immediately, or on repeat hits for asymmetric shapes
+            // (require >=4 hits for large asymmetric shapes so ramp-down tails never fill the graph cache!).
+            // Skip graph capture when cold UVA staging is active (`has_cold_uva`) because per-layer Copy Engine
+            // staging requires CPU route inspection on `ev_routes_ready`.
+            let should_capture = if has_cold_uva {
+                false
+            } else if let Some(ref mut dp) = self.dp_scratch {
+                let hits = dp.shape_hits.entry(gkey).or_insert(0);
+                *hits = hits.saturating_add(1);
+                let sym = is_symmetric_counts(&rank_counts, ep_n);
+                let min_hits = if self.in_warmup || b_global <= 32 {
+                    1
+                } else if b_global > 64 {
+                    4
+                } else {
+                    2
+                };
+                dp.graphs.len() < DP_MAX_CACHED_GRAPHS && (sym || *hits >= min_hits)
+            } else {
+                false
+            };
+            if should_capture {
+                let cap_st = if use_gc_dec {
+                    &self.gc_compute_stream
+                } else {
+                    &self.stream
+                };
+                let g = CudaGraphExec::capture(cap_st, |st| {
+                    self.record_dp_full_step(
+                        local_b0,
+                        b_global,
+                        0,
+                        &rank_counts,
+                        lm_head_mode,
+                        skip_lm_head,
+                        encoder_only,
+                        ctx_bucket,
+                        st,
+                    )
+                })?;
+                if let Some(ref mut dp) = self.dp_scratch {
+                    dp.graphs.insert(gkey, g);
+                }
+            }
+        }
+
+        if let Some(ref pool) = self.ep_pool {
+            pool.wait_all()?;
+        }
+        if has_cold_uva && !self.is_probe_mode && !self.in_warmup {
+            let max_sw = if b_global <= 24 { 8 } else { 0 };
+            self.step_async_hot_swap(max_sw, 2)?;
+        }
+        if let Some(t0) = t_step0 {
+            if b_global >= 256 {
+                let tot_ms = t0.elapsed().as_secs_f64() * 1e3;
+                let n_graphs = self.dp_scratch.as_ref().map_or(0, |d| d.graphs.len());
+                eprintln!(
+                    "[SAGE_PROF] b={b_global} r0={local_b0} skip_lm={} ghit={graph_hit} ng={n_graphs} eng0={eng0_ms:.2}ms eng1={eng1_ms:.2}ms post={post_ms:.2}ms sync={sync_ms:.2}ms tot={tot_ms:.2}ms",
+                    skip_lm_head
+                );
+            }
+        }
+
+        if skip_lm_head {
+            return Ok(Vec::new());
+        }
+
+        // Fast path: ShardedGreedyArgmax / ProgressiveMxfp8Greedy already populated `dp.out_ids[0..b_global]`!
+        if matches!(
+            lm_head_mode,
+            LmHeadMode::ShardedGreedyArgmax | LmHeadMode::ProgressiveMxfp8Greedy
+        ) {
+            let mut out = vec![0u32; b_global];
+            let ids = self
+                .dp_scratch
+                .as_ref()
+                .expect("dp_scratch allocated")
+                .out_ids
+                .as_slice();
+            for (packed_i, &orig_i) in packed_orig_idx.iter().enumerate() {
+                out[orig_i] = ids[packed_i];
+            }
+            return Ok(out);
+        }
+
+        // Stochastic / logit-masked path: compute sharded LM head in large strips (`<= DP_LM_HEAD_CHUNK`
+        // = 2048 rows) into `dp.local_logits` so `head_weight` (331 MB) is loaded ONLY `ceil(B/2048)` times
+        // (up to 32x fewer reloads at `B=4096`!), then gather & sample `<= 64`-row sub-chunks into Rank 0's
+        // `scratch.logits` (slot 0, allocated for `max_batch.min(64)` rows) so `MB_MAX_ROWS=64` stays hot!
+        let gather_cap = self.scratch.max_batch.min(64);
+        let gemm_cap = self
+            .dp_scratch
+            .as_ref()
+            .expect("dp_scratch allocated")
+            .max_global_b
+            .min(DP_LM_HEAD_CHUNK);
+        let vocab = ds41::VOCAB_SIZE;
+        let mut out = vec![0u32; b_global];
+        let mut gemm_off = 0usize;
+        while gemm_off < b_global {
+            let gemm_cur = (b_global - gemm_off).min(gemm_cap);
+            let split_gemm_gather = gemm_cur > gather_cap;
+            if split_gemm_gather {
+                // Phase 1: Compute sharded `lm_head` GEMM ONCE for all `gemm_cur` rows into `dp.local_logits`.
+                if let Some(ref mut pool) = self.ep_pool {
+                    pool.dispatch(|_| super::ep_mesh::EpCommand::DpGatherVocabChunk {
+                        row_off: gemm_off | DP_GATHER_GEMM_ONLY_FLAG,
+                        n_rows: gemm_cur,
+                    });
+                }
+                let dp = self.dp_scratch.as_ref().expect("dp_scratch allocated");
+                if let Some(ref head) = self.head_weight {
+                    // SAFETY: `gemm_off + gemm_cur <= b_global <= dp.max_global_b`.
+                    let h_ptr = unsafe { dp.h_norm_global.as_ptr().add(gemm_off * ds41::HIDDEN_SIZE) };
+                    check_cuda(
+                        // SAFETY: `dp.local_logits` holds `>= gemm_cur <= dp.max_global_b.min(DP_LM_HEAD_CHUNK)` rows.
+                        unsafe {
+                            ffi::ds_cublaslt_bf16_gemm_f32(
+                                h_ptr,
+                                head.as_ptr(),
+                                dp.local_logits.as_ptr().cast_mut(),
+                                count_i32(gemm_cur),
+                                count_i32(self.head_local_vocab),
+                                count_i32(ds41::HIDDEN_SIZE),
+                                self.stream.raw(),
+                            )
+                        },
+                        "dp_lm_head_strip",
+                    )?;
+                }
+                if let Some(ref pool) = self.ep_pool {
+                    pool.wait_all()?;
+                }
+            }
+
+            let mut sub_off = 0usize;
+            while sub_off < gemm_cur {
+                let cur = (gemm_cur - sub_off).min(gather_cap);
+                let off = gemm_off + sub_off;
+                if split_gemm_gather {
+                    if let Some(ref mut pool) = self.ep_pool {
+                        pool.dispatch(|_| super::ep_mesh::EpCommand::DpGatherVocabChunk {
+                            row_off: sub_off | DP_GATHER_SLICE_ONLY_FLAG,
+                            n_rows: cur,
+                        });
+                    }
+                    let dp = self.dp_scratch.as_ref().expect("dp_scratch allocated");
+                    // SAFETY: `sub_off + cur <= gemm_cur <= dp.max_global_b.min(DP_LM_HEAD_CHUNK)`.
+                    let src_ptr =
+                        unsafe { dp.local_logits.as_ptr().add(sub_off * self.head_local_vocab) };
+                    check_cuda(
+                        // SAFETY: gathers `cur <= gather_cap` rows into slot 0 (`scratch.logits`, sized for `max_batch.min(64)` rows).
+                        unsafe {
+                            ffi::ds_p2p_gather_vocab_f32(
+                                0,
+                                0,
+                                src_ptr,
+                                count_i32(cur),
+                                count_i32(self.head_vocab_offset),
+                                count_i32(self.head_local_vocab),
+                                count_i32(vocab),
+                                self.stream.raw(),
+                            )
+                        },
+                        "dp_gather_vocab_slice",
+                    )?;
+                } else {
+                    if let Some(ref mut pool) = self.ep_pool {
+                        pool.dispatch(|_| super::ep_mesh::EpCommand::DpGatherVocabChunk {
+                            row_off: off,
+                            n_rows: cur,
+                        });
+                    }
+                    let dp = self.dp_scratch.as_ref().expect("dp_scratch allocated");
+                    if let Some(ref head) = self.head_weight {
+                        check_cuda(
+                            // SAFETY: `off + cur <= b_global`; `dp.local_logits` holds `>= cur` rows.
+                            unsafe {
+                                ffi::ds_cublaslt_bf16_gemm_f32(
+                                    dp.h_norm_global.as_ptr().add(off * ds41::HIDDEN_SIZE),
+                                    head.as_ptr(),
+                                    dp.local_logits.as_ptr().cast_mut(),
+                                    count_i32(cur),
+                                    count_i32(self.head_local_vocab),
+                                    count_i32(ds41::HIDDEN_SIZE),
+                                    self.stream.raw(),
+                                )
+                            },
+                            "dp_lm_head_chunk",
+                        )?;
+                    }
+                    check_cuda(
+                        // SAFETY: gathers `cur` rows from `dp.local_logits[0..cur]` into slot 0 (`scratch.logits`).
+                        unsafe {
+                            ffi::ds_p2p_gather_vocab_f32(
+                                0,
+                                0,
+                                dp.local_logits.as_ptr(),
+                                count_i32(cur),
+                                count_i32(self.head_vocab_offset),
+                                count_i32(self.head_local_vocab),
+                                count_i32(vocab),
+                                self.stream.raw(),
+                            )
+                        },
+                        "dp_gather_vocab_chunk",
+                    )?;
+                }
+                // Apply optional logit mask rows if present (note: masks were staged in original order;
+                // apply per-row mask when `mask_rows > 0` by checking original indices).
+                if mask_rows > 0 {
+                    // Masks are only non-empty for constrained sequences; rare path, apply per row.
+                    let mask_words = vocab.div_ceil(32);
+                    for ci in 0..cur {
+                        let orig_i = packed_orig_idx[off + ci];
+                        let mask_row = if mask_rows == 1 && b_global > 1 {
+                            if orig_i + 1 == b_global { Some(0) } else { None }
+                        } else if orig_i < mask_rows {
+                            Some(orig_i)
+                        } else {
+                            None
+                        };
+                        if let Some(mr) = mask_row {
+                            check_cuda(
+                                // SAFETY: `ci < cur <= scratch.max_batch` and `mr < mask_rows`.
+                                unsafe {
+                                    ffi::ds_apply_logit_mask_f32(
+                                        self.scratch.logits.as_ptr().cast_mut().add(ci * vocab),
+                                        self.scratch.d_logit_mask.as_ptr().add(mr * mask_words),
+                                        1,
+                                        count_i32(vocab),
+                                        self.stream.raw(),
+                                    )
+                                },
+                                "dp_apply_logit_mask",
+                            )?;
+                        }
+                    }
+                }
+                let mut chunk_temps = vec![0.0f32; cur];
+                let mut chunk_top_ps = vec![1.0f32; cur];
+                let mut chunk_rngs = vec![0u64; cur];
+                for ci in 0..cur {
+                    let orig_i = packed_orig_idx[off + ci];
+                    chunk_temps[ci] = temperatures[orig_i];
+                    chunk_top_ps[ci] = top_ps[orig_i];
+                    chunk_rngs[ci] = rng_states[orig_i];
+                }
+                let mut chunk_out = vec![0u32; cur];
+                let skip_unused_argmax = batch_reject_rows.len() == 1
+                    && batch_reject_rows[0].stream_idx == usize::MAX
+                    && off == 0
+                    && cur == b_global;
+                if !skip_unused_argmax {
+                    if chunk_temps.iter().all(|&t| t <= 1e-4) {
+                        check_cuda(
+                            // SAFETY: `scratch.logits` and `scratch.out_ids` sized for `cur <= scratch.max_batch`.
+                            unsafe {
+                                ffi::ds_argmax_f32(
+                                    self.scratch.logits.as_ptr(),
+                                    self.scratch.out_ids.as_mut_ptr(),
+                                    count_i32(cur),
+                                    count_i32(vocab),
+                                    self.stream.raw(),
+                                )
+                            },
+                            "dp_argmax_chunk",
+                        )?;
+                        self.stream.sync()?;
+                        chunk_out.copy_from_slice(&self.scratch.out_ids.as_slice()[..cur]);
+                    } else {
+                        self.sample_logits_on_gpu(
+                            cur,
+                            &chunk_temps,
+                            &chunk_top_ps,
+                            &mut chunk_rngs,
+                            &mut chunk_out,
+                        )?;
+                    }
+                }
+                if !batch_reject_rows.is_empty() && off == 0 && cur == b_global {
+                    let dsp = self.dspark.as_ref().context("dspark not loaded")?;
+                    let k_prob_draft = ds41::DSPARK_BLOCK_SIZE;
+                    for row in batch_reject_rows {
+                        let packed_row_off = packed_orig_idx
+                            .iter()
+                            .position(|&oi| oi == row.row_off)
+                            .unwrap_or(row.row_off);
+                        if row.stream_idx == usize::MAX {
+                            check_cuda(
+                                // SAFETY: single-stream B=6 stochastic verify on gathered Rank-0 `scratch.logits`.
+                                unsafe {
+                                    ffi::ds_dspark_reject_sample_b6_reuse_f32(
+                                        self.scratch.logits.as_ptr().add(packed_row_off * vocab),
+                                        dsp.draft_logits.as_ptr(),
+                                        dsp.d_out_ids.as_ptr().add(1),
+                                        dsp.d_reject_params.as_ptr(),
+                                        dsp.d_reject_tokens.as_ptr().cast_mut(),
+                                        dsp.d_reject_count.as_ptr().cast_mut(),
+                                        count_i32(vocab),
+                                        self.stream.raw(),
+                                    )
+                                },
+                                "dp_dspark_reject_sample_b6_reuse_f32",
+                            )?;
+                        } else {
+                            check_cuda(
+                                // SAFETY: batched B<=8 stochastic verify on gathered Rank-0 `scratch.logits`.
+                                unsafe {
+                                    ffi::ds_dspark_reject_sample_k_reuse_f32(
+                                        self.scratch.logits.as_ptr().add(packed_row_off * vocab),
+                                        dsp.draft_logits_batch
+                                            .as_ptr()
+                                            .add(row.stream_idx * k_prob_draft * vocab),
+                                        dsp.d_batch_draft_ids
+                                            .as_ptr()
+                                            .add(row.stream_idx * k_prob_draft),
+                                        dsp.d_reject_params.as_ptr().add(row.stream_idx * 8),
+                                        dsp.d_reject_tokens
+                                            .as_ptr()
+                                            .cast_mut()
+                                            .add(row.stream_idx * 6),
+                                        dsp.d_reject_count
+                                            .as_ptr()
+                                            .cast_mut()
+                                            .add(row.stream_idx),
+                                        count_i32(row.k_steps),
+                                        count_i32(12 + row.stream_idx * k_prob_draft),
+                                        count_i32(vocab),
+                                        self.stream.raw(),
+                                    )
+                                },
+                                "dp_dspark_reject_sample_k_reuse_f32",
+                            )?;
+                        }
+                    }
+                    self.stream.sync()?;
+                }
+                if let Some(ref pool) = self.ep_pool {
+                    pool.wait_all()?;
+                }
+                for ci in 0..cur {
+                    let orig_i = packed_orig_idx[off + ci];
+                    out[orig_i] = chunk_out[ci];
+                    rng_states[orig_i] = chunk_rngs[ci];
+                }
+                sub_off += cur;
+            }
+            gemm_off += gemm_cur;
+        }
+        Ok(out)
+    }
+
+    /// Worker-side execution of `EpCommand::DpForwardRealStep` on ranks `1..ep_size`.
+    pub(super) fn worker_dp_forward_real_step(&mut self, cmd: &DpWorkerStepCmd) -> Result<()> {
+        if !cmd.token_ids.is_empty() {
+            self.scratch.d_token_ids.as_mut_slice()[..cmd.token_ids.len()]
+                .copy_from_slice(&cmd.token_ids);
+        }
+        if cmd.local_b > 0 {
+            self.scratch.d_pos_ids.as_mut_slice()[..cmd.local_b]
+                .copy_from_slice(&cmd.pos_ids[..cmd.local_b]);
+            self.scratch.d_seq_slots.as_mut_slice()[..cmd.local_b]
+                .copy_from_slice(&cmd.seq_slots[..cmd.local_b]);
+        }
+        if !cmd.inv_temps.is_empty()
+            && let Some(ref mut dp) = self.dp_scratch
+        {
+            dp.inv_temps.as_mut_slice()[..cmd.b_global].copy_from_slice(&cmd.inv_temps[..cmd.b_global]);
+            dp.rng_seeds.as_mut_slice()[..cmd.b_global].copy_from_slice(&cmd.rng_seeds[..cmd.b_global]);
+        }
+        let base_mode_tag: u8 = if cmd.encoder_only {
+            3
+        } else if cmd.skip_lm_head {
+            2
+        } else if cmd.lm_head_mode == LmHeadMode::ProgressiveMxfp8Greedy {
+            4
+        } else if cmd.lm_head_mode == LmHeadMode::ShardedGreedyArgmax {
+            1
+        } else {
+            0
+        };
+        let has_cold_uva = self.loaded_uva_experts > 0;
+        if has_cold_uva && !self.pending_swaps.is_empty() {
+            self.commit_completed_hot_swaps()?;
+        }
+        let use_dbo = dp_use_dbo(
+            cmd.b_global,
+            &cmd.rank_counts,
+            self.ep_size,
+            cmd.skip_lm_head,
+            cmd.encoder_only,
+            has_cold_uva,
+        );
+        let use_gc_dec = !use_dbo
+            && dp_use_gc_decode(
+                cmd.b_global,
+                self.ep_size,
+                cmd.skip_lm_head,
+                cmd.encoder_only,
+                has_cold_uva,
+            );
+        let mode_tag: u8 =
+            base_mode_tag | (cmd.ctx_bucket << 3) | (u8::from(use_gc_dec) << 7);
+        let gkey = dp_graph_key(&cmd.rank_counts, self.ep_size, mode_tag);
+        if use_dbo {
+            self.warm_dp_dbo_plans_synced(cmd.local_b, cmd.b_global, &cmd.rank_counts, self.ep_size)?;
+            self.record_dp_full_step(
+                cmd.local_b,
+                cmd.b_global,
+                cmd.engram_row_off,
+                &cmd.rank_counts,
+                cmd.lm_head_mode,
+                cmd.skip_lm_head,
+                cmd.encoder_only,
+                cmd.ctx_bucket,
+                &self.gc_compute_stream,
+            )?;
+            self.gc_compute_stream.sync()?;
+            return Ok(());
+        }
+        let graph_hit = !has_cold_uva
+            && self
+                .dp_scratch
+                .as_ref()
+                .is_some_and(|d| d.graphs.contains_key(&gkey));
+        if graph_hit {
+            let launch_st = if use_gc_dec {
+                &self.gc_compute_stream
+            } else {
+                &self.stream
+            };
+            self.dp_scratch
+                .as_ref()
+                .expect("checked Some")
+                .graphs[&gkey]
+                .launch(launch_st)?;
+            launch_st.sync()?;
+            return Ok(());
+        }
+        // Pre-warm all cuBLASLt heuristics & lazy CUBINs on this idle GPU before Layer 0's P2P Ring!
+        let single_owner_tp = dp_single_owner_tp_rank(
+            cmd.b_global,
+            &cmd.rank_counts,
+            self.ep_size,
+            self.scratch.max_batch,
+            cmd.encoder_only,
+            has_cold_uva,
+        );
+        let warm_local_b = if single_owner_tp.is_some() {
+            cmd.b_global
+        } else {
+            cmd.local_b
+        };
+        let attn_ag_halves = dp_use_attn_ag_overlap(
+            cmd.b_global,
+            &cmd.rank_counts,
+            self.ep_size,
+            cmd.skip_lm_head,
+            cmd.encoder_only,
+            has_cold_uva,
+        )
+        .then(|| {
+            let (_, rc0, _, rc1) =
+                dp_split_attn_ag_counts(&cmd.rank_counts, self.ep_size, cmd.encoder_only);
+            (idx_usize(rc0[self.ep_rank]), idx_usize(rc1[self.ep_rank]))
+        });
+        self.warm_dp_step_plans_synced(
+            warm_local_b,
+            cmd.b_global,
+            cmd.rank_counts[0],
+            attn_ag_halves,
+            use_gc_dec,
+        )?;
+        let phase_prof_worker = {
+            static WPP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *WPP.get_or_init(|| {
+                std::env::var("SAGE_PHASE_PROFILE").is_ok_and(|v| v == "1" || v == "true")
+            })
+        };
+        let engram_raw_cap_rows = engram_use_raw_mxfp8(cmd.b_global).then_some(cmd.b_global);
+        if phase_prof_worker
+            && !use_gc_dec
+            && !cmd.encoder_only
+            && !dp_use_attn_ag_overlap(
+                cmd.b_global,
+                &cmd.rank_counts,
+                self.ep_size,
+                cmd.skip_lm_head,
+                cmd.encoder_only,
+                has_cold_uva,
+            )
+            && cmd.b_global >= 128
+        {
+            let eff_max_ctx = dp_eff_max_ctx(cmd.ctx_bucket, self.scratch.max_seq_len);
+            let n_layers = self.layers.len();
+            let mut l_evs: Vec<[CudaEvent; 9]> = Vec::with_capacity(n_layers);
+            for _ in 0..n_layers {
+                l_evs.push([
+                    CudaEvent::new_timed()?,
+                    CudaEvent::new_timed()?,
+                    CudaEvent::new_timed()?,
+                    CudaEvent::new_timed()?,
+                    CudaEvent::new_timed()?,
+                    CudaEvent::new_timed()?,
+                    CudaEvent::new_timed()?,
+                    CudaEvent::new_timed()?,
+                    CudaEvent::new_timed()?,
+                ]);
+            }
+            let dp = self.dp_scratch.as_ref().context("dp_scratch")?;
+            let d = count_i32(ds41::HIDDEN_SIZE);
+            let s = self.stream.raw();
+            let allow_dspark_seed =
+                cmd.skip_lm_head || (cmd.local_b <= 1024 && cmd.b_global <= 2048);
+            let mut dspark_seed_inflight = false;
+            for lid in 0..n_layers {
+                l_evs[lid][0].record(&self.stream)?;
+                if cmd.local_b > 0 {
+                    let _ = self.record_layer_attn_inner(
+                        lid,
+                        cmd.local_b,
+                        cmd.engram_row_off,
+                        engram_raw_cap_rows,
+                        true,
+                        true,
+                        eff_max_ctx,
+                        &self.stream,
+                        None,
+                    )?;
+                }
+                l_evs[lid][1].record(&self.stream)?;
+                let m_arr = [
+                    CudaEvent::new_timed()?,
+                    CudaEvent::new_timed()?,
+                    CudaEvent::new_timed()?,
+                    CudaEvent::new_timed()?,
+                    CudaEvent::new_timed()?,
+                    CudaEvent::new_timed()?,
+                ];
+                self.record_layer_moe_dp(
+                    lid,
+                    cmd.b_global,
+                    &cmd.rank_counts,
+                    &self.stream,
+                    Some(&m_arr),
+                )?;
+                let [m0, m1, m2, m3, m4, m5] = m_arr;
+                l_evs[lid][2] = m0;
+                l_evs[lid][3] = m1;
+                l_evs[lid][4] = m2;
+                l_evs[lid][5] = m3;
+                l_evs[lid][6] = m4;
+                l_evs[lid][7] = m5;
+                if cmd.local_b > 0 {
+                    dspark_seed_inflight |= self.record_layer_post_moe_local_dp(
+                        lid,
+                        cmd.local_b,
+                        true,
+                        allow_dspark_seed,
+                        &self.stream,
+                    )?;
+                }
+                l_evs[lid][8].record(&self.stream)?;
+            }
+            if !cmd.skip_lm_head && self.head_weight.is_some() {
+                check_cuda(
+                    unsafe {
+                        ffi::ds_p2p_allgather_var_bf16(
+                            count_i32(self.ep_rank),
+                            self.scratch.h_norm.as_ptr(),
+                            dp.h_norm_global.as_ptr().cast_mut(),
+                            cmd.rank_counts.as_ptr(),
+                            d,
+                            s,
+                        )
+                    },
+                    "worker_dp_p2p_allgather_final_norm",
+                )?;
+                self.record_dp_lm_head_select(cmd.b_global, cmd.lm_head_mode, &self.stream)?;
+            }
+            if dspark_seed_inflight {
+                self.ev_join_ffn.wait_on(&self.stream)?;
+            }
+            self.stream.sync()?;
+            let (mut attn_us, mut ag_us, mut unp_us, mut w13_us, mut w2_us, mut rsexp_us, mut post_us) =
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            let mut layer_moe_us: Vec<(usize, f64)> = Vec::with_capacity(n_layers);
+            for (lid, ev) in l_evs.iter().enumerate() {
+                attn_us += ev[1].elapsed_us(&ev[0]).unwrap_or(0.0);
+                ag_us += ev[2].elapsed_us(&ev[1]).unwrap_or(0.0);
+                unp_us += ev[3].elapsed_us(&ev[2]).unwrap_or(0.0);
+                let lw13 = ev[4].elapsed_us(&ev[3]).unwrap_or(0.0);
+                let lw2 = ev[6].elapsed_us(&ev[4]).unwrap_or(0.0);
+                w13_us += lw13;
+                w2_us += lw2;
+                rsexp_us += ev[7].elapsed_us(&ev[6]).unwrap_or(0.0);
+                post_us += ev[8].elapsed_us(&ev[7]).unwrap_or(0.0);
+                layer_moe_us.push((lid, (lw13 + lw2) / 1e3));
+            }
+            layer_moe_us.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let top3: Vec<String> = layer_moe_us
+                .iter()
+                .take(3)
+                .map(|(l, ms)| format!("L{l}:{ms:.2}ms"))
+                .collect();
+            tracing::info!(
+                rank = self.ep_rank,
+                b_global = cmd.b_global,
+                attn_ms = format_args!("{:.2}", attn_us / 1e3),
+                ag_ms = format_args!("{:.2}", ag_us / 1e3),
+                unp_ms = format_args!("{:.2}", unp_us / 1e3),
+                w13_ms = format_args!("{:.2}", w13_us / 1e3),
+                w2_ms = format_args!("{:.2}", w2_us / 1e3),
+                rs_exp_ms = format_args!("{:.2}", rsexp_us / 1e3),
+                post_ms = format_args!("{:.2}", post_us / 1e3),
+                top3_moe = ?top3,
+                "SAGE_PHASE_PROFILE_RANK"
+            );
+        } else {
+            let run_st = if use_gc_dec {
+                &self.gc_compute_stream
+            } else {
+                &self.stream
+            };
+            self.record_dp_full_step(
+                cmd.local_b,
+                cmd.b_global,
+                cmd.engram_row_off,
+                &cmd.rank_counts,
+                cmd.lm_head_mode,
+                cmd.skip_lm_head,
+                cmd.encoder_only,
+                cmd.ctx_bucket,
+                run_st,
+            )?;
+            run_st.sync()?;
+        }
+        if has_cold_uva && !self.is_probe_mode && !self.in_warmup {
+            let max_sw = if cmd.b_global <= 24 { 8 } else { 0 };
+            self.step_async_hot_swap(max_sw, 2)?;
+        }
+        let should_capture = if has_cold_uva {
+            false
+        } else if let Some(ref mut dp) = self.dp_scratch {
+            let hits = dp.shape_hits.entry(gkey).or_insert(0);
+            *hits = hits.saturating_add(1);
+            let sym = is_symmetric_counts(&cmd.rank_counts, self.ep_size);
+            let min_hits = if cmd.b_global <= 32 {
+                1
+            } else if cmd.b_global > 64 {
+                4
+            } else {
+                2
+            };
+            dp.graphs.len() < DP_MAX_CACHED_GRAPHS && (sym || *hits >= min_hits)
+        } else {
+            false
+        };
+        if should_capture {
+            let cap_st = if use_gc_dec {
+                &self.gc_compute_stream
+            } else {
+                &self.stream
+            };
+            let g = CudaGraphExec::capture(cap_st, |st| {
+                self.record_dp_full_step(
+                    cmd.local_b,
+                    cmd.b_global,
+                    cmd.engram_row_off,
+                    &cmd.rank_counts,
+                    cmd.lm_head_mode,
+                    cmd.skip_lm_head,
+                    cmd.encoder_only,
+                    cmd.ctx_bucket,
+                    st,
+                )
+            })?;
+            if let Some(ref mut dp) = self.dp_scratch {
+                dp.graphs.insert(gkey, g);
+            }
+        }
+        Ok(())
+    }
+
+    /// Worker-side execution of `EpCommand::DpGatherVocabChunk` for stochastic/masked DP steps.
+    pub(super) fn worker_dp_gather_vocab_chunk(&mut self, row_off: usize, n_rows: usize) -> Result<()> {
+        let dp = self
+            .dp_scratch
+            .as_ref()
+            .context("dp_scratch not allocated")?;
+        let gemm_only = (row_off & DP_GATHER_GEMM_ONLY_FLAG) != 0;
+        let slice_only = (row_off & DP_GATHER_SLICE_ONLY_FLAG) != 0;
+        let raw_off = row_off & DP_GATHER_ROW_OFF_MASK;
+        if !slice_only
+            && let Some(ref head) = self.head_weight
+        {
+            // SAFETY: `raw_off + n_rows <= dp.max_global_b`.
+            let h_ptr = unsafe { dp.h_norm_global.as_ptr().add(raw_off * ds41::HIDDEN_SIZE) };
+            check_cuda(
+                // SAFETY: computes `[n_rows, head_local_vocab]` directly into `dp.local_logits[0..n_rows]`.
+                unsafe {
+                    ffi::ds_cublaslt_bf16_gemm_f32(
+                        h_ptr,
+                        head.as_ptr(),
+                        dp.local_logits.as_ptr().cast_mut(),
+                        count_i32(n_rows),
+                        count_i32(self.head_local_vocab),
+                        count_i32(ds41::HIDDEN_SIZE),
+                        self.stream.raw(),
+                    )
+                },
+                "worker_dp_lm_head_chunk",
+            )?;
+        }
+        if gemm_only {
+            return Ok(());
+        }
+        let src_logits = if slice_only {
+            // SAFETY: `raw_off + n_rows <= dp.max_global_b.min(DP_LM_HEAD_CHUNK)`.
+            unsafe { dp.local_logits.as_ptr().add(raw_off * self.head_local_vocab) }
+        } else {
+            dp.local_logits.as_ptr()
+        };
+        check_cuda(
+            // SAFETY: pushes `[n_rows, head_local_vocab]` directly into Rank 0's registered `scratch.logits`.
+            unsafe {
+                ffi::ds_p2p_gather_vocab_f32(
+                    count_i32(self.ep_rank),
+                    0,
+                    src_logits,
+                    count_i32(n_rows),
+                    count_i32(self.head_vocab_offset),
+                    count_i32(self.head_local_vocab),
+                    count_i32(ds41::VOCAB_SIZE),
+                    self.stream.raw(),
+                )
+            },
+            "worker_dp_gather_vocab_chunk",
+        )?;
+        self.stream.sync()?;
+        Ok(())
+    }
+
+    /// Broadcasts `owner_rank`'s `[k, 5120]` BF16 `h_norm` across all `ep_size` GPUs in ring-safe
+    /// strips (`<= 2048` tokens/strip -> fits cleanly in `40 MiB` P2P ring `recv_buf`)!
+    pub(super) fn dp_prefill_broadcast_h_norm(
+        &self,
+        owner_rank: usize,
+        h_norm_ptr: *mut u16,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        const STRIP: usize = 2048;
+        let d = ds41::HIDDEN_SIZE;
+        let mut off = 0usize;
+        while off < k {
+            let cur = (k - off).min(STRIP);
+            let mut rc = [0i32; 16];
+            rc[owner_rank] = count_i32(cur);
+            // SAFETY: `h_norm_ptr` has `k * d` BF16 elements on every rank (`prefill_scratch.h_norm`).
+            let p = unsafe { h_norm_ptr.add(off * d) };
+            check_cuda(
+                unsafe {
+                    ffi::ds_p2p_allgather_var_bf16(
+                        count_i32(self.ep_rank),
+                        p,
+                        p,
+                        rc.as_ptr(),
+                        count_i32(d),
+                        stream.raw(),
+                    )
+                },
+                "dp_prefill_bcast_h_norm",
+            )?;
+            off += cur;
+        }
+        Ok(())
+    }
+
+    /// Reduce-scatters `(sub_out_bf16 + sub_out_f32)` across all `ep_size` GPUs back into
+    /// `owner_rank`'s `dst_bf16` in ring-safe strips (`<= 2048` tokens/strip)!
+    pub(super) fn dp_prefill_reducescatter_ffn(
+        &self,
+        owner_rank: usize,
+        work_bf16: *mut u16,
+        src_f32: *const f32,
+        dst_bf16: *mut u16,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        const STRIP: usize = 2048;
+        let d = ds41::HIDDEN_SIZE;
+        let mut off = 0usize;
+        while off < k {
+            let cur = (k - off).min(STRIP);
+            let mut rc = [0i32; 16];
+            rc[owner_rank] = count_i32(cur);
+            // SAFETY: all buffers hold `k * d` elements in `prefill_scratch`.
+            let wb = unsafe { work_bf16.add(off * d) };
+            let sf = unsafe { src_f32.add(off * d) };
+            let db = unsafe { dst_bf16.add(off * d) };
+            check_cuda(
+                unsafe {
+                    ffi::ds_p2p_reducescatter_var_add_f32_to_bf16(
+                        count_i32(self.ep_rank),
+                        wb,
+                        sf,
+                        db,
+                        rc.as_ptr(),
+                        count_i32(d),
+                        stream.raw(),
+                    )
+                },
+                "dp_prefill_rs_ffn",
+            )?;
+            off += cur;
+        }
+        Ok(())
+    }
+
+    /// Pre-warms every cuBLASLt `(M, N, K)` GEMM heuristic used in `forward_real_prefill_large`
+    /// for all distinct strip sizes (`strip_cap`, `k % strip_cap`, `dec_k % strip_cap`) on this
+    /// rank BEFORE entering Layer 0, then synchronizes all `ep_size` CPU threads on `ep_barrier`
+    /// so no rank can ever trigger `cuLibraryLoadData()` while another GPU is spinning in P2P Ring!
+    pub(super) fn warm_prefill_cublaslt_and_sync(
+        &mut self,
+        k: usize,
+        dec_k: usize,
+        is_owner: bool,
+    ) -> Result<()> {
+        if self.ep_size <= 1 || self.layers.is_empty() {
+            return Ok(());
+        }
+        let Some(ps) = self.prefill_scratch.as_ref() else {
+            return Ok(());
+        };
+        let strip_cap = ps.strip_m;
+        let mut shapes = [0usize; 4];
+        let mut n_shapes = 0usize;
+        for raw in [k, dec_k] {
+            if raw == 0 {
+                continue;
+            }
+            for cand in [raw.min(strip_cap), raw % strip_cap] {
+                if cand > 0 && !shapes[..n_shapes].contains(&cand) {
+                    shapes[n_shapes] = cand;
+                    n_shapes += 1;
+                }
+            }
+        }
+        let mut any_warmed = false;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let s = self.stream.raw();
+        for &wm in &shapes[..n_shapes] {
+            if self.warmed_prefill_m.contains(&(is_owner, wm)) {
+                continue;
+            }
+            any_warmed = true;
+            let sm = count_i32(wm);
+            let l0 = &self.layers[0];
+            // Shared expert + router gate (executed on ALL ranks).
+            let _ = unsafe {
+                ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
+                    ps.h_norm.as_ptr(),
+                    l0.shared_w13.weight.as_ptr(),
+                    l0.shared_w13.scale_swizzled.as_ptr(),
+                    ps.ffn_gate.as_ptr().cast_mut(),
+                    sm,
+                    count_i32(l0.shared_w13.n),
+                    count_i32(l0.shared_w13.k),
+                    s,
+                )
+            };
+            let _ = unsafe {
+                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                    l0.shared_w2.weight.as_ptr(),
+                    l0.shared_w2.scale_swizzled.as_ptr(),
+                    ps.sub_out.as_ptr().cast_mut(),
+                    sm,
+                    count_i32(l0.shared_w2.n),
+                    count_i32(l0.shared_w2.k),
+                    s,
+                )
+            };
+            let _ = unsafe {
+                ffi::ds_cublaslt_bf16_gemm_f32(
+                    ps.h_norm.as_ptr(),
+                    l0.gate_weight.as_ptr(),
+                    ps.gate_logits.as_ptr().cast_mut(),
+                    sm,
+                    count_i32(ds41::N_ROUTED_EXPERTS),
+                    d,
+                    s,
+                )
+            };
+            if is_owner {
+                // Attention + MLA + Indexer + Engram GEMMs executed on the owner rank.
+                let _ = unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                        l0.wq_a_kv.weight.as_ptr(),
+                        l0.wq_a_kv.scale_swizzled.as_ptr(),
+                        ps.qr.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(l0.wq_a_kv.n),
+                        count_i32(l0.wq_a_kv.k),
+                        s,
+                    )
+                };
+                let _ = unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                        l0.wq_b.weight.as_ptr(),
+                        l0.wq_b.scale_swizzled.as_ptr(),
+                        ps.q_bf16_ptr(),
+                        sm,
+                        count_i32(l0.wq_b.n),
+                        count_i32(l0.wq_b.k),
+                        s,
+                    )
+                };
+                let _ = unsafe {
+                    ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+                        l0.wo_a.weight.as_ptr(),
+                        l0.wo_a.scale_swizzled.as_ptr(),
+                        ps.o_lora.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(ds41::O_GROUPS),
+                        count_i32(ds41::O_LORA_RANK),
+                        count_i32(ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS),
+                        s,
+                    )
+                };
+                let _ = unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                        ps.o_lora.as_ptr(),
+                        l0.wo_b.weight.as_ptr(),
+                        l0.wo_b.scale_swizzled.as_ptr(),
+                        ps.sub_out.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(l0.wo_b.n),
+                        count_i32(l0.wo_b.k),
+                        s,
+                    )
+                };
+                if let Some(eng) = self.layers.iter().find_map(|l| l.engram.as_ref()) {
+                    // `eng.wkv.k` is `ENGRAM_HASH_COLS * ENGRAM_HEAD_DIM = 6144 > HIDDEN_SIZE (5120)`;
+                    // use `ps.h_hc` (`[max_m, 4 * 5120]`) which safely covers `wm * 6144` BF16 elements!
+                    let _ = unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                            ps.h_hc.as_ptr(),
+                            eng.wkv.weight.as_ptr(),
+                            eng.wkv.scale_swizzled.as_ptr(),
+                            ps.engram_kv_proj.as_ptr().cast_mut(),
+                            sm,
+                            count_i32(eng.wkv.n),
+                            count_i32(eng.wkv.k),
+                            s,
+                        )
+                    };
+                }
+                if let Some((comp, idx)) = self.layers.iter().find_map(|l| {
+                    l.compressor.as_ref().zip(l.indexer.as_ref())
+                }) {
+                    let _ = unsafe {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            ps.h_norm.as_ptr(),
+                            comp.wkv.as_ptr(),
+                            ps.comp_kv_f32.as_ptr().cast_mut(),
+                            sm,
+                            count_i32(ds41::HEAD_DIM),
+                            d,
+                            s,
+                        )
+                    };
+                    if let Some(ref wk) = idx.wk {
+                        let _ = unsafe {
+                            ffi::ds_cublaslt_bf16_gemm_f32(
+                                ps.comp_latent.as_ptr(),
+                                wk.as_ptr(),
+                                ps.idx_k_raw_f32.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(ds41::INDEX_HEAD_DIM),
+                                count_i32(ds41::HEAD_DIM),
+                                s,
+                            )
+                        };
+                    }
+                    let _ = unsafe {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            ps.h_norm.as_ptr(),
+                            idx.weights_proj.as_ptr(),
+                            ps.idx_w_f32.as_ptr().cast_mut(),
+                            sm,
+                            count_i32(ds41::INDEX_N_HEADS),
+                            d,
+                            s,
+                        )
+                    };
+                    let _ = unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                            idx.wq_b.weight.as_ptr(),
+                            idx.wq_b.scale_swizzled.as_ptr(),
+                            ps.idx_q_bf16.as_ptr().cast_mut(),
+                            sm,
+                            count_i32(idx.wq_b.n),
+                            count_i32(idx.wq_b.k),
+                            s,
+                        )
+                    };
+                }
+            }
+            self.warmed_prefill_m.insert((is_owner, wm));
+        }
+        let sync_res = if any_warmed {
+            self.stream.sync()
+        } else {
+            Ok(())
+        };
+        // Always synchronize all `ep_size` threads before returning (even on CUDA error!) so no
+        // sibling rank can ever deadlock on `ep_barrier` if one rank hit a stream error.
+        if let Some(ref bar) = self.ep_barrier {
+            bar.wait();
+        }
+        sync_res?;
+        Ok(())
+    }
+
+    /// Non-owner DP helper for `forward_real_prefill_large`: skips Attention & KV completely and
+    /// participates ONLY in per-layer `h_norm` broadcast -> EP=N routed MoE + sliced shared expert
+    /// -> Reduce-Scatter back to `owner_rank` (+ final-token vocab-sharded `lm_head` when `is_final`)!
+    pub(super) fn dp_prefill_large_moe_helper(
+        &mut self,
+        owner_rank: usize,
+        k: usize,
+        active_layers: usize,
+        dec_off: usize,
+        dec_k: usize,
+        is_final: bool,
+    ) -> Result<()> {
+        self.warm_prefill_cublaslt_and_sync(k, dec_k, false)?;
+        let ps = self
+            .prefill_scratch
+            .as_ref()
+            .context("prefill_scratch required for dp_prefill_large_moe_helper")?;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let inter = count_i32(ds41::MOE_INTERMEDIATE_SIZE);
+        let topk = count_i32(ds41::NUM_EXPERTS_PER_TOK);
+        let s = self.stream.raw();
+
+        for lid in 0..active_layers {
+            let is_last = lid + 1 == self.layers.len();
+            if is_last && !is_final {
+                continue;
+            }
+            let cur_k = if lid >= super::ENC_SWA_LAYERS && dec_k > 0 {
+                dec_k
+            } else {
+                k
+            };
+            let _ = dec_off;
+            let layer = &self.layers[lid];
+            let n_loaded = count_i32(layer.n_routed_experts);
+            let shared_inter = count_i32(layer.shared_w2.k);
+
+            // 1. Receive `owner_rank`'s `[cur_k, 5120]` BF16 `h_norm` over 1-to-1 Ring!
+            self.dp_prefill_broadcast_h_norm(owner_rank, ps.h_norm.as_ptr().cast_mut(), cur_k, &self.stream)?;
+
+            // 2. Phase 6: Sliced shared expert on `self.stream` BEFORE Phase 7 (`gate_logits`) and
+            //    Phase 8 (`q_or_shared`), strictly honoring `PrefillScratch._transient_arena` coloring!
+            let strip_cap = ps.strip_m;
+            let mut sh_off = 0usize;
+            while sh_off < cur_k {
+                let sh_cur = (cur_k - sh_off).min(strip_cap);
+                check_cuda(
+                    // SAFETY: live prefill scratch buffers sliced by `sh_off..sh_off+sh_cur`.
+                    unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
+                            ps.h_norm.as_ptr().add(sh_off * ds41::HIDDEN_SIZE),
+                            layer.shared_w13.weight.as_ptr(),
+                            layer.shared_w13.scale_swizzled.as_ptr(),
+                            ps.ffn_gate.as_ptr().cast_mut(),
+                            count_i32(sh_cur),
+                            count_i32(layer.shared_w13.n),
+                            count_i32(layer.shared_w13.k),
+                            s,
+                        )
+                    },
+                    "dp_pf_shared_w13",
+                )?;
+                check_cuda(
+                    unsafe {
+                        ffi::ds_swiglu_stacked_mxfp8_aux(
+                            ps.ffn_gate.as_ptr(),
+                            count_i32(sh_cur),
+                            shared_inter,
+                            ds41::SWIGLU_LIMIT,
+                            s,
+                        )
+                    },
+                    "dp_pf_shared_swiglu",
+                )?;
+                check_cuda(
+                    unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                            layer.shared_w2.weight.as_ptr(),
+                            layer.shared_w2.scale_swizzled.as_ptr(),
+                            ps.sub_out.as_ptr().cast_mut().add(sh_off * ds41::HIDDEN_SIZE),
+                            count_i32(sh_cur),
+                            count_i32(layer.shared_w2.n),
+                            count_i32(layer.shared_w2.k),
+                            s,
+                        )
+                    },
+                    "dp_pf_shared_w2",
+                )?;
+                sh_off += sh_cur;
+            }
+
+            // 3. Phase 7 + Phase 8: router gate + top-k + EP=N SM120 FP4 Tensor Core MoE!
+            let mut g_off = 0usize;
+            while g_off < cur_k {
+                let g_cur = (cur_k - g_off).min(strip_cap);
+                check_cuda(
+                    unsafe {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            ps.h_norm.as_ptr().add(g_off * ds41::HIDDEN_SIZE),
+                            layer.gate_weight.as_ptr(),
+                            ps.gate_logits.as_ptr().cast_mut(),
+                            count_i32(g_cur),
+                            count_i32(ds41::N_ROUTED_EXPERTS),
+                            d,
+                            s,
+                        )
+                    },
+                    "dp_pf_gate",
+                )?;
+                check_cuda(
+                    unsafe {
+                        ffi::ds_moe_gate_topk(
+                            ps.gate_logits.as_ptr(),
+                            layer.gate_bias.as_ptr(),
+                            ps.moe_weights.as_ptr().cast_mut().add(g_off * ds41::NUM_EXPERTS_PER_TOK),
+                            ps.moe_indices.as_ptr().cast_mut().add(g_off * ds41::NUM_EXPERTS_PER_TOK),
+                            count_i32(g_cur),
+                            count_i32(ds41::N_ROUTED_EXPERTS),
+                            topk,
+                            ds41::ROUTED_SCALING_FACTOR,
+                            s,
+                        )
+                    },
+                    "dp_pf_gate_topk",
+                )?;
+                g_off += g_cur;
+            }
+            check_cuda(
+                unsafe {
+                    ffi::ds_moe_prefill_mxfp4_forward(
+                        ps.h_norm.as_ptr(),
+                        layer.expert_ptr_table.as_ptr(),
+                        std::ptr::null(),
+                        ps.moe_indices.as_ptr(),
+                        ps.moe_weights.as_ptr(),
+                        ps.moe_a_f16_ptr(),
+                        std::ptr::null_mut(),
+                        ps.moe_act_f16_ptr(),
+                        ps.q_or_shared.as_ptr().cast_mut(),
+                        ps.moe_group_ws.as_ptr().cast_mut(),
+                        count_i32(cur_k),
+                        topk,
+                        n_loaded,
+                        d,
+                        inter,
+                        ds41::SWIGLU_LIMIT,
+                        s,
+                    )
+                },
+                "dp_pf_moe",
+            )?;
+
+            // 4. Reduce-scatter `(ps.sub_out + ps.q_or_shared_f32)` back into `owner_rank`!
+            self.dp_prefill_reducescatter_ffn(
+                owner_rank,
+                ps.sub_out.as_ptr().cast_mut(),
+                ps.q_or_shared.as_ptr(),
+                ps.sub_out.as_ptr().cast_mut(),
+                cur_k,
+                &self.stream,
+            )?;
+        }
+
+        // Final-token vocab-sharded LM head when `is_final`!
+        if is_final
+            && let (Some(head), Some(local_logits)) = (&self.head_weight, &self.head_local_logits)
+        {
+            self.dp_prefill_broadcast_h_norm(owner_rank, ps.h_norm.as_ptr().cast_mut(), 1, &self.stream)?;
+            check_cuda(
+                unsafe {
+                    ffi::ds_cublaslt_bf16_gemm_f32(
+                        ps.h_norm.as_ptr(),
+                        head.as_ptr(),
+                        local_logits.as_ptr().cast_mut(),
+                        1,
+                        count_i32(self.head_local_vocab),
+                        d,
+                        s,
+                    )
+                },
+                "dp_pf_lm_head_sharded",
+            )?;
+            check_cuda(
+                unsafe {
+                    ffi::ds_p2p_gather_vocab_f32(
+                        count_i32(self.ep_rank),
+                        0,
+                        local_logits.as_ptr(),
+                        1,
+                        count_i32(self.head_vocab_offset),
+                        count_i32(self.head_local_vocab),
+                        count_i32(ds41::VOCAB_SIZE),
+                        s,
+                    )
+                },
+                "dp_pf_lm_head_gather",
+            )?;
+        }
+        self.stream.sync()?;
+        Ok(())
+    }
+}
+
+/// Groups a strictly ascending slice of `cold_meta` indices into maximal contiguous `(first, last)`
+/// inclusive runs so `ds_moe_dp_staged_cold_range` never skips or double-executes interleaved tiles.
+#[must_use]
+fn group_contiguous_u_runs(sorted_u: &[usize]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut iter = sorted_u.iter().copied();
+    let Some(mut start) = iter.next() else {
+        return runs;
+    };
+    let mut prev = start;
+    for u in iter {
+        if u == prev + 1 {
+            prev = u;
+        } else {
+            runs.push((start, prev));
+            start = u;
+            prev = u;
+        }
+    }
+    runs.push((start, prev));
+    runs
+}
+
+#[cfg(test)]
+mod cold_stage_tests {
+    use super::group_contiguous_u_runs;
+    use crate::model::{COLD_LOOKAHEAD_K, carve_cold_stage_lookahead_slots};
+
+    #[test]
+    fn carve_cold_stage_lookahead_slots_zero_aliasing() {
+        for &(raw_b, raw_pb, expect_la) in &[
+            (3usize, 16usize, COLD_LOOKAHEAD_K),
+            (2, 16, COLD_LOOKAHEAD_K),
+            (2, 8, COLD_LOOKAHEAD_K),
+            (2, 4, 0),
+            (2, 2, 0),
+            (2, 1, 0),
+            (0, 0, 0),
+        ] {
+            let raw_total = raw_b * raw_pb;
+            let (nb, pb, la_base, la_pb) = carve_cold_stage_lookahead_slots(raw_b, raw_pb);
+            assert_eq!(
+                la_pb, expect_la,
+                "unexpected lookahead_per_bank for ({raw_b}, {raw_pb})"
+            );
+            if expect_la > 0 {
+                assert!(
+                    nb >= 2 && nb <= 12,
+                    "normal_banks={nb} must stay inside [2, 12] for ({raw_b}, {raw_pb})"
+                );
+                assert!(
+                    pb >= 1 && pb <= 16,
+                    "normal_per_bank={pb} must stay inside [1, 16] for ({raw_b}, {raw_pb})"
+                );
+                assert!(
+                    nb * pb <= la_base,
+                    "normal slots {} must not alias lookahead_base_slot={la_base}",
+                    nb * pb
+                );
+                assert!(
+                    la_base + 2 * la_pb <= raw_total,
+                    "lookahead tail {} must fit strictly inside raw_total={raw_total}",
+                    la_base + 2 * la_pb
+                );
+            } else {
+                assert_eq!(
+                    (nb, pb, la_base),
+                    (raw_b, raw_pb, 0),
+                    "small slab ({raw_b}, {raw_pb}) must keep all slots for normal staging"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn group_contiguous_u_runs_exact_partition() {
+        assert_eq!(
+            group_contiguous_u_runs(&[]),
+            Vec::<(usize, usize)>::new(),
+            "empty input must produce zero runs"
+        );
+        assert_eq!(
+            group_contiguous_u_runs(&[3]),
+            vec![(3, 3)],
+            "single element must produce one unit run"
+        );
+        assert_eq!(
+            group_contiguous_u_runs(&[0, 1, 2, 5, 7, 8]),
+            vec![(0, 2), (5, 5), (7, 8)],
+            "interleaved lookahead/CPU/GPU indices must split strictly at gaps"
+        );
+    }
+}

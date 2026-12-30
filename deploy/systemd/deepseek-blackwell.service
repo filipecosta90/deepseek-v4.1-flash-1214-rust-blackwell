@@ -1,0 +1,25 @@
+[Unit]
+Description=DeepSeek-V4.1-Flash-1214 SM120 Multi-GPU Inference Server
+After=network-online.target gpu-power-cap.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=llm
+Group=llm
+WorkingDirectory=/opt/deepseek-v4.1-flash-1214-rust-blackwell
+# Point to the DeepSeek-V4.1-Flash-1214 checkpoint (default: ./models/deepseek-4.1-flash-1214)
+# and an NVMe-backed directory for KvPark L3 tiered persistence.
+Environment=RUST_LOG=info
+Environment=SAGE_KVPARK_DIR=/var/lib/kvpark
+ExecStart=/opt/deepseek-v4.1-flash-1214-rust-blackwell/target/release/ds serve \
+    --host 0.0.0.0 \
+    --port 8020 \
+    --max-num-seqs 4096
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

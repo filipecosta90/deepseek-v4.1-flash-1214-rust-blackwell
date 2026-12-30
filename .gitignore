@@ -1,0 +1,11 @@
+/target
+/models
+*.ptx
+*.cubin
+*.o
+*.a
+.DS_Store
+benchmark_results.json*
+.venv/
+__pycache__/
+*.pyc

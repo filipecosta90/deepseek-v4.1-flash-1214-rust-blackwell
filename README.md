@@ -1,0 +1,296 @@
+# DeepSeek-V4.1-Flash-1214 on Multi-GPU Blackwell (SM120) — Native Rust + CUDA Engine
+
+A native Rust + Blackwell SM120 (`sm_120a`) inference engine built for [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (552B total MoE / 384 routed experts per layer, `topk=6`, 40 layers with 21-layer YOCO KV sharing, 4× CSA2 temporal compression, 189 GiB host Engram tables, native MXFP4 + MXFP8 + BF16, full **1,048,576-token** context window) on multi-GPU PCIe Gen 5 workstation hardware — benchmarked live on **2×, 3×, and 4× NVIDIA RTX PRO 6000 Blackwell Max-Q (96 GiB GDDR7)** and architected to scale natively across **arbitrary non-power-of-2 GPU counts `N = 1..=16`** (including 2, 3, 4, 7, 8, or 9 GPUs) as well as consumer **RTX 5090 (32 GiB, same `sm_120a` ISA — designed for, not yet tested on hardware)**.
+
+This repository (`ombori/deepseek-v4.1-flash-1214-rust-blackwell`) supersedes our earlier patched SGLang recipe ([`ombori/deepseek-v4-flash-0731-sglang-4x-rtx-pro-6000`](https://github.com/ombori/deepseek-v4-flash-0731-sglang-4x-rtx-pro-6000)) on the exact same 4× RTX PRO 6000 Blackwell workstation, replacing Python/PyTorch/FlashInfer/NCCL with a single zero-dependency Rust binary, custom SM120 block-scaled Tensor Core kernels (`mxf8f6f4.m16n8k32` + `ldmatrix.b8x16.b4x16_p64`), certified-exact progressive MXFP8 `lm_head`, zero-contention PCIe Gen 5 P2P collectives, Tensor-Core + Top-256 fused-Markov DSpark-5 speculative decoding, lossless **`prediction` Copy Drafts (`k=15/31`)**, **`CacheSlide`** in-place FP4 RoPE shift, three-tier **`O_DIRECT` `KvPark`** (GDDR7 + DDR5 + Gen-5 NVMe) KV persistence, and a native **Anthropic `/v1/messages` + OpenAI `/v1/responses` + `/v1/chat/completions`** coding-agent server with automatic `KvPark` anti-busting.
+
+Derived from and inspired by Tobias Lütke's [`tobi/dgx-station-autoresearch`](https://github.com/tobi/dgx-station-autoresearch) (Apache-2.0) — see [`NOTICE`](./NOTICE) and [Inspirations, References & Attributions](#inspirations-references--attributions).
+
+---
+
+## Measured Performance on 4× RTX PRO 6000 Blackwell Max-Q
+
+Measured live on **4× NVIDIA RTX PRO 6000 Blackwell Max-Q 96 GiB GDDR7** (188 SMs/GPU, 1,792 GB/s GDDR7/GPU = 7.17 TB/s aggregate, 300 W Max-Q TDP), Threadripper PRO 9965WX (24c/48t, Zen 5 AVX-512), 251 GiB DDR5, ASUS Pro WS WRX90E-SAGE SE, PCIe 5.0 x16 per card (**no NVLink**), 8 TB Samsung 9100 PRO Gen-5 NVMe. Native MXFP4/MXFP8/BF16 precision, full **1,048,576-token** context window, exact math (`23 * 70 = 1610`), exact lossless `temperature > 0` sampling, **`232/232`** workspace unit tests passing (`155 ds-engine + 30 ds-server + 25 ds-frontend + 16 ds-cli + 6 ds-engram`), zero quality compromises.
+
+| Workload | E2E / Agg Throughput | Pure GPU / Decode Rate | TTFT / Wall | Notes |
+| --- | ---: | ---: | ---: | --- |
+| **Single-stream `C=1` (code / Tetris `4k`, `temp=1.0`)** | **251.7 tok/s med** | **252.4 med / 268.7 peak** | **48.3 ms TTFT** | Lossless `temp=1.0` DSpark-5 + Rank-0 GDDR7 `markov_head` (`html_ok=True` 3/3) |
+| **Single-stream `C=1` (code / Tetris `4k`, `temp=0.0`)** | **244.0–259.4 tok/s** | **244.8–260.3 med / 290.2 peak** | **35.8–47.9 ms** | Certified MXFP8 `lm_head` + Top-256 fused Markov (`1.09 ms` draft) + `TP=4` attn |
+| **Single-stream `C=1` (`prediction` Copy Drafts `k=15/31`)** | **1,062–1,211 tok/s** | **1,075.5–1,221.8 tok/s** | **22.5 ms TTFT** | 3,072-tok Rust file rewrite (`28.97 tok/step`, `0.04 ms` draft, **`bit_exact=True`**) |
+| **Single-stream `C=1` (open prose)** | **101.7–118.7 tok/s** | **108.0–118.7 tok/s** | **70–73 ms TTFT** | Lower acceptance on unconstrained prose; zero Plain-mode trapping |
+| **`C=16` concurrent (`temp=0.0`)** | **1,264–1,433 tok/s** | **88–90 tok/s/req** | **77 ms TTFT** | Swap-AB SM120 MoE + DSpark-5 (`avg_tok/step = 5.0–5.1` on code) |
+| **`C=128` concurrent (DSpark-5)** | **3,559–5,209.7 tok/s** | **4,092–5,209.7 DEC~** | **205 ms TTFT** | Sharded Tensor-Core Markov head (`40 B` P2P vs `2.59 MB` gather) |
+| **`C=256` concurrent (DSpark-5)** | **5,195–7,485.8 tok/s** | **20.5–29.2 tok/s/req** | **6.31 s wall** | `5,195` code (`32k` out) to **`7,485.8 tok/s`** on MiaAI `distinct 256` |
+| **`C=4096` diverse (`temp=0.6, top_p=1.0`)** | **14,800 agg dec / 21,509 tot** | **25,276 GPU DEC tok/s** | **35.43 s wall** | True all-384-expert steady state; **`162.05 ms` pure GPU step** (`256t` `W13` v6 + `W2_p64`) |
+| **`C=4096` greedy (`temp=0.0, top_p=1.0`)** | **15,890 agg dec / 23,093 tot** | **20.3k+ DEC~** | **33.00 s wall** | `524,288` output tokens end-to-end |
+| **`C=4096` nucleus (`temp=0.6, top_p=0.95`)** | **12,964 agg dec / 18,638 tot** | **within 10% of `top_p=1`** | **40.44 s wall** | Two-level `<=2048`-row GEMM strip + `<=64`-row gather eliminates 20× `top_p` cliff |
+| **`TRUE C=8192` (`temp=0.6`, 1M out tok)** | **15,850 agg dec / 23,467 tot** | **25,473 GPU DEC tok/s** | **66.16 s wall** | **`1,048,576` output tokens** (`321.59 ms` pure GPU step, `SAGE_CE_AG=1`, `4.78M` tok/GPU KV) |
+| **Cold prefill (`16×71.4k` = 1.14–1.19M tok)** | **34,610–35,998 tok/s** | — | **31.72–34.44 s** | **`16/16` exact needle recall**; 2-Wave 1×-weight-read YOCO + L20 dead-tail skip (`+45%` over 1-wave) |
+| **Warm `KvPark` 30k repo (`C=16` / `C=128`)** | **1,313 / 4,066 E2E** | **1,313 / 4,743.4 DEC** | **0.31 s / 1.17 s** | **`99.9%` cache hit**, `4.19M` live KV tokens at `C=128`, **`128/128` exact needle recall** |
+| **Warm long-context (`128×71k` = 9.13M KV)** | **2,094.6 tok/s** | **2,657–2,778 DEC~** | **5.87 s wall** | **`128/128` exact needle recall** (`100.0%` hit via `O_DIRECT` `KvPark`) |
+| **`CacheSlide` edit (`56.8k–65.4k` repo)** | **`11.61×–18.10×` TTFT** | **`96.5%–99.5%` hit** | **0.46–0.79 s** | Mid-file edit (`8.37s -> 0.46s` at 56.8k; `9.17s -> 0.79s` at 65.4k), `100%` exact recall |
+| **Full `1M` context (`1,025,840` tok)** | **`1/1` exact needle** | **`615.8k tok/s` eff** | **1.67 s warm / 1.86 s NVMe** | Restored from `O_DIRECT` `KvPark` L3 Gen-5 NVMe |
+| **Cold boot / incremental build** | **~20–65 s boot** | — | **~22–28 s build** | Single Rust binary, per-`.cu` mtime cache + `nvcc --threads 0` + `mold` |
+
+---
+
+## Peer Benchmark Suites (Same-Workload Reference)
+
+[`scripts/bench_peer_suites.py`](./scripts/bench_peer_suites.py) reproduces the benchmark workloads from comparable DeepSeek-V4.1-Flash repos (pure Python stdlib, zero third-party deps) so numbers can be inspected side by side with clear hardware and checkpoint context:
+
+### 1. Same 4× RTX PRO 6000 Max-Q Hardware Class (`samuelcardillo` vLLM Recipe)
+Reference numbers in the vLLM column are taken directly from [`samuelcardillo/deepseek-v41-flash-1017-4x-rtx-pro-6000`](https://github.com/samuelcardillo/deepseek-v41-flash-1017-4x-rtx-pro-6000)'s README (not re-run on our box) using the same `512` forced-output (`ignore_eos=True`, `temp=0`, `thinking=off`) workload. Note that Cardillo's recipe runs the earlier **`1017`** checkpoint on 4× RTX PRO 6000 Max-Q, while this engine runs the **`1214`** checkpoint on 4× RTX PRO 6000 Max-Q + 251 GiB RAM:
+
+| Scenario | vLLM README (`1017`, cold) | This Engine (`1214`, cold) | This Engine (`1214`, `KvPark` warm repo) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `seq16-short` `C=1` | `112.3` dec / `105.7` agg | **`135.3` dec / `126.7` agg** | — | Cold-to-cold (`1.20×` agg) |
+| `seq16-short` `C=16` | `44.4` dec / `544.5` agg | **`77.4` dec / `900.6` agg** (`1.77s` TTFT) | — | Cold-to-cold (`1.65×` agg) |
+| `seq16-code30k` `C=16` (`528k` in) | `64.8` dec / `60.2` agg (`131.7s` max TTFT) | **`75.4` dec / `375.2` agg** (`15.85s` max TTFT, `16/16` needle) | **`93.2` dec / `1,313.1` agg** (`0.31s` TTFT, `99.9%` hit) | Cold-to-cold `6.23×` agg (`8.31×` max TTFT); warm column uses `KvPark` prefix reuse (not used in vLLM's cold run) |
+| `kvpark30k` `C=128` (`4.19M` live KV) | — | — | **`4,743.4` DEC / `4,065.7` E2E** (`1.17s` TTFT, `128/128` needle) | Warm `KvPark` multi-agent concurrency scale test (`C=128`) |
+
+### 2. Same `DeepSeek-V4.1-Flash-1214` Checkpoint (`MiaAI-Lab` & `basetenlabs` Workloads)
+Peer numbers below are taken from each project's published README on its own hardware tier (different GPU classes — shown side by side for reference, not as hardware-normalized multipliers):
+
+| Peer Suite | Peer Published Result & Hardware | This Engine (4× RTX PRO 6000 Max-Q, PCIe 5.0) | Notes |
+| --- | --- | --- | --- |
+| [`MiaAI-Lab`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks) `c1-chat` / `c1-code` | 4× DGX Spark: `84–92.9` / `147` tok/s | **`118.7` / `175.4–213.8` tok/s** (`238.3` peak) | Identical `1214` checkpoint, different hardware tier |
+| [`MiaAI-Lab`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks) `distinct 16` | 4× DGX Spark: `352.0` tok/s (lossless) | **`1,394.9 tok/s`** (`0.20s` TTFT) | Identical `1214` checkpoint, 4× PRO 6000 vs 4× DGX Spark |
+| [`MiaAI-Lab`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks) `distinct 128` / `256` | — | **`5,209.7` / `7,485.8 tok/s`** | Scales cleanly to `C=4096..8192` (`25.5k` GPU DEC) |
+| [`basetenlabs/deepseek-ultrafast`](https://github.com/basetenlabs/deepseek-ultrafast) Tetris `4096` tok (`temp=1.0` / `0.0`) | 8× B300 NVLink (datacenter): `~2,060` tok/s | **`252.4` med (`268.7` peak) / `244.8–260.3` med** (`48 ms` TTFT, `html_ok=True` 6/6) | Air-cooled 4× PCIe workstation (no NVLink) |
+| **Lossless Copy Drafts** (`prediction`, 3,072-tok Rust rewrite) | Same machine, no `prediction`: `462–486` tok/s | **`1,075.5–1,221.8 tok/s`** (`22.5 ms` TTFT, `28.97 tok/step`) | Same-machine A/B: **`2.52×`** speedup, **`bit_exact=True`**, `0 B` extra VRAM |
+
+---
+
+## First-Class Coding-Agent Server (Claude Code, Anthropic API & `KvPark` Anti-Busting)
+
+Modern coding agents (Claude Code, Cursor, Aider, OpenCode) break naive prefix caches on every turn. This server ships native coding-agent protocol support out of the box:
+
+- **Native Anthropic Messages API**: `POST /v1/messages` (streaming SSE with `message_start` -> `content_block_start/delta/stop` -> `message_delta` -> `message_stop`, deterministic thinking signatures, `tool_use` `input_json_delta`, exact `stop_sequence` reporting, no `[DONE]`) and `POST /v1/messages/count_tokens`, alongside OpenAI `/v1/responses` and `/v1/chat/completions`.
+- **Full Thinking & Effort Controls**: Accepts `thinking: true | false | {"type": "enabled"|"disabled"|"adaptive", "budget_tokens": N}`, `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`ultra`=`95`/`max`=`100` or integer `1..=100`), and `prediction` (`{"type": "content", "content": ...}`) for lossless `k=15/31` Copy Drafts.
+- **Automatic `KvPark` Anti-Busting (`99.9%` Multi-Turn Cache Hit Rate)**:
+  1. **Billing-Header Stripping**: Automatically strips per-turn rotating `x-anthropic-billing-header:...` lines/blocks from system prompts before tokenization (never mutating user/assistant/tool content) — verified live at **`99.9%` `cache_read_input_tokens` (`1,007/1,008`)** across mutated headers.
+  2. **Exact DSML Parameter-Order Recall (`ToolCallRecallCache`)**: A bounded 16-sharded O(1) LRU (`16,384` entries / `64 MiB`) captures the exact parameter order of every emitted DSML tool call so when a client sends back alphabetized JSON tool arguments on the next turn, the prompt encoder replays the exact original token sequence — preserving 100% `KvPark` prefix token identity.
+  3. **Concurrent `CacheSlide` (`SAGE_CACHESLIDE=1`)**: Verified rock-solid under heavy concurrent load (`C=1..128`, `16/16` and `128/128` exact needle recall).
+
+> **Honest benchmarking & prior-repo note:** Single-stream speculative decode acceptance depends strongly on prompt predictability (`~1.8–2.5 tok/step` on open prose, `~3.5–5.1 tok/step` on structured code/tool-calls). At `C=4096` and `C=8192`, `temp=0.6` diverse sampling exercises all 384 experts uniformly (`162.05 ms` / `321.59 ms` pure GPU decode step = `25,276–25,473 DEC tok/s` GPU step rate). Note that synchronous Python stdlib HTTP clients add client-side connection setup latency at `C=4096` (`~15s` TTFT vs `~4s` with async clients), while decode throughput matches (`~15.1k DEC~ tok/s`).
+>
+> **Why there is no side-by-side SGLang speedup column:** Our earlier repository ([`ombori/deepseek-v4-flash-0731-sglang-4x-rtx-pro-6000`](https://github.com/ombori/deepseek-v4-flash-0731-sglang-4x-rtx-pro-6000)) ran the July **DeepSeek-V4-Flash-0731** checkpoint on SGLang, whereas this engine targets the December **DeepSeek-V4.1-Flash-1214** checkpoint (which introduced architectural changes including DSpark-5, CSA2, and YOCO). Because we did not benchmark V4.1-Flash-1214 on SGLang, we intentionally do **not** present a direct SGLang speedup comparison table. For workstation context only, that prior V4-0731 SGLang setup on this exact box peaked at ~3,560 tok/s (`C=128`, capped at 256 concurrent requests, ~723 tok/s at 8k warm context, 10–15 min cold start).
+
+---
+
+## Lowering the Hardware Barrier: Scaling from 2 GPUs to 16 GPUs
+
+Because the engine supports **arbitrary-N (`1..=16`) DP-Attention + EP-MoE** and **Copy-Engine Cold-UVA Staging + Multi-Rank LFU Expert Swapping** (pinning the hottest bias-ranked experts in GDDR7, pre-staging cold experts over PCIe 5.0 via the Hardware Copy Engine instead of blocking SM loads, and dynamically swapping hot experts into GDDR7), you do **not** need 4× 96 GiB GPUs to run a 552B MoE model at interactive speeds.
+
+All three RTX PRO 6000 configurations below were **booted and benchmarked live** on the exact same workstation using `CUDA_VISIBLE_DEVICES` (exact math `'1610'`, full 40 layers, zero code changes):
+
+| Configuration | Aggregate VRAM | GDDR7 Experts (of 15,360) | Host UVA Spill | Measured `C=1` | Measured `C=16` | Speedup vs Naive Zero-Copy UVA |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **4× RTX PRO 6000 (96 GiB)** | 384 GiB | **15,360 (100%)** | **0** | **200–290.2 tok/s** | **1,264–1,433 tok/s** | Zero UVA traffic; scales to `C=8192` (`25.5k` GPU DEC) |
+| **3× RTX PRO 6000 (96 GiB)** | 288 GiB | **12,246 (79.7%)** | 3,114 (20.3%) | **87.9 tok/s** *(was 8.4)* | **569.1 tok/s** *(was 35.3)* | **`10.5×` (`C=1`) / `16.1×` (`C=16`)** via CE cold-UVA staging + LFU swap |
+| **2× RTX PRO 6000 (96 GiB)** | 192 GiB | **8,142 (53.0%)** | 7,218 (47.0%) | **74.7 tok/s** *(was 4.7)* | **327.2 tok/s** *(was 20.8)* | **`15.9×` (`C=1`) / `15.7×` (`C=16`)** via CE cold-UVA staging + LFU swap |
+| **1× RTX 5090 / 1× RTX PRO 6000** *(same `sm_120a`)* | 32–96 GiB | ~15%–25% | ~75%–85% | *Designed for, not yet tested* | *Designed for, not yet tested* | Auto-enables single-GPU CE staging + Lookahead + Zen 5 AVX-512 `q*` co-execution |
+| **4×–8× RTX 5090 (32 GiB)** *(same `sm_120a`)* | 128–256 GiB | ~25%–65% | ~35%–75% | *Designed for, not yet tested* | *Designed for, not yet tested* | Auto-disables DSpark (`<40 GiB/GPU`) to free `+7 GiB/GPU` for hot experts |
+| **7×–9× RTX PRO 6000 (96 GiB)** | 672–864 GiB | **15,360 (100%)** | **0** | *Designed for, not yet tested* | *Designed for, not yet tested* | Arbitrary non-power-of-2 DP/EP ring; `1.75×–2.25×` 4-GPU KV capacity |
+
+> **Why Copy-Engine Cold-UVA staging yielded `10.5×–16.1×` on 2–3 GPUs:** Naive SM-side zero-copy reads of spilled MXFP4 experts over PCIe 5.0 stall Tensor Core warps on 2 µs PCIe round trips and trigger tiny 32B/128B non-coalesced transactions. Bulk-staging needed cold experts per layer into a recycled GDDR7 scratch slab via the Hardware Copy Engine (at full ~50+ GB/s PCIe 5.0 DMA throughput) and swapping frequently activated experts into GDDR7 via multi-rank LFU turned 2× and 3× 96 GiB rigs from 4.7–8.4 tok/s curiosities into genuinely fast **74.7–87.9 tok/s (`C=1`) / 327–569 tok/s (`C=16`)** workstations.
+
+---
+
+## How This Compares to Datacenter GPUs (and What Should Transfer Back)
+
+How does a single air-cooled **4× RTX PRO 6000 Blackwell Max-Q** workstation (`~$35k–$45k`, 1,200 W GPU power, PCIe 5.0, no NVLink) stack up against datacenter systems running DeepSeek-V4.1-Flash-1214, and which of our findings should transfer well to H200 / B200 / GB300 clusters?
+
+| System | Total VRAM | Aggregate Memory BW | Interconnect | Architectural Envelope & Position |
+| --- | ---: | ---: | --- | --- |
+| **4× RTX PRO 6000 Max-Q (This Repo)** | **384 GiB GDDR7** | **7.17 TB/s** | **PCIe 5.0 x16 (no NVLink)** | **290.2 tok/s `C=1`**, **`25.3k–25.5k` GPU DEC tok/s (`C=4096..8192`)**, **`36k tok/s` cold prefill**, **`1M` ctx** — **`~3.55k GPU DEC tok/s per TB/s` of memory BW** |
+| **NVIDIA DGX Station GB300 (1× GPU)** | ~784 GiB unified | ~8.0 TB/s HBM3e | Single GPU (0 P2P) | Comparable raw memory BW to 4× RTX PRO 6000 (`8.0` vs `7.17 TB/s`) with zero P2P overhead and huge unified KV pool (`tobi/dgx-station-autoresearch` target) |
+| **8× H200 SXM** | 1,128 GiB HBM3e | 38.4 TB/s | NVLink 4 (900 GB/s) | `5.35×` raw memory BW; typically 2×–4× higher absolute massive-batch ceiling when kernels are tuned, though Python/framework overhead often leaves substantial HBM efficiency on the table |
+| **8× B200 / GB300 NVL** | 1,440–2,304 GiB HBM3e | 64+ TB/s | NVLink 5 (1.8 TB/s) | `9×+` raw memory BW + FP4 Tensor Cores; absolute datacenter throughput leader at `C=8192+` and multi-million concurrent KV pools |
+
+### What Should Transfer Back to Datacenter GPUs (H200 / B200 / GB300)
+Because PCIe 5.0 without NVLink and 300 W Max-Q power caps force zero waste, most of these systems techniques should transfer well to datacenter fleets (not yet benchmarked on H200/B200/GB300):
+1. **The 1× MoE Weight-Read Law (`4-Slice W2 || RS` vs. 2-Microbatch DBO):** Even on NVLink, splitting massive-batch decode into 2 microbatches doubles HBM expert weight reads (`2×` traffic). Keeping 1.0× MoE reads and hiding All-to-All/RS behind column-sliced `W2` (while keeping `act_fp8` resident in L2) should win on any bandwidth-limited MoE GPU.
+2. **Swap-AB Block-Scaled MXFP4 MoE (`count = 1..8`):** Swapping MMA operands so weights take `M=16` and tokens take `N=8` eliminates 87%–93% zero-padding waste on low-concurrency / speculative verify batches on Blackwell (`sm_100a` / `sm_120a`) GPUs.
+3. **`Cov-EPLB` Zero-VRAM Co-Activation Placement:** Weight-space router cosine graph coloring balances EP load at load time with **0 B extra VRAM** and **0 µs runtime overhead** — a strong alternative to static expert replication whenever HBM bandwidth or KV capacity is tight.
+4. **2-Wave 1×-Weight-Read YOCO + Layer-20 Dead-Tail Skip:** Running two causal sliding-window waves (`<= 128` + `<= 128`) before one shared MoE pass cuts YOCO prefill MoE weight traffic by `2×–4×` (`+45%` real cold prefill speed) and skipping Layer 20's unused post-KV-scatter tail saves free FLOPs on YOCO models.
+5. **`CacheSlide` In-Place FP4 RoPE Shift + `O_DIRECT` `KvPark` L3:** Coding agents routinely edit the middle of 50k–200k-token prompts. Exploiting DeepSeek-V4.1's exact NoPE/RoPE quantization group boundary (`448 % 16 == 0`) yields `11.6×–18.1×` TTFT speedups, and bypassing Linux `mm/fadvise.c`'s dirty-page no-op with reusable `O_DIRECT` DMA slabs prevents host-RAM page-cache storms on multi-tenant serving nodes.
+6. **Two-Level `top_p < 1.0` `lm_head` Stripping + Native Raw-MXFP8 Engram:** Eliminating the 20× `head_weight` reload cliff during nucleus sampling at `C=4096+` and skipping host BF16 dequantization for Engram tables should apply directly to large-vocabulary datacenter MoE deployments.
+
+---
+
+## Key Blackwell SM120 + PCIe Gen 5 Engineering Findings
+
+Measured directly on Blackwell SM120 silicon:
+
+1. **256-Thread 1-Barrier SM120 `W13`/`W2` v6 + Hardware `ldmatrix.b8x16.b4x16_p64` (`25.5k GPU DEC tok/s`):**
+   - Shrinking `moe_prefill_w13_swiglu_sm120_m128` and `moe_prefill_w2_sm120_m128` from 512 threads (`32×32`/warp, pinned at 128 regs/t) to **256 threads (8 warps, `64×32`/warp)** fused `W1+W3` with `8×` A-reuse, `4×` B-reuse, 1 barrier per K-tile (`40` vs `80`), 4-op `PRMT` FP4 unpack, and cut `W2` to `~30.7K` regs/CTA — unlocking full SM + register co-residency with `Q8-RS` without sacrificing any SMs.
+   - Pairing `W13` v6 with SM120 native hardware **`ldmatrix.sync.aligned.m8n16.x4.shared::cta.b8x16.b4x16_p64`** + 1-op `r <<= 2` (`FP4_SHIFT_BITS = 2`, since hardware unpacks nibbles into bits `[3:0]` rather than `[5:2]`) on `W2` (`SAGE_LDMATRIX_FP4=2`, default) pushed pure GPU decode down to **`162.05 ms` at `b=4096` (`25,276 DEC tok/s`)** and **`321.59 ms` at `b=8192` (`25,473 DEC tok/s`)** under 300 W Max-Q TDP.
+2. **The 1× MoE Weight-Read Law (Green-Context Prefill DBO vs. 4-Slice Decode):**
+   - Naive 2-microbatch DBO on massive-batch decode forces every GPU to read all 96 local MXFP4 experts **twice per layer** (`+38.6 ms` extra GDDR7 traffic at `C=4096`).
+   - **Solution:** Use SM120 **CUDA Green Contexts (`172 Compute + 16 Comm SMs`)** + 2-microbatch DBO for **Prefill & YOCO** (`-11%` to `-14%` TTFT), while keeping **full-batch 1.0× MoE reads inside CUDA Graphs** on all 188 SMs for decode — overlapping PCIe via **4-slice column-split `W2 || Q8 Ring RS`** (`act_fp8` stays 100% in 96 MiB L2) on a `Highest`-priority `swap_stream`, contiguous 8.5 KiB BF16-scale double-buffered `s_pkt[2]` packets, and optional UVA Hardware Copy-Engine Ring AG (`SAGE_CE_AG=1`, using UVA `cudaMemcpyAsync(..., cudaMemcpyDeviceToDevice)` so it captures cleanly inside CUDA Graphs).
+3. **Swap-AB Block-Scaled SM120 MoE (`1,341 GB/s`) + 2-Hop Pairwise Recursive-Doubling PCIe 5.0 AR + `TP=4` `C=1`:**
+   - Swapping operands on `mma.sync.aligned.kind::mxf8f6f4.block_scale.m16n8k32` (`BM=64, KWARPS=2, 23.5 KiB SMEM`, 0 spills) runs cold-GDDR7 9-expert/layer at **`126.20 µs` (`1,341 GB/s`, 74% raw GDDR7 peak) for `count=1`** and **`127.54 µs` (`1,327 GB/s`) for `count=8`** — 8 tokens/expert for the exact price of 1.
+   - On Threadripper PRO WRX90 PCIe 5.0, 1-shot all-to-all BF16 AllReduce hits root-port credit contention above `32 KiB`, collapsing from 41 GB/s to ~2 GB/s (`+7.4 ms/step` across 80 ARs at `B=6`). Switching power-of-2 small ARs (`<= 256 KiB`) to **2-hop strictly 1-to-1 Pairwise Recursive-Doubling** + Ring above `32 KiB` for non-pow2 + 1-hop 1-CTA `B=1` AR + PDL + pure-CPU multi-GPU Split-K `lm_head` pushed `C=1` to **`290.2 tok/s`**.
+4. **Native Raw-MXFP8 Zero-Dequant Engram & Two-Level `top_p < 1.0` `lm_head`:**
+   - Skipping CPU-side BF16 dequantization of 189 GiB Engram tables (`hash_and_gather_raw_mxfp8` + GPU scale swizzle + direct MXFP8 cuBLASLt GEMM, ON by default for `b_global >= 32`) halved Engram host->GPU PCIe traffic and bypassed 24-core L3 CAS contention at `n_tokens >= 256`.
+   - Decoupling `lm_head` GEMM strips (`<= 2048` rows) from `top_p < 1.0` row gathers (`<= 64` rows) cut BF16 `head_weight` reloads by `32×`, fixing a 20× throughput cliff at `C=4096 top_p=0.95` (`40.44s` wall).
+5. **Certified-Exact Progressive MXFP8 `lm_head` + Top-256 Fused DSpark Markov + Lossless `k=15/31` Copy Drafts:**
+   - Sharded certified-exact MXFP8 `lm_head` (`SAGE_CERT_LM_HEAD=1`, `+164 MiB/GPU`) runs SM120 MXFP8 small-M GEMM (`1,416 GB/s`), exchanges 4 B/row global Cauchy-Schwarz floor bounds over BAR1 P2P, skips BF16 reads completely on 0-survivor shards, and refines surviving candidates in exact BF16 (`100%` bit-exact greedy & Gumbel-Max).
+   - Extracting exact Top-256 local logits once per draft block (`ds_p2p_dspark_markov_extract_topk_f32`) and running 1-CTA fused Markov + BAR1 P2P reduce (`ds_p2p_dspark_markov_step_topk_argmax_f32`, sharding `markov_head` on workers while keeping Rank 0 in GDDR7) cut DSpark-5 `draft_ms` to **`1.09 ms`** and pushed `baseten` Tetris (`4096` tok) to **`252.4 med / 268.7 peak` (`temp=1.0`)** and **`244.8–260.3 med` (`temp=0.0`)**.
+   - Extending the greedy single-stream verify ladder to **`k=15/31` (`B=16/32`)** via `prediction` + a zero-VRAM CPU `PredictionIndex` cursor (`WINDOW_RING_CAP=256` preserves 100% DSpark KV sync) hit **`1,075.5–1,221.8 tok/s`** single-stream (`28.97 tok/step`, `bit_exact=True`).
+6. **Long-Context Indexer/MLA + `CacheSlide` + `O_DIRECT` `KvPark` L3:**
+   - Slot-coalesced `Q_TILE` FP4 Lightning Indexer + single-stage `KV_STAGES=1` FP4 Sparse MLA + concurrent-safe `CacheSlide` in-place FP4 RoPE shift (`11.61×–18.10×` TTFT on mid-file codebase edits) + reusable 4 MiB **`O_DIRECT` `KvPark` L3** DMA slabs (eliminating Linux `mm/fadvise.c` dirty-page no-ops that previously leaked 200+ GiB of page cache and evicted Engram `mmap`).
+
+### Honest Negative Results (Tested on Silicon & Kept Off by Default)
+- **4-Bit MXFP4 DSpark Draft `lm_head` (`SAGE_DSPARK_MXFP4_HEAD=1`):** Although our SM120 MXFP4 small-M GEMM ran `~0.13 ms` faster than BF16, 4-bit quantization noise across a 129,280-way vocabulary cut DSpark-5 acceptance nearly in half (`4.51 -> 2.30 tok/step`). Kept opt-in (`default = 0`), reclaiming `+84 MiB/GPU` while BF16 + Top-256 fused Markov achieves `1.09 ms` draft time with full `4.5+ tok/step` acceptance.
+- **Multi-GPU Lookahead + CPU–GPU `q*` Split (`SAGE_COLD_LOOKAHEAD` / `SAGE_COLD_CPU_SPLIT` on `ep_size > 1`):** Live A/B on 3× RTX PRO 6000 (`20.3%` cold experts) showed `32.1 / 292.1` ON vs `34.9 / 303.0 tok/s` OFF because `3 × 56 GB/s` parallel PCIe 5.0 Copy Engines already saturate shared DDR5 without per-layer lookahead sync overhead. Auto-enabled by default for **single-GPU (`ep_size == 1`)** where 100% of host DDR5 serves 1 GPU and `75%–90%` of experts spill; opt-in on `ep_size > 1`.
+- **Static D'Hondt Hot-Expert Replication (`SAGE_EPLB_REPLICA_EXPERTS=32`):** Lost `-0.7%` (`38.88s` vs `38.61s`) at `C=4096` vs zero-VRAM `Cov-EPLB` because reading `+8.3%` extra replicated weights from GDDR7 (`+716 MiB/step`) canceled out skew reduction while costing `5.6 GiB/GPU` of KV budget. Kept opt-in (`default = 0`).
+- **Decode CUDA Green Contexts (`SAGE_GC_DECODE=1`):** Lost `-4.4%` (`37.80s` vs `36.20s`) because carving 16 of 188 Compute SMs (`-8.5%`) hurt `W13`/`Attn` more than `Q8-RS` gained; our 256-thread `W2` v6 kernel unlocked SM + register co-residency without surrendering any SMs. Kept opt-in (`default = 0`).
+- **2-Half Attention/AG Overlap (`SAGE_ATTN_AG_OVERLAP=1`):** Helped `temp=0.0` `C=4096`, but regressed diverse `temp=0.6` (`36.43s` vs `35.43s` at `C=4096`; `72.14s` vs `66.16s` at `C=8192`) by doubling dense attention weight reads (`+5 GB/step`). Kept opt-in (`default = 0`).
+- **`W13_p64` (`SAGE_LDMATRIX_FP4=1`) vs `W2_p64` + 1-barrier `W13` PRMT (`mode=2`):** `W13_p64` required 3-slot SMEM + 2 barriers/K-tile + 8B `cp.async.ca` (`162.67 ms` vs `162.05 ms`). Default is `mode=2`.
+
+---
+
+## KV Cache Architecture vs. 2026 KV Compression Research
+
+DeepSeek-V4.1-Flash's native KV geometry (**MLA low-rank latent + 4× CSA2 temporal compression + 21-layer YOCO KV sharing + native FP4-E2M1 main KV at `288 B/comp tok` + FP4 Indexer at `68 B/comp tok`**) already shrinks total KV to **`~1–1.4 KiB/raw token`** (~100× smaller than standard BF16 GQA; an entire **1M-token context fits in ~1.1 GiB**):
+
+- **vs. TurboQuant / PolarQuant + QJL (~3-bit KV):** Essential for BF16 GQA models, but on DeepSeek-V4.1 our main KV is already native 4-bit FP4 executed directly on SM120 `m16n8k32.e4m3.e2m1` Tensor Cores. Dropping 4-bit FP4 → 3-bit PolarQuant saves only ~25% on an already-tiny cache while adding rotation overhead and risking 1M needle recall.
+- **vs. KVTC (Transform/Entropy Coding):** Entropy decoding cannot keep pace with 1.79 TB/s GDDR7 or 14 GB/s Gen-5 NVMe; a 71k session is already only `~62 MiB` raw (>100,000 sessions fit on an 8 TB Gen-5 NVMe uncompressed).
+- **vs. `HKV-CUDA-L4` / HorizonKV & `CacheSlide`:** Active sessions stay in GDDR7 (`128×` faster than NVMe, zero SSD TBW wear), idle sessions park with `0 B` GPU VRAM via **`O_DIRECT` `KvPark` L3** (adopting `HKV-CUDA-L4`'s zero-page-cache NVMe discipline), and mid-prompt coding-agent edits reuse `96.5%–99.5%` of cached KV via **`CacheSlide`** (`11.6×–18.1×` TTFT speedup, enabled by default).
+
+---
+
+## Hardware & Software Requirements
+
+Tested reference configuration:
+- **GPUs**: 4× NVIDIA RTX PRO 6000 Blackwell Max-Q (96 GiB GDDR7, SM120 / GB202) — tested live on **2×, 3×, and 4×**, architected for **`N = 1..=16`** SM120 GPUs (including **RTX 5090 32 GiB**, designed for / not yet tested on hardware).
+- **Interconnect**: PCIe Gen 5 x16 per GPU with **Resizable BAR (128 GiB)** enabled and **PCIe ACS disabled** so direct GPU-to-GPU P2P works cleanly (`nvidia-smi topo -m` shows `NODE`/`PIX`).
+- **Host RAM**: ≥ 256 GiB DDR5 recommended (189 GiB Engram tables mmap'd in host RAM + `KvPark` L2 mirror + optional cold UVA experts on `< 4` GPUs).
+- **Storage**: Fast Gen-4/Gen-5 NVMe for checkpoint load and `O_DIRECT` `KvPark` L3 tier.
+- **OS / Driver / CUDA**: Ubuntu 24.04 / 26.04, Linux kernel 6.14–7.0+, **NVIDIA Open Server Driver `595+` / `620.70.10`**, **CUDA Toolkit `13.2+` / `13.5.1`**, Rust stable (`edition = 2024`), optional `mold` linker for `~22 s` incremental release builds.
+
+---
+
+## Quickstart
+
+### 1. Download the checkpoint
+
+```bash
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+    --local-dir ./models/deepseek-4.1-flash-1214
+```
+
+### 2. Build (native SM120 CUDA + Rust release binary)
+
+```bash
+export CUDA_HOME=/usr/local/cuda-13.5
+cargo build --release --bin ds
+```
+
+Per-`.cu` incremental mtime caching + `nvcc --threads 0` + `codegen-units = 16` (+ optional `mold` linker) keeps incremental release rebuilds around **`~22–24 s`**. No Python environment, Docker image, or runtime JIT warmup is required.
+
+### 3. Serve (OpenAI-compatible API on `:8020`)
+
+```bash
+./target/release/ds serve \
+    --host 0.0.0.0 \
+    --port 8020 \
+    --max-num-seqs 4096
+```
+
+- Pass `--max-num-seqs 8192` for **`TRUE C=8192`** massive-batch serving (auto-disables DSpark-5 on `< 110 GiB/GPU` rigs to unlock a `4.78M` tok/GPU KV pool; override with `SAGE_ENABLE_DSPARK=1`).
+- Restrict GPU count with `CUDA_VISIBLE_DEVICES=0,1,2` or `CUDA_VISIBLE_DEVICES=0,1` — `max_num_seqs` and GDDR7/CE-staged-UVA expert residency auto-size to your available VRAM.
+- Wait for `GET /health` to return `200 OK`:
+
+```bash
+curl -s http://127.0.0.1:8020/health | jq .
+```
+
+### 4. Production OS, `sysctl`, & Thermal Setup (Optional)
+
+Generic templates for tightly packed multi-GPU blower workstations live in [`deploy/`](./deploy/):
+- [`deploy/sysctl/99-blackwell-infer.conf`](./deploy/sysctl/99-blackwell-infer.conf): Sets `vm.min_free_kbytes = 524288` and `vm.vfs_cache_pressure = 50` so `io_uring` ring allocation never hits `ENOMEM` under 200+ GiB mmap page-cache pressure.
+- [`deploy/systemd/gpu-power-cap.service`](./deploy/systemd/gpu-power-cap.service): Persistence mode + thermal-balanced power caps (e.g., 300 W inner slots / 325 W outer slots).
+- [`deploy/systemd/deepseek-blackwell.service`](./deploy/systemd/deepseek-blackwell.service): Production `systemd` unit with `LimitNOFILE=1048576` and `LimitMEMLOCK=infinity`.
+- **Note on NVIDIA R620 drivers**: `nvidia-smi --query-gpu=temperature.gpu` outputs floating-point temperatures (e.g., `63.18`) on R620+; custom fan/thermal scripts should round floats (`int($1+0.5)`) instead of matching `^[0-9]+$`.
+
+---
+
+## Reproducible Benchmarks & Verification
+
+All verification scripts use the Python standard library only (`ulimit -n 65536` recommended for `C >= 1024`):
+
+```bash
+# 1. Full workspace unit tests (232/232 across all 5 crates; stop server first so GPU arena test has free VRAM)
+cargo test --release -p ds-frontend --lib && cargo test --release -p ds-server --lib && \
+cargo test --release -p ds-engram --lib && cargo test --release -p ds-cli --bin ds && \
+cargo test --release -p ds-engine --lib
+
+# 2. Unified peer benchmark suite (samuel, kvpark30k, miaai, baseten, copy_draft, anthropic, loopy_parity)
+python3 scripts/bench_peer_suites.py --url http://127.0.0.1:8020
+
+# 3. Exact quality (math, Unicode, tool-calling) + C=1..4096 concurrency sweep
+ulimit -n 65536
+python3 scripts/bench_concurrency.py --url http://127.0.0.1:8020
+
+# 4. KvPark long-context suite (cold 16x71k, warm 128x71k 9.13M KV tok, 256k, full 1M needle)
+python3 scripts/bench_kvpark.py --base-id 100
+
+# 5. Multi-depth needle retrieval verifier (up to 1M tokens)
+python3 scripts/verify_long_context.py --base-url http://127.0.0.1:8020 --target-tokens 505000
+```
+
+### Runtime Environment Knobs
+
+| Env Var | Default | Effect |
+| --- | --- | --- |
+| `SAGE_CERT_LM_HEAD` | `1` | Sharded certified-exact progressive MXFP8 `lm_head` (`M <= 16`, `+164 MiB/GPU`, `0` to disable) |
+| `SAGE_DSPARK_TOPK_MARKOV` | `1` | Top-256 radix pre-filter + 1-CTA fused DSpark Markov (`1.09 ms` draft, `0` for full-shard scan) |
+| `SAGE_COPY_DRAFT_MAX_K` | `31` | Max lossless Copy-Draft width (`[1,2,3,5,15,31]`) for `prediction` & prompt-ring copies (`5` or `0` to disable wide verify) |
+| `SAGE_DSPARK_MXFP4_HEAD` | `0` | Opt-in `1` for 4-bit MXFP4 greedy DSpark draft `lm_head` (`0` recommended; preserves full `4.5+ tok/step` acceptance) |
+| `SAGE_COLD_LOOKAHEAD` | auto | Layer `l+1` cold-expert router lookahead prefetch (auto ON for `ep_size == 1`, opt-in for `ep_size > 1`) |
+| `SAGE_COLD_CPU_SPLIT` | auto | Zen 5 AVX-512 CPU–GPU `q*` cold-expert co-execution (auto ON for `ep_size == 1`, opt-in for `ep_size > 1`) |
+| `SAGE_KVPARK_DIR` | `/var/lib/kvpark-sage` | Persistent L3 NVMe directory for `KvPark` prefix cache |
+| `SAGE_KVPARK_ODIRECT` | `1` | Linux `O_DIRECT` zero-page-cache NVMe DMA (`0` forces buffered + `sync_file_range`) |
+| `SAGE_CACHESLIDE` | `1` | In-place FP4/MXFP8 RoPE shift for shifted-suffix KV reuse on mid-prompt edits (`0` to disable) |
+| `SAGE_YOCO_2WAVE` | `1` | 2-Wave 1×-weight-read YOCO parallel cold prefill (`0` for 1-wave) |
+| `SAGE_ENGRAM_RAW_MXFP8` | `1` | Native zero-dequant Raw-MXFP8 Engram path for `b_global >= 32` (`0` for BF16 dequant) |
+| `SAGE_LDMATRIX_FP4` | `2` | SM120 `ldmatrix.b8x16.b4x16_p64` mode: `2` = `W2_p64` + 1-barrier `W13` PRMT (fastest), `1` = both `p64`, `0` = PRMT |
+| `SAGE_COV_EPLB` | `1` | Static weight-space co-activation graph-coloring expert placement (`0` for modulo) |
+| `SAGE_DBO` | `1` | SM120 CUDA Green Context 2-microbatch Dual-Batch Overlap for large prefill & YOCO |
+| `SAGE_CE_AG` | `0` | Opt-in `1` for UVA Hardware Copy-Engine Ring All-Gather (0 SMs; helps `C=8192`) |
+| `SAGE_ATTN_AG_OVERLAP` | `0` | Opt-in `1` for 62.5%/37.5% 2-half Attention/AG overlap (faster on `temp=0` `C=4096`; `0` faster on diverse `temp>0`) |
+| `SAGE_EPLB_REPLICA_EXPERTS` | `0` | Opt-in static D'Hondt hot-expert replication count per layer (`0` recommended; avoids extra GDDR7 reads) |
+| `SAGE_GC_DECODE` | `0` | Opt-in `1` for CUDA Green Context decode split (`0` recommended; 256t `W2` v6 co-resides on all 188 SMs) |
+| `DS_SM120_SWAP_AB_MAX_M` | `64` | Upper batch bound for Swap-AB block-scaled MoE (`0` to disable) |
+| `SAGE_DISABLE_DSPARK` | auto | Force-disable DSpark-5 MTP (`1`); auto-disabled when `< 40 GiB/GPU` or `local_max_batch > 1024` on `< 110 GiB/GPU` (override with `SAGE_ENABLE_DSPARK=1`) |
+| `SAGE_P2P_RS_BF16` | `0` | Set `1` to force raw BF16 Ring Reduce-Scatter instead of contiguous BF16-scale Q8 |
+| `SAGE_PHASE_PROFILE` | `0` | Set `1` to log per-phase 40-layer GPU event timings on Rank 0 (0 overhead when unset) |
+
+---
+
+## Inspirations, References & Attributions
+
+This engine builds directly on the open research and engineering community:
+
+- **Tobias Lütke — [`tobi/dgx-station-autoresearch`](https://github.com/tobi/dgx-station-autoresearch)** (Apache-2.0): Upstream foundation and inspiration for building a zero-Python, single-binary Rust + native CUDA Blackwell engine for DeepSeek-V4.1-Flash.
+- **DeepSeek-AI — [`DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), [`DeepSeek-V3` (arXiv:2412.19437)](https://arxiv.org/abs/2412.19437), [`DeepEP`](https://github.com/deepseek-ai/DeepEP), [`FlashMLA`](https://github.com/deepseek-ai/FlashMLA)**: Model architecture (MLA, CSA2, DSpark-5, Engram, native MXFP4/MXFP8) and multi-GPU Expert-Parallelism design principles.
+- **Baseten — [`basetenlabs/deepseek-ultrafast`](https://github.com/basetenlabs/deepseek-ultrafast)**: Datacenter B200/B300/GB300 Rust + CUDA DeepSeek-V4.1-Flash engine and canonical 4,096-token Tetris benchmark suite.
+- **Samuel Cardillo — [`samuelcardillo/deepseek-v41-flash-1017-4x-rtx-pro-6000`](https://github.com/samuelcardillo/deepseek-v41-flash-1017-4x-rtx-pro-6000)**: Same hardware class (4× RTX PRO 6000 Max-Q) vLLM reference and `seq16-short`/`seq16-code30k` concurrency benchmark suite.
+- **MiaAI Lab — [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks)**: Same-checkpoint `1214` multi-Spark reference and `c1-chat`/`c1-code`/`distinct 16..256` benchmark suite.
+- **SSHdotCodes — [`SSHdotCodes/deepseek-v4.1-flash-pro6000`](https://github.com/SSHdotCodes/deepseek-v4.1-flash-pro6000)** & **FlashML — [`FlashML-org/FreeToken`](https://github.com/FlashML-org/FreeToken)**: Single-card RTX PRO 6000 / consumer-GPU tiered MoE offloading, Layer `l+1` router lookahead, and CPU–GPU `q*` co-execution ideas.
+- **itsthecsguy — [`itsthecsguy/loopy`](https://github.com/itsthecsguy/loopy)**: Rust + CUDA/Metal self-hosted engine design, Anthropic Messages API compatibility, and greedy batch-parity verification methodology.
+- **Microsoft Research — [You Only Cache Once (YOCO, arXiv:2405.05254)](https://arxiv.org/abs/2405.05254)**: Decoder-decoder cross-layer KV sharing exploited by our 2-Wave cold prefill and Layer-20 dead-tail skip.
+- **SJTU Storage Lab — [`SJTU-Storage-Lab/CacheSlide`](https://github.com/SJTU-Storage-Lab/CacheSlide)**: Position-shifted KV cache reuse for mid-prompt edits, adapted here to DeepSeek-V4.1's native FP4/MXFP8 RoPE group layout.
+- **Ash Hart — [`ashhart/HKV` (HorizonKV)](https://github.com/ashhart/HKV)** & **Symbolia-Assurance — [`Symbolia-Assurance/hybrid-cls-v2` (`HKV-CUDA-L4`)](https://github.com/Symbolia-Assurance/hybrid-cls-v2)**: Zero-page-cache `O_DIRECT` NVMe KV tiering and coding-agent incremental KV lifecycle insights that directly informed our `O_DIRECT` `KvPark` L3 engine.
+- **Dao-AILab — [`Dao-AILab/quack`](https://github.com/Dao-AILab/quack)**: Reference for SM120 `ldmatrix.sync.aligned.m8n16.x4.shared::cta.b8x16.b4x16_p64` bit packing (`FP4_SHIFT_BITS = 2`).
+- **Andrej Karpathy — [`karpathy/autoresearch`](https://github.com/karpathy/autoresearch)**: Autonomous hypothesis-driven measurement and optimization workflow.
+- **Ombori (prior workstation setup) — [`ombori/deepseek-v4-flash-0731-sglang-4x-rtx-pro-6000`](https://github.com/ombori/deepseek-v4-flash-0731-sglang-4x-rtx-pro-6000)**: Earlier SGLang workstation recipe on this same 4× RTX PRO 6000 hardware, now superseded by this repository.
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](./LICENSE). See [`NOTICE`](./NOTICE) for upstream copyright and attribution notices.
