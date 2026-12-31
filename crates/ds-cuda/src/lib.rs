@@ -353,6 +353,29 @@ pub mod ffi {
             markov_sharded: i32,
             stream: DsStream,
         ) -> i32;
+        /// Track 40A: Chained `DSpark-K + SA-16/FleetCorpusSa` zero-gather sharded exact Leviathan/Chen
+        /// rejection verifier supporting per-lane `dspark_k_limits` (`< k_steps`), strided `draft_local_logits`
+        /// (`draft_k_stride`), and exact nucleus (`top_p < 1.0`) residual / point-mass masking.
+        pub fn ds_p2p_sharded_reject_verify_chained_top_p_f32(
+            rank: i32,
+            target_local_logits: *const f32,
+            draft_local_logits: *const f32,
+            draft_ids: *const u32,
+            draft_q_probs: *const f32,
+            dspark_k_limits: *const u32,
+            temperatures: *const f32,
+            top_ps: *const f32,
+            draft_q_meta_3f: *const f32,
+            rng_seeds: *const u64,
+            out_tokens: *mut u32,
+            out_counts: *mut u32,
+            n_streams: i32,
+            k_steps: i32,
+            draft_k_stride: i32,
+            vocab_off: i32,
+            local_vocab: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Wave 36B: Zero-gather sharded exact Leviathan/Chen speculative rejection verifier supporting `top_p < 1.0`.
         pub fn ds_p2p_sharded_reject_verify_top_p_f32(
             rank: i32,
@@ -6058,6 +6081,461 @@ mod tests {
                 p_true[i]
             );
         }
+    }
+
+    fn p2p_splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    fn p2p_rng_u01(seed: u64, salt: u64) -> f32 {
+        let h = p2p_splitmix64(seed ^ p2p_splitmix64(salt));
+        (u64_sh(h >> 40) + 0.5) * (1.0 / 16_777_216.0)
+    }
+
+    fn collect_reject_seeds(step: u64, threshold: f32, count: usize, start: u64) -> Vec<u64> {
+        let mut out = Vec::with_capacity(count);
+        let mut s = start;
+        while out.len() < count {
+            s = s.wrapping_add(1);
+            if p2p_rng_u01(s, 0xA11C_E000u64 + step) >= threshold {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential test sets up 4 chained lanes across single/multi-GPU shards at top_p=1.0 and 0.85"
+    )]
+    #[test]
+    fn test_chained_dspark_sa_reject_verify_exact() {
+        const N_STREAMS: usize = 4;
+        const K_STEPS: usize = 15;
+        const DRAFT_K_STRIDE: usize = 5;
+        const STRIDE_T: usize = K_STEPS + 1;
+        const LOCAL_VOCAB: usize = 1024;
+        const N_SEEDS: usize = 64;
+
+        let mesh = Sm120Mesh::init(None, 4 * 1024 * 1024).expect("SM120 P2P mesh init");
+        let n_gpus = mesh.world_size();
+        let vocab = n_gpus * LOCAL_VOCAB;
+
+        // 5 distinct tokens spanning different GPU shards when `n_gpus > 1`.
+        let tok_a = 13u32;
+        let tok_b = u32::try_from((1 % n_gpus) * LOCAL_VOCAB + 137).expect("tok_b fits u32");
+        let tok_c = u32::try_from((2 % n_gpus) * LOCAL_VOCAB + 521).expect("tok_c fits u32");
+        let tok_d = u32::try_from((3 % n_gpus) * LOCAL_VOCAB + 907).expect("tok_d fits u32");
+        let tok_e = u32::try_from((1 % n_gpus) * LOCAL_VOCAB + 777).expect("tok_e fits u32");
+        let tok_cycle = [tok_a, tok_b, tok_c, tok_d, tok_e];
+
+        let mut h_target = vec![-40.0f32; N_STREAMS * STRIDE_T * vocab];
+        let mut h_draft = vec![-40.0f32; N_STREAMS * DRAFT_K_STRIDE * vocab];
+        let mut h_draft_ids = vec![0u32; N_STREAMS * K_STEPS];
+        let mut h_draft_q_probs = vec![1.0f32; N_STREAMS * K_STEPS];
+        let h_dk_limits: [u32; N_STREAMS] = [5, 5, 5, 0];
+        let h_temps: [f32; N_STREAMS] = [1.0, 1.0, 1.0, 1.0];
+
+        let set_target = |buf: &mut [f32], lane: usize, step: usize, tok: u32, val: f32| {
+            buf[(lane * STRIDE_T + step) * vocab + z32(tok)] = val;
+        };
+        let set_draft = |buf: &mut [f32], lane: usize, step: usize, tok: u32, val: f32| {
+            buf[(lane * DRAFT_K_STRIDE + step) * vocab + z32(tok)] = val;
+        };
+
+        // Lane 0 (dk=5): accepts all 5 DSpark + all 10 SA tokens + bonus (out_count == 16).
+        for j in 0..K_STEPS {
+            let dj = tok_cycle[j % tok_cycle.len()];
+            h_draft_ids[j] = dj;
+            h_draft_q_probs[j] = if j < 5 { 0.8 } else { 1.0 };
+            set_target(&mut h_target, 0, j, dj, 10.0);
+        }
+        // Bonus distribution: p = {tok_b: 0.60, tok_c: 0.30, tok_d: 0.10} -> top_p=0.85 nucleus = {tok_b, tok_c}.
+        set_target(&mut h_target, 0, K_STEPS, tok_b, nar32(0.60f64.ln()));
+        set_target(&mut h_target, 0, K_STEPS, tok_c, nar32(0.30f64.ln()));
+        set_target(&mut h_target, 0, K_STEPS, tok_d, nar32(0.10f64.ln()));
+
+        // Lane 1 (dk=5): accepts steps 0..2, rejects inside DSpark at step 2 (< 5),
+        // exercising `draft_local_logits` residual `max(0, p - q)`.
+        for j in 0..2 {
+            let dj = tok_cycle[j];
+            h_draft_ids[K_STEPS + j] = dj;
+            h_draft_q_probs[K_STEPS + j] = 0.9;
+            set_target(&mut h_target, 1, j, dj, 10.0);
+        }
+        h_draft_ids[K_STEPS + 2] = tok_a;
+        h_draft_q_probs[K_STEPS + 2] = 0.25;
+        // Target p at step 2: {tok_c: 0.50, tok_b: 0.40, tok_d: 0.10}, p(tok_a)=0 => always rejects at step 2.
+        // Draft  q at step 2: {tok_b: 0.70, tok_a: 0.25, tok_e: 0.05} => suppresses tok_b completely in max(0, p - q)!
+        // Residual support: top_p=1.0 -> {tok_c, tok_d}; top_p=0.85 -> {tok_c} ONLY!
+        set_target(&mut h_target, 1, 2, tok_c, nar32(0.50f64.ln()));
+        set_target(&mut h_target, 1, 2, tok_b, nar32(0.40f64.ln()));
+        set_target(&mut h_target, 1, 2, tok_d, nar32(0.10f64.ln()));
+        set_draft(&mut h_draft, 1, 2, tok_b, nar32(0.70f64.ln()));
+        set_draft(&mut h_draft, 1, 2, tok_a, nar32(0.25f64.ln()));
+        set_draft(&mut h_draft, 1, 2, tok_e, nar32(0.05f64.ln()));
+
+        // Lane 2 (dk=5): accepts all 5 DSpark + 2 SA tokens (0..7), rejects inside SA tail at step 7 (>= 5).
+        // Masks ONLY `draft_ids[2, 7] == tok_b` (highest target prob 0.55!): MUST NEVER emit `tok_b` across 64 seeds!
+        for j in 0..7 {
+            let dj = tok_cycle[(j + 1) % tok_cycle.len()];
+            h_draft_ids[2 * K_STEPS + j] = dj;
+            h_draft_q_probs[2 * K_STEPS + j] = if j < 5 { 0.85 } else { 1.0 };
+            set_target(&mut h_target, 2, j, dj, 10.0);
+        }
+        h_draft_ids[2 * K_STEPS + 7] = tok_b;
+        h_draft_q_probs[2 * K_STEPS + 7] = 1.0;
+        // Target p at step 7: {tok_b: 0.55, tok_c: 0.25, tok_d: 0.15, tok_e: 0.05} -> top_p=0.85 nucleus = {tok_b, tok_c, tok_d}.
+        set_target(&mut h_target, 2, 7, tok_b, nar32(0.55f64.ln()));
+        set_target(&mut h_target, 2, 7, tok_c, nar32(0.25f64.ln()));
+        set_target(&mut h_target, 2, 7, tok_d, nar32(0.15f64.ln()));
+        set_target(&mut h_target, 2, 7, tok_e, nar32(0.05f64.ln()));
+
+        // Lane 3 (dk=0): pure point-mass SA lane with `draft_k_stride = 5` and poisoned all-NaN draft logits.
+        // Rejects at step 2 (< draft_k_stride), proving Step 2's `q_z = 0.0f` skips draft hist1/hist2 and Step 3a masks ONLY `tok_b`!
+        for step in 0..DRAFT_K_STRIDE {
+            let base = (3 * DRAFT_K_STRIDE + step) * vocab;
+            h_draft[base..base + vocab].fill(f32::NAN);
+        }
+        for j in 0..2 {
+            let dj = tok_cycle[(j + 2) % tok_cycle.len()];
+            h_draft_ids[3 * K_STEPS + j] = dj;
+            h_draft_q_probs[3 * K_STEPS + j] = 1.0;
+            set_target(&mut h_target, 3, j, dj, 10.0);
+        }
+        h_draft_ids[3 * K_STEPS + 2] = tok_b;
+        h_draft_q_probs[3 * K_STEPS + 2] = 1.0;
+        set_target(&mut h_target, 3, 2, tok_b, nar32(0.55f64.ln()));
+        set_target(&mut h_target, 3, 2, tok_c, nar32(0.25f64.ln()));
+        set_target(&mut h_target, 3, 2, tok_d, nar32(0.15f64.ln()));
+        set_target(&mut h_target, 3, 2, tok_e, nar32(0.05f64.ln()));
+
+        // Precomputed exact `draft_q_meta_3f` for Lane 1 step 2 at top_p=0.85 (testing `draft_k_stride` indexing).
+        let mut h_q_meta = vec![0.0f32; N_STREAMS * DRAFT_K_STRIDE * 3];
+        let qm_off = (DRAFT_K_STRIDE + 2) * 3;
+        h_q_meta[qm_off] = nar32(0.70f64.ln());
+        h_q_meta[qm_off + 1] = nar32(0.25f64.ln() - 0.01);
+        h_q_meta[qm_off + 2] = nar32(1.0 + 0.25 / 0.70);
+
+        // Pick 64 RNG seeds per lane guaranteeing rejection at step 7 (Lane 2) and step 2 (Lane 3)
+        // even though `p(tok_b)` is 0.55 (top_p=1.0) / 0.5789 (top_p=0.85).
+        let seeds_lane2 = collect_reject_seeds(7, 0.65, N_SEEDS, 0x40A0_2000u64);
+        let seeds_lane3 = collect_reject_seeds(2, 0.65, N_SEEDS, 0x40A0_3000u64);
+
+        // Allocate per-rank sharded buffers + streams.
+        let mut streams = Vec::with_capacity(n_gpus);
+        let mut d_targets = Vec::with_capacity(n_gpus);
+        let mut d_drafts = Vec::with_capacity(n_gpus);
+        let mut d_ids = Vec::with_capacity(n_gpus);
+        let mut d_q_probs = Vec::with_capacity(n_gpus);
+        let mut d_dk = Vec::with_capacity(n_gpus);
+        let mut d_temps = Vec::with_capacity(n_gpus);
+        let mut d_q_meta = Vec::with_capacity(n_gpus);
+        let mut d_top_ps = Vec::with_capacity(n_gpus);
+        let mut d_seeds = Vec::with_capacity(n_gpus);
+        let mut d_out_toks = Vec::with_capacity(n_gpus);
+        let mut d_out_cnts = Vec::with_capacity(n_gpus);
+
+        for r in 0..n_gpus {
+            mesh.set_rank_device(r).expect("set rank device");
+            let st = CudaStream::new_with_priority(StreamPriority::High).expect("create stream");
+            let v_off = r * LOCAL_VOCAB;
+            let mut loc_t = vec![0.0f32; N_STREAMS * STRIDE_T * LOCAL_VOCAB];
+            for row in 0..(N_STREAMS * STRIDE_T) {
+                let src = &h_target[row * vocab + v_off..row * vocab + v_off + LOCAL_VOCAB];
+                loc_t[row * LOCAL_VOCAB..(row + 1) * LOCAL_VOCAB].copy_from_slice(src);
+            }
+            let mut loc_d = vec![0.0f32; N_STREAMS * DRAFT_K_STRIDE * LOCAL_VOCAB];
+            for row in 0..(N_STREAMS * DRAFT_K_STRIDE) {
+                let src = &h_draft[row * vocab + v_off..row * vocab + v_off + LOCAL_VOCAB];
+                loc_d[row * LOCAL_VOCAB..(row + 1) * LOCAL_VOCAB].copy_from_slice(src);
+            }
+            d_targets.push(DeviceBuf::from_slice(&loc_t, &st).expect("upload target logits"));
+            d_drafts.push(DeviceBuf::from_slice(&loc_d, &st).expect("upload draft logits"));
+            d_ids.push(DeviceBuf::from_slice(&h_draft_ids, &st).expect("upload draft_ids"));
+            d_q_probs.push(DeviceBuf::from_slice(&h_draft_q_probs, &st).expect("upload draft_q_probs"));
+            d_dk.push(DeviceBuf::from_slice(&h_dk_limits, &st).expect("upload dspark_k_limits"));
+            d_temps.push(DeviceBuf::from_slice(&h_temps, &st).expect("upload temps"));
+            d_q_meta.push(DeviceBuf::from_slice(&h_q_meta, &st).expect("upload draft_q_meta"));
+            d_top_ps.push(DeviceBuf::<f32>::alloc(N_STREAMS).expect("alloc top_ps"));
+            d_seeds.push(DeviceBuf::<u64>::alloc(N_STREAMS).expect("alloc seeds"));
+            d_out_toks.push(DeviceBuf::<u32>::alloc(N_STREAMS * STRIDE_T).expect("alloc out_tokens"));
+            d_out_cnts.push(DeviceBuf::<u32>::alloc(N_STREAMS).expect("alloc out_counts"));
+            st.sync().expect("sync setup");
+            streams.push(st);
+        }
+
+        // Run BOTH `top_p = 1.0` and `top_p = 0.85` (plus `top_p = 0.85` with `draft_q_meta_3f`).
+        for (top_p, use_q_meta) in [(1.0f32, false), (0.85f32, false), (0.85f32, true)] {
+            let h_tp = [top_p; N_STREAMS];
+            for r in 0..n_gpus {
+                mesh.set_rank_device(r).expect("set rank device");
+                d_top_ps[r]
+                    .copy_from_host(&h_tp, &streams[r])
+                    .expect("upload top_ps");
+                streams[r].sync().expect("sync top_ps");
+            }
+
+            let mut lane0_b = 0usize;
+            let mut lane0_c = 0usize;
+            let mut lane2_c = 0usize;
+            let mut lane2_d = 0usize;
+            let mut lane3_c = 0usize;
+            let mut lane3_d = 0usize;
+
+            for si in 0..N_SEEDS {
+                let si_u64 = u64::try_from(si).expect("seed index fits u64");
+                let h_sd = [
+                    0x40A0_0001u64.wrapping_add(si_u64),
+                    0x40A0_1001u64.wrapping_add(si_u64),
+                    seeds_lane2[si],
+                    seeds_lane3[si],
+                ];
+                for r in 0..n_gpus {
+                    mesh.set_rank_device(r).expect("set rank device");
+                    d_seeds[r]
+                        .copy_from_host(&h_sd, &streams[r])
+                        .expect("upload seeds");
+                    streams[r].sync().expect("sync seeds");
+                }
+
+                std::thread::scope(|sc| {
+                    for r in 0..n_gpus {
+                        let dev_id = mesh.gpu_ids[r];
+                        let target_buf = &d_targets[r];
+                        let draft_buf = &d_drafts[r];
+                        let draft_ids_buf = &d_ids[r];
+                        let draft_q_probs_buf = &d_q_probs[r];
+                        let dk_limits_buf = &d_dk[r];
+                        let temps_buf = &d_temps[r];
+                        let top_ps_buf = &d_top_ps[r];
+                        let q_meta_buf = &d_q_meta[r];
+                        let seeds_buf = &d_seeds[r];
+                        let out_toks_buf = &d_out_toks[r];
+                        let out_cnts_buf = &d_out_cnts[r];
+                        let st = &streams[r];
+                        sc.spawn(move || {
+                            check_cuda(
+                                // SAFETY: `dev_id` is a valid SM120 ordinal from `mesh`.
+                                unsafe { ffi::ds_cuda_set_device(dev_id) },
+                                "ds_cuda_set_device",
+                            )
+                            .expect("set device");
+                            let qm_ptr = if use_q_meta {
+                                q_meta_buf.as_ptr()
+                            } else {
+                                std::ptr::null()
+                            };
+                            check_cuda(
+                                // SAFETY: all per-rank device buffers stay alive across `st.sync()`
+                                // and match `(N_STREAMS, K_STEPS, DRAFT_K_STRIDE, LOCAL_VOCAB)`.
+                                unsafe {
+                                    ffi::ds_p2p_sharded_reject_verify_chained_top_p_f32(
+                                        d32(r),
+                                        target_buf.as_ptr(),
+                                        draft_buf.as_ptr(),
+                                        draft_ids_buf.as_ptr(),
+                                        draft_q_probs_buf.as_ptr(),
+                                        dk_limits_buf.as_ptr(),
+                                        temps_buf.as_ptr(),
+                                        top_ps_buf.as_ptr(),
+                                        qm_ptr,
+                                        seeds_buf.as_ptr(),
+                                        out_toks_buf.as_ptr().cast_mut(),
+                                        out_cnts_buf.as_ptr().cast_mut(),
+                                        d32(N_STREAMS),
+                                        d32(K_STEPS),
+                                        d32(DRAFT_K_STRIDE),
+                                        d32(r * LOCAL_VOCAB),
+                                        d32(LOCAL_VOCAB),
+                                        st.raw(),
+                                    )
+                                },
+                                "ds_p2p_sharded_reject_verify_chained_top_p_f32",
+                            )
+                            .expect("chained reject verify launch");
+                            st.sync().expect("sync verify");
+                        });
+                    }
+                });
+
+                let mut ref_toks = Vec::new();
+                let mut ref_cnts = Vec::new();
+                for r in 0..n_gpus {
+                    mesh.set_rank_device(r).expect("set rank device");
+                    let mut got_toks = vec![0u32; N_STREAMS * STRIDE_T];
+                    let mut got_cnts = vec![0u32; N_STREAMS];
+                    d_out_toks[r]
+                        .copy_to_host(&mut got_toks, &streams[r])
+                        .expect("read out_tokens");
+                    d_out_cnts[r]
+                        .copy_to_host(&mut got_cnts, &streams[r])
+                        .expect("read out_counts");
+                    streams[r].sync().expect("sync readback");
+                    if r == 0 {
+                        ref_toks = got_toks;
+                        ref_cnts = got_cnts;
+                    } else {
+                        assert_eq!(
+                            got_cnts, ref_cnts,
+                            "top_p={top_p} qmeta={use_q_meta} seed={si}: rank {r} out_counts diverged from rank 0"
+                        );
+                        for lane in 0..N_STREAMS {
+                            let c = z32(ref_cnts[lane]);
+                            assert_eq!(
+                                &got_toks[lane * STRIDE_T..lane * STRIDE_T + c],
+                                &ref_toks[lane * STRIDE_T..lane * STRIDE_T + c],
+                                "top_p={top_p} qmeta={use_q_meta} seed={si} lane={lane}: rank {r} out_tokens diverged from rank 0"
+                            );
+                        }
+                    }
+                }
+
+                // Lane 0: accepts all 5 DSpark + all 10 SA + bonus (`out_count == 16`).
+                assert_eq!(
+                    ref_cnts[0], 16,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 0 must accept all 15 + bonus"
+                );
+                assert_eq!(
+                    &ref_toks[..K_STEPS],
+                    &h_draft_ids[..K_STEPS],
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 0 accepted tokens mismatch"
+                );
+                let l0_bonus = ref_toks[K_STEPS];
+                if top_p < 0.99 {
+                    assert!(
+                        l0_bonus == tok_b || l0_bonus == tok_c,
+                        "top_p={top_p} seed={si}: lane 0 bonus {l0_bonus} outside nucleus {{{tok_b},{tok_c}}}"
+                    );
+                } else {
+                    assert!(
+                        l0_bonus == tok_b || l0_bonus == tok_c || l0_bonus == tok_d,
+                        "top_p={top_p} seed={si}: lane 0 bonus {l0_bonus} outside support {{{tok_b},{tok_c},{tok_d}}}"
+                    );
+                }
+                if l0_bonus == tok_b {
+                    lane0_b += 1;
+                } else if l0_bonus == tok_c {
+                    lane0_c += 1;
+                }
+
+                // Lane 1: rejects inside DSpark at step 2 (`out_count == 3`), uses `draft_local_logits` residual `max(0, p - q)`.
+                assert_eq!(
+                    ref_cnts[1], 3,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 1 must reject at step 2"
+                );
+                assert_eq!(
+                    &ref_toks[STRIDE_T..STRIDE_T + 2],
+                    &h_draft_ids[K_STEPS..K_STEPS + 2],
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 1 prefix mismatch"
+                );
+                let l1_res = ref_toks[STRIDE_T + 2];
+                assert_ne!(
+                    l1_res, tok_b,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 1 emitted tok_b despite q(tok_b) > p(tok_b)!"
+                );
+                assert_ne!(
+                    l1_res, tok_a,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 1 emitted rejected tok_a!"
+                );
+                if top_p < 0.99 {
+                    assert_eq!(
+                        l1_res, tok_c,
+                        "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 1 top_p=0.85 residual must be strictly tok_c"
+                    );
+                } else {
+                    assert!(
+                        l1_res == tok_c || l1_res == tok_d,
+                        "top_p={top_p} seed={si}: lane 1 residual {l1_res} outside {{{tok_c},{tok_d}}}"
+                    );
+                }
+
+                // Lane 2: accepts all 5 DSpark + 2 SA, rejects inside SA tail at step 7 (`out_count == 8`).
+                // Masks ONLY `draft_ids[2, 7] == tok_b`: MUST NEVER emit `tok_b` across all 64 RNG seeds!
+                assert_eq!(
+                    ref_cnts[2], 8,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 2 must reject at step 7"
+                );
+                assert_eq!(
+                    &ref_toks[2 * STRIDE_T..2 * STRIDE_T + 7],
+                    &h_draft_ids[2 * K_STEPS..2 * K_STEPS + 7],
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 2 prefix mismatch"
+                );
+                let l2_res = ref_toks[2 * STRIDE_T + 7];
+                assert_ne!(
+                    l2_res, tok_b,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 2 SA-tail reject MUST mask draft_ids[7]=tok_b!"
+                );
+                if top_p < 0.99 {
+                    assert!(
+                        l2_res == tok_c || l2_res == tok_d,
+                        "top_p={top_p} seed={si}: lane 2 top_p=0.85 residual {l2_res} outside {{{tok_c},{tok_d}}}"
+                    );
+                } else {
+                    assert!(
+                        l2_res == tok_c || l2_res == tok_d || l2_res == tok_e,
+                        "top_p={top_p} seed={si}: lane 2 residual {l2_res} outside {{{tok_c},{tok_d},{tok_e}}}"
+                    );
+                }
+                if l2_res == tok_c {
+                    lane2_c += 1;
+                } else if l2_res == tok_d {
+                    lane2_d += 1;
+                }
+
+                // Lane 3: `dk = 0` pure point-mass SA lane (`draft_k_stride = 5`, all-NaN draft logits).
+                assert_eq!(
+                    ref_cnts[3], 3,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 3 must reject at step 2"
+                );
+                assert_eq!(
+                    &ref_toks[3 * STRIDE_T..3 * STRIDE_T + 2],
+                    &h_draft_ids[3 * K_STEPS..3 * K_STEPS + 2],
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 3 prefix mismatch"
+                );
+                let l3_res = ref_toks[3 * STRIDE_T + 2];
+                assert_ne!(
+                    l3_res, tok_b,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 3 dk=0 SA reject MUST mask draft_ids[2]=tok_b!"
+                );
+                if top_p < 0.99 {
+                    assert!(
+                        l3_res == tok_c || l3_res == tok_d,
+                        "top_p={top_p} seed={si}: lane 3 top_p=0.85 residual {l3_res} outside {{{tok_c},{tok_d}}}"
+                    );
+                } else {
+                    assert!(
+                        l3_res == tok_c || l3_res == tok_d || l3_res == tok_e,
+                        "top_p={top_p} seed={si}: lane 3 residual {l3_res} outside {{{tok_c},{tok_d},{tok_e}}}"
+                    );
+                }
+                if l3_res == tok_c {
+                    lane3_c += 1;
+                } else if l3_res == tok_d {
+                    lane3_d += 1;
+                }
+            }
+
+            assert!(
+                lane0_b > 0 && lane0_c > 0,
+                "top_p={top_p} qmeta={use_q_meta}: lane 0 bonus collapsed (b={lane0_b}, c={lane0_c})"
+            );
+            assert!(
+                lane2_c > 0 && lane2_d > 0,
+                "top_p={top_p} qmeta={use_q_meta}: lane 2 SA-tail residual collapsed (c={lane2_c}, d={lane2_d})"
+            );
+            assert!(
+                lane3_c > 0 && lane3_d > 0,
+                "top_p={top_p} qmeta={use_q_meta}: lane 3 dk=0 SA residual collapsed (c={lane3_c}, d={lane3_d})"
+            );
+        }
+
+        // Restore device 0 for any subsequent tests.
+        // SAFETY: device 0 is always present after `Sm120Mesh::init` succeeded.
+        let _ = unsafe { ffi::ds_cuda_set_device(0) };
     }
 
     struct SplitMix64(u64);

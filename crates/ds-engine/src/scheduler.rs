@@ -646,6 +646,50 @@ const fn dp_pack_max_rem(dp_attn_enabled: bool, has_decode: bool, sarathi_enable
     }
 }
 
+/// Track 40C `ctx32k` fix: when 100%-GDDR7 `CP4` (`max_prefill_chunk >= 4096`, `40K tok/s`) is
+/// active alongside decode streams, cap `HeteroMain` (`Sarathi` piggyback) admission at
+/// `rlen <= 2048` so `32K–128K` prompts blast through `CP4` instead of getting nibbled in `64`-tok
+/// strips.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "pure scheduler flag combination extending dp_pack_max_rem with CP4 availability"
+)]
+#[inline]
+#[must_use]
+const fn dp_pack_max_rem_for_cp4(
+    dp_attn_enabled: bool,
+    has_decode: bool,
+    sarathi_enabled: bool,
+    cp4_fast_avail: bool,
+) -> usize {
+    let base = dp_pack_max_rem(dp_attn_enabled, has_decode, sarathi_enabled);
+    if cp4_fast_avail && dp_attn_enabled && has_decode && sarathi_enabled {
+        if base > 2_048 { 2_048 } else { base }
+    } else {
+        base
+    }
+}
+
+/// Track 40C `ctx32k` mid-CP4-prompt completion guard: returns `true` when `CP4` is active and
+/// `prefill_candidate` is already mid-prompt (`prefill_idx >= 4096`, `rlen > 0`, cold prompt
+/// `cached_tokens == 0`), so `lane::step` finishes its remaining `CP4` chunks (`< 0.85 s` total)
+/// without interleaved `Lane::Decode` wiping `narrow_mirror` / dropping to single-GPU prefill.
+/// Between prompts (`prefill_idx == 0`), returns `false` so decode interleaves continuously.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "pure scheduler predicate matching existing DP prefill eligibility helpers"
+)]
+#[inline]
+#[must_use]
+const fn should_complete_mid_cp4_prompt(
+    cp4_fast_avail: bool,
+    prefill_idx: usize,
+    prompt_len: usize,
+    cached_tokens: usize,
+) -> bool {
+    cp4_fast_avail && prefill_idx >= 4_096 && prompt_len > prefill_idx && cached_tokens == 0
+}
+
 /// Minimum aggregate remaining prefill tokens required to activate Sarathi-Serve decode
 /// piggybacking (`64` when active decode streams are present, `512` for pure-prefill bursts).
 #[expect(
@@ -1157,6 +1201,8 @@ struct ActiveSeq {
     /// (`usize::MAX` = never checked). Prevents re-running GPU restore / CacheSlide on every tick
     /// while still waking coalesced peers whenever a producer saves a new snapshot.
     last_prefix_check_snaps: usize,
+    /// Online per-stream speculative acceptance EWMA (`0.0..=1.0`, initialized to `0.72`).
+    lane_accept_ewma: f32,
 }
 
 /// Which preallocated buffer backs a sequence's per-step logit bitmask after pass 1.
@@ -1901,11 +1947,22 @@ impl EngineHandle {
                                     .saturating_sub(active[idx].prefill_idx)
                                     < lane::SHORT_PREFILL_TOKENS
                             });
+                            let cp4_fast_avail = r.loaded_uva_experts() == 0
+                                && r.max_prefill_chunk() >= 4096
+                                && crate::model::tp_prefill::cp_prefill_env_enabled();
+                            let mid_cp4_prompt = prefill_candidate.is_some_and(|idx| {
+                                should_complete_mid_cp4_prompt(
+                                    cp4_fast_avail,
+                                    active[idx].prefill_idx,
+                                    active[idx].req.prompt_tokens.len(),
+                                    active[idx].cached_tokens,
+                                )
+                            });
                             lane_state = lane::step(
                                 lane_state,
                                 lane::Event {
                                     has_prefill,
-                                    has_decode,
+                                    has_decode: has_decode && !mid_cp4_prompt,
                                     has_short_prefill,
                                 },
                             );
@@ -2067,9 +2124,6 @@ impl EngineHandle {
                                         // is active, require `total_toks >= 4096` (`>= 32` concurrent long prompts)
                                         // before choosing lockstep `DP=N YOCO`, so `ctx32k` (`16 x 32K`) runs
                                         // sequential `CP4` `8,192`-tok chunks (4x faster TTFT, zero head-of-line block).
-                                        let cp4_fast_avail = r.loaded_uva_experts() == 0
-                                            && r.max_prefill_chunk() >= 4096
-                                            && crate::model::tp_prefill::cp_prefill_env_enabled();
                                         let yoco_min_toks = if cp4_fast_avail { 4096 } else { 64 };
                                         if total_toks >= yoco_min_toks {
                                             if !deferred_sends.is_empty() {
@@ -2183,10 +2237,11 @@ impl EngineHandle {
                                     }
                                 }
 
-                                let max_pack_rem = dp_pack_max_rem(
+                                let max_pack_rem = dp_pack_max_rem_for_cp4(
                                     r.dp_attn_enabled(),
                                     has_decode,
                                     sarathi_piggyback_enabled(),
+                                    cp4_fast_avail,
                                 );
                                 // Wave 35A + 35B + 35C + 38C-2: Per-slot GPU `d_slot_dec_min_win_pos`
                                 // masking makes `yoco_dec_min_win_pos > 0` 256-tok YOCO decoder tails
@@ -3632,19 +3687,53 @@ impl EngineHandle {
                                             copy_match
                                                 .map(crate::suffix_draft::CopyDraftMatch::as_suffix_match)
                                         }),
+                                        lane_accept_ewma: seq.lane_accept_ewma,
                                     };
                                     let slot_avail = if slot_synced {
                                         DsparkAvailability::Ready
                                     } else {
                                         DsparkAvailability::Unavailable
                                     };
-                                    let res = r.forward_real_dspark_decode_b1_with_copy(
-                                        &mut b1_item,
-                                        copy_match,
-                                        copy_cursor_locked,
-                                        slot_avail,
-                                    );
+                                    let res = {
+                                        let seq = &active[d_idx];
+                                        let allow_chain = !seq.has_logit_constraint();
+                                        let corpus = fleet_corpus_on
+                                            .then(|| {
+                                                fleet_corpora.get(seq.req.cache_salt.as_deref())
+                                            })
+                                            .flatten();
+                                        r.forward_real_dspark_decode_b1_with_copy_and_chain(
+                                            &mut b1_item,
+                                            copy_match,
+                                            copy_cursor_locked,
+                                            slot_avail,
+                                            |draft_prefix, k_cap, temp| {
+                                                if !allow_chain || k_cap == 0 {
+                                                    return None;
+                                                }
+                                                if let Some(ref sd) = seq.suffix_drafter {
+                                                    sd.propose_continuation_after_draft(
+                                                        draft_prefix,
+                                                        k_cap,
+                                                        temp,
+                                                        corpus,
+                                                    )
+                                                } else if let Some(c) = corpus {
+                                                    crate::suffix_draft::propose_corpus_continuation_after_draft(
+                                                        &seq.emitted_tail,
+                                                        draft_prefix,
+                                                        k_cap,
+                                                        temp,
+                                                        c,
+                                                    )
+                                                } else {
+                                                    None
+                                                }
+                                            },
+                                        )
+                                    };
                                     active[d_idx].rng_state = b1_item.rng_state;
+                                    active[d_idx].lane_accept_ewma = b1_item.lane_accept_ewma;
                                     let used_pld = r.last_step_used_pld();
                                     match res {
                                         Ok((emitted, new_hist, n_acc, step_us)) => {
@@ -3794,21 +3883,32 @@ impl EngineHandle {
                                             } else {
                                                 None
                                             };
+                                            let ctx_budget = GB300_ACTUAL_MAX_CONTEXT_TOKENS
+                                                .saturating_sub(s.pos + 1);
+                                            let max_emit = s
+                                                .req
+                                                .max_output_tokens
+                                                .saturating_sub(s.generated)
+                                                .min(ctx_budget)
+                                                .min(
+                                                    batched_dspark_k
+                                                        .max(
+                                                            crate::dspark_control::MAX_CHAINED_VERIFY_K,
+                                                        )
+                                                        .saturating_add(1),
+                                                );
                                             DsparkBatchItem {
                                                 seq_slot: count_i32(s.seq_slot),
                                                 pos: s.pos,
                                                 tok_cur: s.last_token,
                                                 init_hist: s.engram_hist,
-                                                max_emit: s
-                                                    .req
-                                                    .max_output_tokens
-                                                    .saturating_sub(s.generated)
-                                                    .min(batched_dspark_k.saturating_add(1)),
+                                                max_emit,
                                                 ignore_eos: s.req.ignore_eos,
                                                 temperature: s.req.temperature,
                                                 top_p: s.req.top_p,
                                                 rng_state: s.rng_state,
                                                 pld_match,
+                                                lane_accept_ewma: s.lane_accept_ewma,
                                             }
                                         })
                                         .collect();
@@ -3829,10 +3929,46 @@ impl EngineHandle {
                                     } else {
                                         DsparkAvailability::Unavailable
                                     };
-                                    match r.forward_real_dspark_decode_batch(
-                                        &mut batch_items,
-                                        batch_avail,
-                                    ) {
+                                    let batch_res = {
+                                        let active_ref = &active;
+                                        let corpora_ref = &fleet_corpora;
+                                        r.forward_real_dspark_decode_batch_with_chain(
+                                            &mut batch_items,
+                                            batch_avail,
+                                            |lane_idx, draft_prefix, k_cap, temp| {
+                                                let &act_idx = ordered_spec.get(lane_idx)?;
+                                                let s = &active_ref[act_idx];
+                                                if s.has_logit_constraint() || k_cap == 0 {
+                                                    return None;
+                                                }
+                                                let corpus = fleet_corpus_on
+                                                    .then(|| {
+                                                        corpora_ref
+                                                            .get(s.req.cache_salt.as_deref())
+                                                    })
+                                                    .flatten();
+                                                if let Some(ref sd) = s.suffix_drafter {
+                                                    sd.propose_continuation_after_draft(
+                                                        draft_prefix,
+                                                        k_cap,
+                                                        temp,
+                                                        corpus,
+                                                    )
+                                                } else if let Some(c) = corpus {
+                                                    crate::suffix_draft::propose_corpus_continuation_after_draft(
+                                                        &s.emitted_tail,
+                                                        draft_prefix,
+                                                        k_cap,
+                                                        temp,
+                                                        c,
+                                                    )
+                                                } else {
+                                                    None
+                                                }
+                                            },
+                                        )
+                                    };
+                                    match batch_res {
                                         Ok(batch_out) => {
                                             let used_pld = r.last_step_used_pld();
                                             let dspark_loaded = if r.has_dspark() {
@@ -3842,6 +3978,8 @@ impl EngineHandle {
                                             };
                                             for (bi, &d_idx) in ordered_spec.iter().enumerate() {
                                                 active[d_idx].rng_state = batch_items[bi].rng_state;
+                                                active[d_idx].lane_accept_ewma =
+                                                    batch_items[bi].lane_accept_ewma;
                                                 let su = active[d_idx].seq_slot;
                                                 // Batch verify per-rank tokens <= 384 (Plain k=0,
                                                 // PLD, or DSpark), so Layer 39 overlaps
@@ -5163,6 +5301,7 @@ fn admit_waiting_sequences_with_affinity(
             cache_slide_jump: None,
             used_cache_slide: false,
             last_prefix_check_snaps: usize::MAX,
+            lane_accept_ewma: 0.72,
         });
     }
 
@@ -5892,6 +6031,7 @@ mod tests {
             cache_slide_jump: None,
             used_cache_slide: false,
             last_prefix_check_snaps: usize::MAX,
+            lane_accept_ewma: 0.72,
         }];
 
         // Queue two waiting requests while batch is saturated; drop the first waiting receiver.
@@ -6025,6 +6165,7 @@ mod tests {
             cache_slide_jump: None,
             used_cache_slide: false,
             last_prefix_check_snaps: usize::MAX,
+            lane_accept_ewma: 0.72,
             },
             ActiveSeq {
                 images: Vec::new(),
@@ -6073,6 +6214,7 @@ mod tests {
             cache_slide_jump: None,
             used_cache_slide: false,
             last_prefix_check_snaps: usize::MAX,
+            lane_accept_ewma: 0.72,
             },
         ];
 
@@ -6338,6 +6480,7 @@ mod tests {
             cache_slide_jump: None,
             used_cache_slide: false,
             last_prefix_check_snaps: usize::MAX,
+            lane_accept_ewma: 0.72,
         }];
 
         deliver_step_and_retire(
@@ -7932,6 +8075,7 @@ mod tests {
             cache_slide_jump: None,
             used_cache_slide: false,
             last_prefix_check_snaps: usize::MAX,
+            lane_accept_ewma: 0.72,
         };
         let ok_seq = make_seq(16, None, None, tx_ok.clone());
         assert!(is_sarathi_decode_piggyback_eligible(&ok_seq));
@@ -8200,6 +8344,53 @@ mod tests {
             plan_heavy.piggyback_decode_indices.len(),
             1_024 - 64,
             "rank 0 fills up to exact 1024 DSpark sync ceiling (64 prefill + 960 decode)"
+        );
+    }
+
+    #[test]
+    fn cp4_ctx32k_heteromain_cap_and_mid_prompt_completion_guard() {
+        // 1. When CP4 is fast/available, HeteroMain only admits `rlen <= 2048` so 32K-128K prompts
+        //    stay on the 40K tok/s CP4 path instead of getting nibbled in 64-tok strips.
+        assert_eq!(
+            dp_pack_max_rem_for_cp4(true, true, true, true),
+            2_048,
+            "CP4 active must cap HeteroMain at rlen <= 2048"
+        );
+        assert_eq!(
+            dp_pack_max_rem_for_cp4(true, true, true, false),
+            usize::MAX,
+            "without CP4, HeteroMain keeps arbitrary cold prompt admission"
+        );
+        assert!(
+            is_dp_pack_prefill_eligible(2_048, 0, dp_pack_max_rem_for_cp4(true, true, true, true), false, false),
+            "2048-tok prompt still fits HeteroMain"
+        );
+        assert!(
+            !is_dp_pack_prefill_eligible(32_768, 0, dp_pack_max_rem_for_cp4(true, true, true, true), false, false),
+            "32K prompt must bypass HeteroMain when CP4 is active"
+        );
+
+        // 2. Mid-CP4-prompt completion guard: blocks decode interleaving ONLY mid-prompt
+        //    (`prefill_idx >= 4096`, `rlen > 0`, cold `cached_tokens == 0`), never at `prefill_idx == 0`.
+        assert!(
+            !should_complete_mid_cp4_prompt(true, 0, 32_768, 0),
+            "between prompts (prefill_idx == 0), decode must interleave normally"
+        );
+        assert!(
+            should_complete_mid_cp4_prompt(true, 8_192, 32_768, 0),
+            "mid-prompt CP4 chunk must finish without decode interruption"
+        );
+        assert!(
+            !should_complete_mid_cp4_prompt(true, 32_768, 32_768, 0),
+            "completed prompt must not suppress decode"
+        );
+        assert!(
+            !should_complete_mid_cp4_prompt(true, 8_192, 32_768, 8_192),
+            "warm prefix-cache restore must not trigger cold CP4 guard"
+        );
+        assert!(
+            !should_complete_mid_cp4_prompt(false, 8_192, 32_768, 0),
+            "guard must be off when CP4 is unavailable"
         );
     }
 }

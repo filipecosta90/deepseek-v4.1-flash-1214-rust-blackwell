@@ -2391,6 +2391,25 @@ int ds_p2p_sharded_markov_sample_top_p_f32(
     int m_rank,
     int markov_sharded,
     ds_stream_t stream);
+int ds_p2p_sharded_reject_verify_chained_top_p_f32(
+    int rank,
+    const float* target_local_logits,
+    const float* draft_local_logits,
+    const uint32_t* draft_ids,
+    const float* draft_q_probs,
+    const uint32_t* dspark_k_limits,
+    const float* temperatures,
+    const float* top_ps,
+    const float* draft_q_meta_3f,
+    const uint64_t* rng_seeds,
+    uint32_t* out_tokens,
+    uint32_t* out_counts,
+    int n_streams,
+    int k_steps,
+    int draft_k_stride,
+    int vocab_off,
+    int local_vocab,
+    ds_stream_t stream);
 int ds_p2p_sharded_reject_verify_top_p_f32(
     int rank,
     const float* target_local_logits,

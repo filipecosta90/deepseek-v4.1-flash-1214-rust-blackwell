@@ -9,7 +9,8 @@ use std::collections::{HashMap, VecDeque};
 use crate::alined::alined_slice;
 use crate::nums::{
     addr_ptr_mut, count_i32, dim_i16, id_f32, id_usize, idx_usize, ptr_usize,
-    ptr_usize_mut, size_f32, size_f64, token_u32, wide_f32,};
+    ptr_usize_mut, size_f32, size_f64, token_u32, wide_f32, wide_f64,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -2882,6 +2883,8 @@ pub struct DsparkBatchItem {
     pub rng_state: u64,
     /// Optional zero-GPU-cost CPU suffix / prompt-lookup match (greedy streams only).
     pub pld_match: Option<crate::suffix_draft::SuffixMatch>,
+    /// Online per-stream `DSpark` acceptance EWMA (`0.0..=1.0`, default `0.72` in callers).
+    pub lane_accept_ewma: f32,
 }
 
 /// Confidence-scheduled variable-length verification allocator matching `DeepInfer`'s
@@ -3147,16 +3150,18 @@ pub struct DsparkState {
     pub d_dp_prob_step_q: UvaPinnedBuf<f32>,
     /// Wave 36B: Per-(step, stream) exact draft nucleus metadata `(q_max, q_tau, q_z_nuc)` written by draft on Rank 0 (host UVA, 0 VRAM).
     pub d_dp_prob_step_q_meta: UvaPinnedBuf<f32>,
-    /// Wave 34.5: Stream-major `[n_streams, k_steps]` draft token IDs for sharded reject-verify (host UVA, 0 VRAM).
+    /// Wave 34.5/40A: Stream-major `[n_streams, MAX_CHAINED_VERIFY_K]` draft token IDs for sharded reject-verify (host UVA, 0 VRAM).
     pub d_dp_prob_verify_draft_ids: UvaPinnedBuf<u32>,
-    /// Wave 34.5: Stream-major `[n_streams, k_steps]` exact `q(d_j)` probs for sharded reject-verify (host UVA, 0 VRAM).
+    /// Wave 34.5/40A: Stream-major `[n_streams, MAX_CHAINED_VERIFY_K]` exact `q(d_j)` probs for sharded reject-verify (host UVA, 0 VRAM).
     pub d_dp_prob_verify_q_probs: UvaPinnedBuf<f32>,
     /// Wave 36B: Stream-major `[n_streams, k_steps, 3]` exact `(q_max, q_tau, q_z_nuc)` for sharded top-p reject-verify (host UVA, 0 VRAM).
     pub d_dp_prob_verify_q_meta: UvaPinnedBuf<f32>,
-    /// Wave 34.5: Stream-major `[n_streams, k_steps + 1]` verified output tokens written on Rank 0 (host UVA, 0 VRAM).
+    /// Wave 34.5/40A: Stream-major `[n_streams, MAX_CHAINED_VERIFY_K + 1]` verified output tokens written on Rank 0 (host UVA, 0 VRAM).
     pub d_dp_prob_out_toks: UvaPinnedBuf<u32>,
     /// Wave 34.5: Per-stream verified token counts `[n_streams]` written on Rank 0 (host UVA, 0 VRAM).
     pub d_dp_prob_out_counts: UvaPinnedBuf<u32>,
+    /// Wave 40A: Per-stream `DSpark` draft-depth limits `[DSPARK_MAX_DP_PROB_BATCH_STREAMS]` for chained verify (host UVA, 0 VRAM).
+    pub(crate) d_dp_prob_dspark_k_limits: UvaPinnedBuf<u32>,
     /// Wave 34.5: Rank-0 map `orig_stream_idx -> draft_slot` inside `dp_prob_draft_local_logits` from the most recent sharded stochastic draft.
     pub dp_prob_last_draft_slots: Vec<usize>,
     /// Wave 34.5/36C: Rank-0 exact `q(d_j)` probabilities `[orig_stream_idx][0..DSPARK_MAX_K]` from the most recent sharded stochastic draft.
@@ -4932,11 +4937,15 @@ impl DsparkState {
         window_kv.zero_async(stream)?;
 
         let max_k = crate::dspark_control::DSPARK_MAX_K;
+        let max_chained_k = crate::dspark_control::MAX_CHAINED_VERIFY_K;
         let batch_scratch_tokens = if ep_size > 1 {
             DSPARK_MAX_LOCAL_BATCH_TOKENS
         } else {
             DSPARK_MAX_PROB_BATCH_STREAMS * max_k
         };
+        let mut d_dp_prob_dspark_k_limits =
+            UvaPinnedBuf::<u32>::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS)?;
+        d_dp_prob_dspark_k_limits.as_mut_slice().fill(0);
         let batch_scratch = DsparkBatchScratch::alloc(stream, batch_scratch_tokens)?;
         Ok(Self {
             main_proj,
@@ -5004,18 +5013,19 @@ impl DsparkState {
                 DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k * 3,
             )?,
             d_dp_prob_verify_draft_ids: UvaPinnedBuf::alloc(
-                DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k,
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_chained_k,
             )?,
             d_dp_prob_verify_q_probs: UvaPinnedBuf::alloc(
-                DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k,
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_chained_k,
             )?,
             d_dp_prob_verify_q_meta: UvaPinnedBuf::alloc(
                 DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k * 3,
             )?,
             d_dp_prob_out_toks: UvaPinnedBuf::alloc(
-                DSPARK_MAX_DP_PROB_BATCH_STREAMS * (max_k + 1),
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * (max_chained_k + 1),
             )?,
             d_dp_prob_out_counts: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS)?,
+            d_dp_prob_dspark_k_limits,
             dp_prob_last_draft_slots: Vec::new(),
             dp_prob_last_q_probs: Vec::new(),
             dp_prob_last_q_meta: Vec::new(),
@@ -6282,9 +6292,6 @@ impl Gb300ModelRunner {
             }
         });
 
-        store.drop_non_engram_page_cache();
-        store.warm_engram_page_cache_bg();
-
         let mut runners = Vec::with_capacity(ep_size);
         for (r, slot) in rank_results.into_iter().enumerate() {
             let runner = slot
@@ -6293,6 +6300,7 @@ impl Gb300ModelRunner {
             runner.publish_dp_free_kv_pages();
             runners.push(runner);
         }
+        let all_gddr7_resident = runners.iter().all(|r| r.loaded_uva_experts == 0);
 
         let mut rank0 = *runners.remove(0);
         // Ensure calling thread is bound to Rank 0's CUDA device!
@@ -6342,6 +6350,83 @@ impl Gb300ModelRunner {
             dspark_enabled = rank0.dspark.is_some(),
             "Loaded full 40-layer DeepSeek-V4.1-Flash-1214 across SM120 P2P mesh"
         );
+
+        if all_gddr7_resident {
+            let (evicted_shards, evicted_bytes) = store.evict_non_engram_page_cache();
+            let evicted_gib = wide_f64(evicted_bytes) / (1024.0 * 1024.0 * 1024.0);
+            let engram_paths = store.engram_embed_shard_paths();
+            let engram_bytes = engram_paths
+                .iter()
+                .map(|(_, sz)| *sz)
+                .fold(0u64, u64::saturating_add);
+            let engram_gib = wide_f64(engram_bytes) / (1024.0 * 1024.0 * 1024.0);
+            match ds_weights::engram_ram_warm_mode() {
+                ds_weights::EngramRamWarmMode::Disabled => {
+                    info!(
+                        evicted_shards,
+                        evicted_gib = format_args!("{evicted_gib:.2}"),
+                        engram_shards = engram_paths.len(),
+                        engram_gib = format_args!("{engram_gib:.2}"),
+                        mode = "disabled",
+                        "Evicted dead non-Engram shards from Linux page cache; DDR5 Engram warming disabled (SAGE_PIN_ENGRAM_RAM=0)"
+                    );
+                }
+                ds_weights::EngramRamWarmMode::Sync => {
+                    let (warmed_bytes, elapsed_s) =
+                        ds_weights::warm_engram_shards_into_ram(&engram_paths);
+                    let warmed_gib = wide_f64(warmed_bytes) / (1024.0 * 1024.0 * 1024.0);
+                    let bw_gbs = if elapsed_s > 0.0 {
+                        (wide_f64(warmed_bytes) / 1e9) / elapsed_s
+                    } else {
+                        0.0
+                    };
+                    info!(
+                        evicted_shards,
+                        evicted_gib = format_args!("{evicted_gib:.2}"),
+                        engram_shards = engram_paths.len(),
+                        warmed_gib = format_args!("{warmed_gib:.2}"),
+                        elapsed_s = format_args!("{elapsed_s:.2}"),
+                        bw_gbs = format_args!("{bw_gbs:.2}"),
+                        mode = "sync",
+                        "Evicted dead non-Engram shards & warmed DDR5-resident Engram tables"
+                    );
+                }
+                ds_weights::EngramRamWarmMode::Async => {
+                    info!(
+                        evicted_shards,
+                        evicted_gib = format_args!("{evicted_gib:.2}"),
+                        engram_shards = engram_paths.len(),
+                        engram_gib = format_args!("{engram_gib:.2}"),
+                        mode = "async",
+                        "Evicted dead non-Engram shards from Linux page cache; warming DDR5-resident Engram tables in background"
+                    );
+                    if !engram_paths.is_empty() {
+                        let _ = std::thread::Builder::new()
+                            .name("engram-ddr5-warmer".to_string())
+                            .spawn(move || {
+                                let (warmed_bytes, elapsed_s) =
+                                    ds_weights::warm_engram_shards_into_ram(&engram_paths);
+                                let warmed_gib =
+                                    wide_f64(warmed_bytes) / (1024.0 * 1024.0 * 1024.0);
+                                let bw_gbs = if elapsed_s > 0.0 {
+                                    (wide_f64(warmed_bytes) / 1e9) / elapsed_s
+                                } else {
+                                    0.0
+                                };
+                                info!(
+                                    warmed_gib = format_args!("{warmed_gib:.2}"),
+                                    elapsed_s = format_args!("{elapsed_s:.2}"),
+                                    bw_gbs = format_args!("{bw_gbs:.2}"),
+                                    "Background DDR5-resident Engram warming finished"
+                                );
+                            });
+                    }
+                }
+            }
+        } else {
+            store.drop_non_engram_page_cache();
+            store.warm_engram_page_cache_bg();
+        }
         Ok(rank0)
     }
 

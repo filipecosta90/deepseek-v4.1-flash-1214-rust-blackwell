@@ -33,6 +33,10 @@ pub const SAM_MAX_STATES: usize = 65_536;
 /// Maximum stochastic `SA-16` proposal length (`16` continuation tokens).
 pub const SA16_STOCH_MAX_K: usize = 16;
 
+/// Maximum chained `SA-16` / [`FleetCorpusSa`] continuation tokens appended after a neural
+/// `DSpark` draft prefix (`DSpark-5 + SA-10 = 15` total draft tokens, `vlen = 16`).
+pub const MAX_CHAINED_SA_K: usize = 10;
+
 /// Sentinel token inserted between ingested segments in [`FleetCorpusSa`] so matches
 /// and continuations never bridge across distinct completed requests.
 pub const FLEET_CORPUS_SEPARATOR: u32 = u32::MAX;
@@ -1117,6 +1121,17 @@ impl PredictionIndex {
             .or_else(|| self.find_resync(s0, s1, s2, s3))
     }
 
+    /// Read-only 4-gram copy proposal without mutating cursor state (never returns a 3-gram-only hit).
+    #[inline]
+    fn find_copy_4gram_readonly(&self, t0: u32, s1: u32, s2: u32, s3: u32) -> Option<(usize, usize)> {
+        self.check_cursor(Some(t0), s1, s2, s3)
+            .filter(|&(_, ng)| ng >= 4)
+            .or_else(|| {
+                self.find_resync(Some(t0), s1, s2, s3)
+                    .filter(|&(_, ng)| ng >= 4)
+            })
+    }
+
     /// Exact backward suffix match length ending at `next_pos - 1` against the rolling ring.
     #[inline]
     fn suffix_match_len(&self, next_pos: usize, ring: &[u32], cur: u64, live_len: usize) -> usize {
@@ -1125,6 +1140,20 @@ impl PredictionIndex {
         let mut matched = 0usize;
         while matched < max_check
             && self.tokens[next_pos - 1 - matched] == ring[cur_idx.wrapping_sub(matched) & RING_MASK]
+        {
+            matched += 1;
+        }
+        matched
+    }
+
+    /// Exact backward suffix match length ending at `next_pos - 1` against an explicit slice.
+    #[inline]
+    fn suffix_match_len_slice(&self, next_pos: usize, needle: &[u32]) -> usize {
+        let max_check = next_pos.min(needle.len()).min(64);
+        let nlen = needle.len();
+        let mut matched = 0usize;
+        while matched < max_check
+            && self.tokens[next_pos - 1 - matched] == needle[nlen - 1 - matched]
         {
             matched += 1;
         }
@@ -1637,6 +1666,113 @@ impl SuffixDrafter {
         local
     }
 
+    /// Read-only speculative-tail continuation probe after a neural `DSpark` `draft_prefix`.
+    ///
+    /// Builds a zero-heap-allocation stack needle `[u32; 32]` from the trailing live ring tokens
+    /// followed by `draft_prefix[..draft_prefix.len().min(16)]`, enforces the exact temperature
+    /// match-length thresholds of [`sa16_min_match_len`] (`>= 4` greedy, `>= 6` for `T <= 0.7`,
+    /// `>= 8` for `T > 0.7`), and caps continuation length to `k_cap.min(MAX_CHAINED_SA_K)`.
+    ///
+    /// Probe order (strictly `&self`, zero state mutation):
+    /// 1. `self.prediction` (greedy `temperature <= 1e-4` only, read-only 4-gram match).
+    /// 2. `self.sam.query_suffix(&needle[..nlen], cap, min_len)`.
+    /// 3. Subordinate `corpus` fallback when `local` is `None` or shorter than
+    ///    `FLEET_FALLBACK_MATCH_LEN.max(min_len)`, returning whichever has the longer match
+    ///    (preferring local on tie).
+    #[must_use]
+    pub fn propose_continuation_after_draft(
+        &self,
+        draft_prefix: &[u32],
+        k_cap: usize,
+        temperature: f32,
+        corpus: Option<&FleetCorpusSa>,
+    ) -> Option<CopyDraftMatch> {
+        self.propose_continuation_after_draft_gated(
+            draft_prefix,
+            k_cap,
+            temperature,
+            sa16_enabled(),
+            corpus,
+        )
+    }
+
+    /// Deterministic test entry point for [`Self::propose_continuation_after_draft`] with an
+    /// explicit `sa16_on` toggle (avoids mutating process environment variables).
+    #[must_use]
+    pub fn propose_continuation_after_draft_gated(
+        &self,
+        draft_prefix: &[u32],
+        k_cap: usize,
+        temperature: f32,
+        sa16_on: bool,
+        corpus: Option<&FleetCorpusSa>,
+    ) -> Option<CopyDraftMatch> {
+        if draft_prefix.is_empty() || k_cap == 0 {
+            return None;
+        }
+        if temperature > 1e-4 && !sa16_on {
+            return None;
+        }
+
+        let cap = k_cap.min(MAX_CHAINED_SA_K);
+        let min_len = sa16_min_match_len(temperature);
+
+        let draft_take = draft_prefix.len().min(16);
+        let live = usize::try_from(self.total_pushed)
+            .unwrap_or(SUFFIX_RING_CAP)
+            .min(SUFFIX_RING_CAP);
+        let ring_take = live.min(32 - draft_take);
+
+        let mut needle = [0u32; 32];
+        if ring_take > 0 {
+            let start = self
+                .total_pushed
+                .saturating_sub(u64::try_from(ring_take).unwrap_or(0));
+            let base = usize::try_from(start).unwrap_or(0);
+            for (j, slot) in needle.iter_mut().take(ring_take).enumerate() {
+                *slot = self.ring[base.wrapping_add(j) & RING_MASK];
+            }
+        }
+        needle[ring_take..ring_take + draft_take].copy_from_slice(&draft_prefix[..draft_take]);
+        let nlen = ring_take + draft_take;
+        let needle_slice = &needle[..nlen];
+
+        // 1. Read-only PredictionIndex probe (greedy only, never mutates cursor/anchor).
+        let pred_match = if temperature <= 1e-4 && nlen >= 4 {
+            self.prediction.as_ref().and_then(|pred| {
+                let (next_pos, base_ng) = pred.find_copy_4gram_readonly(
+                    needle_slice[nlen - 4],
+                    needle_slice[nlen - 3],
+                    needle_slice[nlen - 2],
+                    needle_slice[nlen - 1],
+                )?;
+                let ml = pred
+                    .suffix_match_len_slice(next_pos, needle_slice)
+                    .max(base_ng);
+                (ml >= min_len)
+                    .then(|| pred.build_copy_match(next_pos, cap, ml))
+                    .flatten()
+            })
+        } else {
+            None
+        };
+
+        // 2. Read-only local causal SA-16 probe.
+        let local = pred_match.or_else(|| self.sam.query_suffix(needle_slice, cap, min_len));
+
+        // 3. Subordinate FleetCorpusSa fallback (local preferred on tie).
+        let fallback_threshold = FLEET_FALLBACK_MATCH_LEN.max(min_len);
+        let local_len = local.map_or(0, |m| m.ngram_len);
+        if local_len < fallback_threshold
+            && let Some(fleet_match) =
+                corpus.and_then(|c| c.query_fallback(needle_slice, cap, temperature))
+            && fleet_match.ngram_len > local_len
+        {
+            return Some(fleet_match);
+        }
+        local
+    }
+
     /// Internal deterministic entry point allowing tests to toggle `sa16_on` without mutating env.
     #[must_use]
     pub fn propose_for_temperature_gated(
@@ -1816,6 +1952,40 @@ impl SuffixDrafter {
             ngram_len,
         }
     }
+}
+
+/// Read-only cross-stream [`FleetCorpusSa`] continuation probe after a neural `DSpark`
+/// `draft_prefix` for streams without a local [`SuffixDrafter`].
+///
+/// Builds a zero-heap-allocation stack needle `[u32; 32]` from the trailing tokens of
+/// `emitted_tail` followed by `draft_prefix[..draft_prefix.len().min(16)]`, enforces the
+/// temperature-gated match-length thresholds of [`sa16_min_match_len`], and caps continuation
+/// length to `k_cap.min(MAX_CHAINED_SA_K)`.
+#[must_use]
+pub fn propose_corpus_continuation_after_draft(
+    emitted_tail: &[u32],
+    draft_prefix: &[u32],
+    k_cap: usize,
+    temperature: f32,
+    corpus: &FleetCorpusSa,
+) -> Option<CopyDraftMatch> {
+    if draft_prefix.is_empty() || k_cap == 0 {
+        return None;
+    }
+    if temperature > 1e-4 && !sa16_enabled() {
+        return None;
+    }
+    let cap = k_cap.min(MAX_CHAINED_SA_K);
+    let draft_take = draft_prefix.len().min(16);
+    let tail_take = emitted_tail.len().min(32 - draft_take);
+    let tail_start = emitted_tail.len() - tail_take;
+
+    let mut needle = [0u32; 32];
+    needle[..tail_take].copy_from_slice(&emitted_tail[tail_start..]);
+    needle[tail_take..tail_take + draft_take].copy_from_slice(&draft_prefix[..draft_take]);
+    let nlen = tail_take + draft_take;
+
+    corpus.query_fallback(&needle[..nlen], cap, temperature)
 }
 
 #[cfg(test)]
@@ -2524,6 +2694,264 @@ mod tests {
             tail_sd.tail_tokens(4),
             vec![9_996, 9_997, 9_998, 9_999],
             "tail_tokens must return exact trailing tokens in chronological order"
+        );
+    }
+
+    #[test]
+    fn chained_continuation_after_dspark5_finds_exact_sa10_without_mutating_drafter() {
+        // Historical code span: [100..108] (8-token prefix) + [200..205] (5 DSpark draft tokens)
+        // + [300..312] (12 continuation tokens).
+        let mut sd = SuffixDrafter::new();
+        let prefix: Vec<u32> = (100u32..108).collect();
+        let dspark5: Vec<u32> = (200u32..205).collect();
+        let cont12: Vec<u32> = (300u32..312).collect();
+
+        sd.push_slice(&prefix);
+        sd.push_slice(&dspark5);
+        sd.push_slice(&cont12);
+        // Later in the stream, model has emitted a distinct separator + the same prefix `[100..108]`,
+        // and DSpark-5 speculatively predicts `[200..205]`.
+        sd.push(999);
+        sd.push_slice(&prefix);
+
+        let pushed_before = sd.total_pushed();
+        let sam_states_before = sd.sam_state_count();
+        let tail_before = sd.tail_tokens(16);
+
+        let m = sd
+            .propose_continuation_after_draft_gated(&dspark5, 16, 0.0, true, None)
+            .expect("chaining 5 DSpark tokens onto prefix must find exact +10 SA continuation");
+        assert_eq!(
+            m.len, MAX_CHAINED_SA_K,
+            "continuation length must cap at MAX_CHAINED_SA_K=10"
+        );
+        assert_eq!(
+            &m.draft[..m.len],
+            &cont12[..MAX_CHAINED_SA_K],
+            "chained continuation must return exact +10 tokens following DSpark-5"
+        );
+        assert_eq!(
+            m.ngram_len, 13,
+            "exact suffix match length should span 8 ring tokens + 5 DSpark draft tokens = 13"
+        );
+        assert!(
+            !m.from_prediction,
+            "local SAM match must report from_prediction=false"
+        );
+
+        // Strict read-only invariant: zero mutation of drafter state!
+        assert_eq!(
+            sd.total_pushed(),
+            pushed_before,
+            "propose_continuation_after_draft must not mutate total_pushed"
+        );
+        assert_eq!(
+            sd.sam_state_count(),
+            sam_states_before,
+            "propose_continuation_after_draft must not mutate SAM states"
+        );
+        assert_eq!(
+            sd.tail_tokens(16),
+            tail_before,
+            "propose_continuation_after_draft must not mutate rolling ring"
+        );
+
+        // Empty draft_prefix or zero k_cap returns None cleanly.
+        assert!(
+            sd.propose_continuation_after_draft_gated(&[], 10, 0.0, true, None)
+                .is_none(),
+            "empty draft_prefix must return None"
+        );
+        assert!(
+            sd.propose_continuation_after_draft_gated(&dspark5, 0, 0.0, true, None)
+                .is_none(),
+            "zero k_cap must return None"
+        );
+
+        // PredictionIndex read-only probe for greedy T=0.0 does not mutate cursor.
+        let pred_doc: Vec<u32> = (400u32..430).collect();
+        let mut sd_pred = SuffixDrafter::from_prompt_with_prediction(&[1, 2, 3, 4], Some(&pred_doc));
+        sd_pred.push_slice(&pred_doc[0..5]);
+        assert_eq!(
+            sd_pred.prediction_cursor(),
+            None,
+            "prediction cursor starts unlocked"
+        );
+        let pm = sd_pred
+            .propose_continuation_after_draft_gated(&pred_doc[5..10], 10, 0.0, true, None)
+            .expect("greedy chained probe must hit PredictionIndex");
+        assert!(pm.from_prediction, "hit must report from_prediction=true");
+        assert_eq!(pm.len, 10, "expected full 10-token chained prediction match");
+        assert_eq!(
+            &pm.draft[..10],
+            &pred_doc[10..20],
+            "chained prediction continuation must match tokens 10..20"
+        );
+        assert_eq!(
+            sd_pred.prediction_cursor(),
+            None,
+            "read-only chained probe must not mutate prediction_cursor"
+        );
+    }
+
+    #[test]
+    fn chained_continuation_enforces_temperature_min_match_lengths() {
+        let cont: Vec<u32> = (60_000u32..60_016).collect();
+
+        // Case A: Exact 5-token match (2 ring + 3 draft) -> passes T=0.0 (>=4), blocked at T=0.6 (>=6) & T=1.0 (>=8).
+        let mut sd5 = SuffixDrafter::new();
+        sd5.push_slice(&[10, 11, 12, 13, 14]);
+        sd5.push_slice(&cont);
+        sd5.push_slice(&[999, 10, 11]);
+        let draft3 = [12u32, 13, 14];
+
+        let greedy_match = sd5
+            .propose_continuation_after_draft_gated(&draft3, 10, 0.0, true, None)
+            .expect("T=0.0 must accept 5-token chained match (>=4)");
+        assert_eq!(greedy_match.ngram_len, 5, "expected exact 5-token match");
+        assert_eq!(
+            &greedy_match.draft[..greedy_match.len],
+            &cont[..10],
+            "expected +10 tokens at T=0.0"
+        );
+        assert!(
+            sd5.propose_continuation_after_draft_gated(&draft3, 10, 0.6, true, None)
+                .is_none(),
+            "T=0.6 must reject 5-token chained match (requires >=6)"
+        );
+        assert!(
+            sd5.propose_continuation_after_draft_gated(&draft3, 10, 1.0, true, None)
+                .is_none(),
+            "T=1.0 must reject 5-token chained match (requires >=8)"
+        );
+
+        // Case B: Exact 7-token match (2 ring + 5 draft) -> passes T=0.0 & T=0.6 (>=6), blocked at T=1.0 (>=8).
+        let mut sd7 = SuffixDrafter::new();
+        sd7.push_slice(&[20, 21, 22, 23, 24, 25, 26]);
+        sd7.push_slice(&cont);
+        sd7.push_slice(&[999, 20, 21]);
+        let draft5 = [22u32, 23, 24, 25, 26];
+
+        let mid_temp_match = sd7
+            .propose_continuation_after_draft_gated(&draft5, 10, 0.6, true, None)
+            .expect("T=0.6 must accept 7-token chained match (>=6)");
+        assert_eq!(mid_temp_match.ngram_len, 7, "expected exact 7-token match");
+        assert_eq!(
+            mid_temp_match.len, MAX_CHAINED_SA_K,
+            "stochastic chained match must allow full MAX_CHAINED_SA_K=10"
+        );
+        assert_eq!(
+            &mid_temp_match.draft[..10],
+            &cont[..10],
+            "expected +10 tokens at T=0.6"
+        );
+        assert!(
+            sd7.propose_continuation_after_draft_gated(&draft5, 10, 1.0, true, None)
+                .is_none(),
+            "T=1.0 must reject 7-token chained match (requires >=8)"
+        );
+        assert!(
+            sd7.propose_continuation_after_draft_gated(&draft5, 10, 0.6, false, None)
+                .is_none(),
+            "sa16_on=false must block stochastic chained continuations"
+        );
+
+        // Case C: Exact 9-token match (4 ring + 5 draft) -> passes T=0.0, T=0.6, AND T=1.0 (>=8)!
+        let mut sd9 = SuffixDrafter::new();
+        sd9.push_slice(&[30, 31, 32, 33, 34, 35, 36, 37, 38]);
+        sd9.push_slice(&cont);
+        sd9.push_slice(&[999, 30, 31, 32, 33]);
+        let draft5_c = [34u32, 35, 36, 37, 38];
+
+        let high_temp_match = sd9
+            .propose_continuation_after_draft_gated(&draft5_c, 10, 1.0, true, None)
+            .expect("T=1.0 must accept 9-token chained match (>=8)");
+        assert_eq!(high_temp_match.ngram_len, 9, "expected exact 9-token match");
+        assert_eq!(
+            high_temp_match.len, 10,
+            "expected +10 continuation tokens at T=1.0"
+        );
+        assert_eq!(
+            &high_temp_match.draft[..10],
+            &cont[..10],
+            "exact tokens at T=1.0"
+        );
+    }
+
+    #[test]
+    fn chained_continuation_fleet_corpus_fallback_and_standalone_helper() {
+        let mut corpus = FleetCorpusSa::new(1_024);
+        // Fleet corpus holds an 8-token prefix [1000..1008] + 5 draft tokens [2000..2005]
+        // + 12 continuation tokens [3000..3012].
+        let mut seg: Vec<u32> = (1_000u32..1_008).collect();
+        seg.extend(2_000u32..2_005);
+        seg.extend(3_000u32..3_012);
+        assert!(corpus.ingest_segment(&seg), "fleet segment must ingest");
+
+        let draft5: Vec<u32> = (2_000u32..2_005).collect();
+
+        // 1. Local SuffixDrafter has no local match -> FleetCorpusSa fallback supplies exact +10!
+        let mut sd = SuffixDrafter::new();
+        sd.push_slice(&[1_000, 1_001, 1_002, 1_003, 1_004, 1_005, 1_006, 1_007]);
+        let m_fb = sd
+            .propose_continuation_after_draft_gated(&draft5, 10, 1.0, true, Some(&corpus))
+            .expect("fleet corpus fallback must find 13-token chained match at T=1.0");
+        assert_eq!(m_fb.ngram_len, 13, "expected 13-token cross-stream match");
+        assert_eq!(m_fb.len, 10, "expected +10 chained continuation tokens");
+        assert_eq!(
+            &m_fb.draft[..10],
+            &[3_000, 3_001, 3_002, 3_003, 3_004, 3_005, 3_006, 3_007, 3_008, 3_009],
+            "cross-stream continuation must match exact fleet tokens"
+        );
+
+        // 2. Local tie (4-token local vs 4-token fleet at T=0.0) prefers local!
+        let mut sd_tie = SuffixDrafter::new();
+        sd_tie.push_slice(&[2_001, 2_002, 2_003, 2_004, 8_880, 8_881, 8_882, 8_883]);
+        sd_tie.push_slice(&[9_999, 2_001]);
+        let m_tie = sd_tie
+            .propose_continuation_after_draft_gated(&[2_002, 2_003, 2_004], 4, 0.0, true, Some(&corpus))
+            .expect("tie must retain local match");
+        assert_eq!(m_tie.ngram_len, 4, "expected 4-token local match on tie");
+        assert_eq!(
+            &m_tie.draft[..4],
+            &[8_880, 8_881, 8_882, 8_883],
+            "local match must win over equal-length fleet corpus match"
+        );
+
+        // 3. Standalone helper `propose_corpus_continuation_after_draft` for streams without SuffixDrafter!
+        let emitted_tail: Vec<u32> = (1_000u32..1_008).collect();
+        let m_standalone = propose_corpus_continuation_after_draft(
+            &emitted_tail,
+            &draft5,
+            10,
+            0.6,
+            &corpus,
+        )
+        .expect("standalone helper must find cross-stream continuation");
+        assert_eq!(m_standalone.ngram_len, 13, "standalone match length must be 13");
+        assert_eq!(m_standalone.len, 10, "standalone helper must return +10 tokens");
+        assert_eq!(
+            &m_standalone.draft[..10],
+            &[3_000, 3_001, 3_002, 3_003, 3_004, 3_005, 3_006, 3_007, 3_008, 3_009],
+            "standalone helper must return exact fleet continuation tokens"
+        );
+
+        // Standalone helper respects temperature gating (5-token match blocked at T=0.6, allowed at T=0.0).
+        let short_tail = [9_999u32, 2_000];
+        let short_draft = [2_001u32, 2_002, 2_003, 2_004];
+        assert!(
+            propose_corpus_continuation_after_draft(&short_tail, &short_draft, 10, 0.0, &corpus)
+                .is_some(),
+            "T=0.0 allows 5-token standalone fleet match"
+        );
+        assert!(
+            propose_corpus_continuation_after_draft(&short_tail, &short_draft, 10, 0.6, &corpus)
+                .is_none(),
+            "T=0.6 blocks 5-token standalone fleet match (requires >=6)"
+        );
+        assert!(
+            propose_corpus_continuation_after_draft(&emitted_tail, &[], 10, 0.0, &corpus).is_none(),
+            "standalone helper returns None on empty draft_prefix"
         );
     }
 }

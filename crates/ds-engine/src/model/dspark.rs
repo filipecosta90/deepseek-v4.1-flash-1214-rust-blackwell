@@ -3980,8 +3980,9 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
-    /// Coordinator-side DP-Attention multi-stream DSpark draft (`nb in 2..=1024` greedy,
-    /// `2..=256` zero-gather sharded stochastic/mixed with `top_p <= 1.0`, `draft_k in 1..=7`).
+    /// Coordinator-side DP-Attention multi-stream `DSpark` draft (`nb in 1..=1024` greedy when
+    /// `dp_attn_enabled && ep_size > 1`, `1..=256` zero-gather sharded stochastic/mixed with
+    /// `top_p <= 1.0`, `draft_k in 1..=7`).
     #[expect(
         clippy::too_many_lines,
         reason = "routes legacy full-vocab fallback vs chunked DP-Attention greedy/sharded-stochastic draft in one linear path"
@@ -3994,9 +3995,14 @@ impl Gb300ModelRunner {
     ) -> Result<DsparkBatchDraftOutput> {
         const MAX_K: usize = crate::dspark_control::DSPARK_MAX_K;
         let nb = items.len();
+        let min_nb = if self.dp_attn_enabled && self.ep_size > 1 {
+            1
+        } else {
+            2
+        };
         ensure!(
-            (2..=DSPARK_MAX_BATCH_STREAMS).contains(&nb),
-            "dspark_draft_batch_dp nb ({nb}) must be in 2..={DSPARK_MAX_BATCH_STREAMS}"
+            (min_nb..=DSPARK_MAX_BATCH_STREAMS).contains(&nb),
+            "dspark_draft_batch_dp nb ({nb}) must be in {min_nb}..={DSPARK_MAX_BATCH_STREAMS}"
         );
         ensure!(max_extra.len() == nb, "max_extra length mismatch");
         for (s_idx, it) in items.iter().enumerate() {

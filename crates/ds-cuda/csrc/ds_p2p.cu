@@ -3803,7 +3803,7 @@ static inline bool use_q8_reducescatter() {
     return cached == 1;
 }
 
-static inline int q8_rs_max_blks(int cur_tok) {
+static inline int q8_rs_max_blks(int cur_tok, bool is_final_exposed = false) {
     static int env_blks = -1;
     if (env_blks < 0) {
         const char* env = getenv("SAGE_Q8_RS_BLKS");
@@ -4835,7 +4835,8 @@ static inline int p2p_reducescatter_var_colslice_impl(
     if (use_q8_reducescatter() && cur_tok >= 64 && (hidden_dim & 31) == 0 && (col_len & 31) == 0) {
         int max_blks32 = max_tok * (col_len >> 5);
         int n_pkts = (max_blks32 + Q8_PKT_BLKS - 1) / Q8_PKT_BLKS;
-        int blks = max(1, min(q8_rs_max_blks(cur_tok), n_pkts));
+        const bool is_final_exposed = (col_off + col_len == hidden_dim);
+        int blks = max(1, min(q8_rs_max_blks(cur_tok, is_final_exposed), n_pkts));
         if (do_zero) {
             if (has_work) {
                 p2p_reducescatter_var_ring_colslice_q8_add_f32_to_bf16_kernel<true, true><<<blks, 256, 0, st>>>(
@@ -4957,7 +4958,7 @@ static inline int p2p_reducescatter_var_full_impl(
     if (allow_q8 && use_q8_reducescatter() && cur_tok >= 64 && (hidden_dim & 31) == 0) {
         int max_blks32 = max_tok * (hidden_dim >> 5);
         int n_pkts = (max_blks32 + Q8_PKT_BLKS - 1) / Q8_PKT_BLKS;
-        int blks = max(1, min((cur_tok >= 2048 ? 32 : 16), n_pkts));
+        int blks = max(1, min(q8_rs_max_blks(cur_tok, false), n_pkts));
         if (do_zero) {
             if (has_work) {
                 p2p_reducescatter_var_ring_colslice_q8_add_f32_to_bf16_kernel<true, true><<<blks, 256, 0, st>>>(
@@ -8199,6 +8200,7 @@ __global__ void p2p_sharded_reject_step2_eval_kernel(
     }
     sc->n_accept[r] = static_cast<uint32_t>(n_acc);
     sc->win_rank[r] = -1;
+    sc->q_z[r] = 0.0f;
     sc->rem_mass[r] = 0.0f;
     if (out_counts != nullptr) {
         out_counts[r] = static_cast<uint32_t>(n_acc + 1);
@@ -8207,16 +8209,17 @@ __global__ void p2p_sharded_reject_step2_eval_kernel(
 
 // Reject-Verify Step 3a:
 // - If stochastic & `n_accept == k_steps`: exact nucleus-masked bonus draw from target `p` via Gumbel-Max!
-// - If stochastic & `n_accept < k_steps` & `draft_local_logits == nullptr` (point-mass q(d_j) = 1.0,
-//   e.g. SA-16 / Copy Drafts): exact zero-bias Leviathan/Chen residual draw from `p` with ONLY
+// - If stochastic & `dk <= n_accept < k_steps` (point-mass q(d_j) = 1.0, e.g. chained SA-16 tail or
+//   pure point-mass SA lane): exact zero-bias Leviathan/Chen residual draw from `p` with ONLY
 //   the rejected draft token `d_j = draft_ids[r * k_steps + n_acc]` masked out (`p_res(d_j) = 0`)!
-// - If stochastic & `n_accept < k_steps` & `draft_local_logits != nullptr`:
+// - If stochastic & `n_accept < dk <= draft_k_stride` & `draft_local_logits != nullptr`:
 //     * If `draft_q_meta_3f != nullptr`: O(1) direct load of `(q_max, q_tau, q_z_nuc)` (zero draft scan!).
 //     * Else: exact `(global_max_q, global_Z_q, global_argmax_q)` of rejected draft row!
 __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_kernel(
     const float* __restrict__ target_local_logits,
     const float* __restrict__ draft_local_logits,
     const uint32_t* __restrict__ draft_ids,
+    const uint32_t* __restrict__ dspark_k_limits,
     const float* __restrict__ draft_q_meta_3f,
     const float* __restrict__ temperatures,
     const uint64_t* __restrict__ rng_seeds,
@@ -8224,6 +8227,7 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_k
     uint32_t* __restrict__ out_tokens,
     int cur_s,
     int k_steps,
+    int draft_k_stride,
     int vocab_off,
     int local_vocab,
     DsP2pKernelArgs args) {
@@ -8239,8 +8243,14 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_k
     const float temp = (temperatures != nullptr) ? temperatures[r] : 0.0f;
     const bool is_stoch = (temp > 1e-4f);
     const int n_acc = static_cast<int>(sc->n_accept[r]);
-    const bool do_bonus = is_stoch && (n_acc >= k_steps || draft_local_logits == nullptr);
-    const bool do_q = is_stoch && (!do_bonus);
+    const int dk = (draft_local_logits == nullptr || draft_k_stride <= 0)
+        ? 0
+        : ((dspark_k_limits != nullptr)
+            ? static_cast<int>(min(dspark_k_limits[r], static_cast<uint32_t>(draft_k_stride)))
+            : min(k_steps, draft_k_stride));
+    const bool is_pm_rej = (n_acc < k_steps) && (n_acc >= dk);
+    const bool do_bonus  = is_stoch && (n_acc >= k_steps || is_pm_rej);
+    const bool do_q      = is_stoch && !do_bonus; // strictly n_acc < dk <= draft_k_stride
 
     __shared__ uint32_t s_epoch;
     __shared__ float s_v0[8];
@@ -8267,7 +8277,7 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_k
         const float z_p = sc->p_z_nuc[p_row];
         const uint32_t am_p = sc->p_argmax[p_row];
         const uint32_t mask_rej_tok =
-            (draft_local_logits == nullptr && n_acc < k_steps && draft_ids != nullptr)
+            (is_pm_rej && draft_ids != nullptr)
                 ? draft_ids[static_cast<size_t>(r) * k_steps + n_acc]
                 : DS_INVALID_TOKEN_ID;
         if (tau_p >= m_p && z_p <= 1.0f && am_p != DS_INVALID_TOKEN_ID && am_p != mask_rej_tok) {
@@ -8336,7 +8346,7 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_k
     } else if (do_q) {
         if (draft_q_meta_3f != nullptr) {
             if (tid == 0) {
-                const size_t qm_off = (static_cast<size_t>(r) * k_steps + static_cast<size_t>(n_acc)) * 3;
+                const size_t qm_off = (static_cast<size_t>(r) * draft_k_stride + static_cast<size_t>(n_acc)) * 3;
                 float qm = draft_q_meta_3f[qm_off + 0];
                 float qtau = draft_q_meta_3f[qm_off + 1];
                 float qzn = draft_q_meta_3f[qm_off + 2];
@@ -8348,7 +8358,7 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_k
             }
         } else {
             const float inv_t = 1.0f / temp;
-            const float* row_ptr = draft_local_logits + static_cast<size_t>(r * k_steps + n_acc) * local_vocab;
+            const float* row_ptr = draft_local_logits + (static_cast<size_t>(r) * draft_k_stride + static_cast<size_t>(n_acc)) * local_vocab;
             float lm = -3.402823466e+38f;
             float lz = 0.0f;
             float am_v = -3.402823466e+38f;
@@ -8465,7 +8475,12 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_k
             const float rt = (temperatures != nullptr) ? temperatures[rr] : 0.0f;
             if (rt <= 1e-4f) continue;
             const int r_acc = static_cast<int>(sc->n_accept[rr]);
-            const bool r_bonus = (r_acc >= k_steps || draft_local_logits == nullptr);
+            const int r_dk = (draft_local_logits == nullptr || draft_k_stride <= 0)
+                ? 0
+                : ((dspark_k_limits != nullptr)
+                    ? static_cast<int>(min(dspark_k_limits[rr], static_cast<uint32_t>(draft_k_stride)))
+                    : min(k_steps, draft_k_stride));
+            const bool r_bonus = (r_acc >= k_steps || r_acc >= r_dk);
             const size_t off0 = static_cast<size_t>(rr) * 2;
             uint64_t p0_w0 = args.peer_argmax[rank][slot][off0 + 0];
             uint64_t p0_w1 = args.peer_argmax[rank][slot][off0 + 1];
@@ -8519,12 +8534,14 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3a_bonus_or_q_k
 __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3b_res_z_kernel(
     const float* __restrict__ target_local_logits,
     const float* __restrict__ draft_local_logits,
+    const uint32_t* __restrict__ dspark_k_limits,
     const float* __restrict__ temperatures,
     const uint64_t* __restrict__ rng_seeds,
     DsP2pVerifyScratch* __restrict__ sc,
     uint32_t* __restrict__ out_tokens,
     int cur_s,
     int k_steps,
+    int draft_k_stride,
     int vocab_off,
     int local_vocab,
     DsP2pKernelArgs args) {
@@ -8539,7 +8556,12 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3b_res_z_kernel
     const int stride_t = k_steps + 1;
     const float temp = (temperatures != nullptr) ? temperatures[r] : 0.0f;
     const int n_acc = static_cast<int>(sc->n_accept[r]);
-    const bool active = (temp > 1e-4f) && (n_acc < k_steps) && (draft_local_logits != nullptr);
+    const int dk = (draft_local_logits == nullptr || draft_k_stride <= 0)
+        ? 0
+        : ((dspark_k_limits != nullptr)
+            ? static_cast<int>(min(dspark_k_limits[r], static_cast<uint32_t>(draft_k_stride)))
+            : min(k_steps, draft_k_stride));
+    const bool active = (temp > 1e-4f) && (n_acc < dk) && (n_acc < k_steps);
 
     __shared__ uint32_t s_epoch;
     __shared__ double s_wsum[8];
@@ -8576,7 +8598,7 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3b_res_z_kernel
         const uint64_t fb_seed = ds_p2p_splitmix64(seed ^ (0xFB000000ULL + static_cast<uint64_t>(n_acc)));
 
         const float* t_row = target_local_logits + static_cast<size_t>(p_row) * local_vocab;
-        const float* d_row = draft_local_logits + static_cast<size_t>(r * k_steps + n_acc) * local_vocab;
+        const float* d_row = draft_local_logits + (static_cast<size_t>(r) * draft_k_stride + static_cast<size_t>(n_acc)) * local_vocab;
 
         for (int v = tid; v < local_vocab; v += 256) {
             const uint32_t gv = static_cast<uint32_t>(vocab_off + v);
@@ -8674,7 +8696,12 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3b_res_z_kernel
         for (int rr = tid; rr < cur_s; rr += 256) {
             const float rt = (temperatures != nullptr) ? temperatures[rr] : 0.0f;
             const int r_acc = static_cast<int>(sc->n_accept[rr]);
-            if (rt <= 1e-4f || r_acc >= k_steps || draft_local_logits == nullptr) {
+            const int r_dk = (draft_local_logits == nullptr || draft_k_stride <= 0)
+                ? 0
+                : ((dspark_k_limits != nullptr)
+                    ? static_cast<int>(min(dspark_k_limits[rr], static_cast<uint32_t>(draft_k_stride)))
+                    : min(k_steps, draft_k_stride));
+            if (rt <= 1e-4f || r_acc >= r_dk || r_acc >= k_steps) {
                 sc->win_rank[rr] = -1;
                 continue;
             }
@@ -8740,6 +8767,7 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3c_cdf_kernel(
     uint32_t* __restrict__ out_tokens,
     int cur_s,
     int k_steps,
+    int draft_k_stride,
     int vocab_off,
     int local_vocab,
     DsP2pKernelArgs args) {
@@ -8785,7 +8813,7 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step3c_cdf_kernel(
         const double rem_mass = static_cast<double>(sc->rem_mass[r]);
 
         const float* t_row = target_local_logits + static_cast<size_t>(p_row) * local_vocab;
-        const float* d_row = draft_local_logits + static_cast<size_t>(r * k_steps + n_acc) * local_vocab;
+        const float* d_row = draft_local_logits + (static_cast<size_t>(r) * draft_k_stride + static_cast<size_t>(n_acc)) * local_vocab;
 
         double running = 0.0;
         int chosen_v = -1;
@@ -10309,12 +10337,13 @@ int ds_p2p_sharded_markov_sample_top_p_f32(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ds_p2p_sharded_reject_verify_top_p_f32(
+int ds_p2p_sharded_reject_verify_chained_top_p_f32(
     int rank,
     const float* target_local_logits,
     const float* draft_local_logits,
     const uint32_t* draft_ids,
     const float* draft_q_probs,
+    const uint32_t* dspark_k_limits,
     const float* temperatures,
     const float* top_ps,
     const float* draft_q_meta_3f,
@@ -10323,11 +10352,13 @@ int ds_p2p_sharded_reject_verify_top_p_f32(
     uint32_t* out_counts,
     int n_streams,
     int k_steps,
+    int draft_k_stride,
     int vocab_off,
     int local_vocab,
     ds_stream_t stream) {
     if (n_streams <= 0 || local_vocab <= 0) return 0;
-    if (target_local_logits == nullptr || k_steps < 0 || k_steps + 1 > P2P_VERIFY_MAX_ROWS ||
+    if (target_local_logits == nullptr || k_steps < 0 || draft_k_stride < 0 ||
+        k_steps + 1 > P2P_VERIFY_MAX_ROWS ||
         rank < 0 || rank >= DS_MAX_GPUS) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
@@ -10352,8 +10383,8 @@ int ds_p2p_sharded_reject_verify_top_p_f32(
         const int cur_rows = cur_s * stride_t;
 
         const float* t_ptr = target_local_logits + static_cast<size_t>(s0) * stride_t * local_vocab;
-        const float* d_ptr = (draft_local_logits != nullptr)
-            ? (draft_local_logits + static_cast<size_t>(s0) * k_steps * local_vocab)
+        const float* d_ptr = (draft_local_logits != nullptr && draft_k_stride > 0)
+            ? (draft_local_logits + static_cast<size_t>(s0) * draft_k_stride * local_vocab)
             : nullptr;
         const uint32_t* did_ptr = (draft_ids != nullptr)
             ? (draft_ids + static_cast<size_t>(s0) * k_steps)
@@ -10361,10 +10392,11 @@ int ds_p2p_sharded_reject_verify_top_p_f32(
         const float* dq_ptr = (draft_q_probs != nullptr)
             ? (draft_q_probs + static_cast<size_t>(s0) * k_steps)
             : nullptr;
+        const uint32_t* dk_ptr = (dspark_k_limits != nullptr) ? (dspark_k_limits + s0) : nullptr;
         const float* temp_ptr = (temperatures != nullptr) ? (temperatures + s0) : nullptr;
         const float* top_p_ptr = (top_ps != nullptr) ? (top_ps + s0) : nullptr;
-        const float* dq_meta_ptr = (draft_q_meta_3f != nullptr && k_steps > 0)
-            ? (draft_q_meta_3f + static_cast<size_t>(s0) * k_steps * 3)
+        const float* dq_meta_ptr = (draft_q_meta_3f != nullptr && draft_k_stride > 0)
+            ? (draft_q_meta_3f + static_cast<size_t>(s0) * draft_k_stride * 3)
             : nullptr;
         const uint64_t* seed_ptr = (rng_seeds != nullptr) ? (rng_seeds + s0) : nullptr;
         uint32_t* out_t_ptr = (out_tokens != nullptr) ? (out_tokens + static_cast<size_t>(s0) * stride_t) : nullptr;
@@ -10391,29 +10423,69 @@ int ds_p2p_sharded_reject_verify_top_p_f32(
             did_ptr, dq_ptr, temp_ptr, seed_ptr, sc, out_t_ptr, out_c_ptr, cur_s, k_steps);
 
         p2p_sharded_reject_step3a_bonus_or_q_kernel<<<cur_s, 256, 0, st>>>(
-            t_ptr, d_ptr, did_ptr, dq_meta_ptr, temp_ptr, seed_ptr, sc, out_t_ptr,
-            cur_s, k_steps, vocab_off, local_vocab, args);
+            t_ptr, d_ptr, did_ptr, dk_ptr, dq_meta_ptr, temp_ptr, seed_ptr, sc, out_t_ptr,
+            cur_s, k_steps, draft_k_stride, vocab_off, local_vocab, args);
 
-        if (top_p_ptr != nullptr && dq_meta_ptr == nullptr && d_ptr != nullptr && k_steps > 0) {
+        if (top_p_ptr != nullptr && dq_meta_ptr == nullptr && d_ptr != nullptr && draft_k_stride > 0) {
             for (int h0 = 0; h0 < cur_s; h0 += max_h) {
                 const int cur_h = min(max_h, cur_s - h0);
                 p2p_sharded_top_p_hist1_kernel<<<cur_h, 256, 0, st>>>(
                     d_ptr, temp_ptr, top_p_ptr,
                     sc->q_max, sc->q_z, sc->bstar, sc->prefix_bstar, sc->q_tau, sc->q_z_nuc,
-                    sc->n_accept, h0, cur_h, local_vocab, local_vocab, k_steps, /*temps_are_inv=*/0, args);
+                    sc->n_accept, h0, cur_h, local_vocab, local_vocab, draft_k_stride, /*temps_are_inv=*/0, args);
                 p2p_sharded_top_p_hist2_kernel<<<cur_h, 256, 0, st>>>(
                     d_ptr, temp_ptr, top_p_ptr,
                     sc->q_max, sc->q_z, sc->bstar, sc->prefix_bstar, sc->q_tau, sc->q_z_nuc,
-                    sc->n_accept, h0, cur_h, local_vocab, local_vocab, k_steps, /*temps_are_inv=*/0, args);
+                    sc->n_accept, h0, cur_h, local_vocab, local_vocab, draft_k_stride, /*temps_are_inv=*/0, args);
             }
         }
 
         p2p_sharded_reject_step3b_res_z_kernel<<<cur_s, 256, 0, st>>>(
-            t_ptr, d_ptr, temp_ptr, seed_ptr, sc, out_t_ptr, cur_s, k_steps, vocab_off, local_vocab, args);
+            t_ptr, d_ptr, dk_ptr, temp_ptr, seed_ptr, sc, out_t_ptr,
+            cur_s, k_steps, draft_k_stride, vocab_off, local_vocab, args);
         p2p_sharded_reject_step3c_cdf_kernel<<<cur_s, 256, 0, st>>>(
-            t_ptr, d_ptr, temp_ptr, sc, out_t_ptr, cur_s, k_steps, vocab_off, local_vocab, args);
+            t_ptr, d_ptr, temp_ptr, sc, out_t_ptr,
+            cur_s, k_steps, draft_k_stride, vocab_off, local_vocab, args);
     }
     return static_cast<int>(cudaGetLastError());
+}
+
+int ds_p2p_sharded_reject_verify_top_p_f32(
+    int rank,
+    const float* target_local_logits,
+    const float* draft_local_logits,
+    const uint32_t* draft_ids,
+    const float* draft_q_probs,
+    const float* temperatures,
+    const float* top_ps,
+    const float* draft_q_meta_3f,
+    const uint64_t* rng_seeds,
+    uint32_t* out_tokens,
+    uint32_t* out_counts,
+    int n_streams,
+    int k_steps,
+    int vocab_off,
+    int local_vocab,
+    ds_stream_t stream) {
+    return ds_p2p_sharded_reject_verify_chained_top_p_f32(
+        rank,
+        target_local_logits,
+        draft_local_logits,
+        draft_ids,
+        draft_q_probs,
+        nullptr,
+        temperatures,
+        top_ps,
+        draft_q_meta_3f,
+        rng_seeds,
+        out_tokens,
+        out_counts,
+        n_streams,
+        k_steps,
+        (draft_local_logits != nullptr) ? k_steps : 0,
+        vocab_off,
+        local_vocab,
+        stream);
 }
 
 int ds_p2p_sharded_reject_verify_f32(

@@ -18,6 +18,9 @@ use crate::nums::{size_f64, wide_f64};
 /// Maximum `DSpark` speculative draft depth (`0..7`, Wave 36C adaptive `K=7 -> K=0`).
 pub const DSPARK_MAX_K: usize = 7;
 
+/// Maximum chained `DSpark + SA-16` verify draft tokens (`DSpark-5 + SA-10 = 15`, `vlen <= 16`).
+pub const MAX_CHAINED_VERIFY_K: usize = 15;
+
 /// Base Copy-Draft ladder width (`5 -> 15 -> 31`) preserved independently of `DSPARK_MAX_K = 7`.
 pub const COPY_LADDER_BASE_K: usize = 5;
 
@@ -1808,6 +1811,448 @@ impl DsparkController {
     }
 }
 
+/// Compact verify-length quantization tiers used by [`allocate_echo_waterfill_lens`] when
+/// `nb > 4` so sharded verification stays in `<= 4..6` batched P2P chunks.
+const ECHO_VERIFY_TIERS: [usize; 6] = [1, 3, 6, 8, 11, 16];
+
+/// Input description of one lane for Wave 40A per-lane ECHO waterfill depth allocation.
+#[derive(Debug, Clone, Copy)]
+pub struct EchoLaneSpec {
+    /// Data-parallel rank owning this lane (`0..ep_size`).
+    pub dp_rank: usize,
+    /// Hard upper bound on extra draft tokens for this lane (`<= MAX_CHAINED_VERIFY_K`).
+    pub max_extra: usize,
+    /// Neural `DSpark` draft count available (`0..=DSPARK_MAX_K`).
+    pub dspark_k: usize,
+    /// Chained `SA-16` / `FleetCorpusSa` continuation count after `dspark_k` (`0..=10`).
+    pub sa_chain_k: usize,
+    /// Matched suffix length for `sa_chain_k` (`0` if none).
+    pub sa_ngram_len: usize,
+    /// Per-stream EWMA acceptance rate in `[0.0, 1.0]`.
+    pub lane_accept_ewma: f32,
+    /// Calibrated per-step `DSpark` acceptance probabilities.
+    pub dspark_confs: [f32; DSPARK_MAX_K],
+}
+
+#[inline]
+fn echo_clamp_ewma(ewma: f32) -> f64 {
+    if ewma.is_finite() {
+        f64::from(ewma.clamp(0.0, 1.0))
+    } else {
+        0.5
+    }
+}
+
+#[inline]
+const fn echo_sa_step_prob(sa_ngram_len: usize) -> f64 {
+    if sa_ngram_len >= 12 {
+        0.94
+    } else if sa_ngram_len >= 8 {
+        0.90
+    } else if sa_ngram_len >= 6 {
+        0.85
+    } else if sa_ngram_len >= 4 {
+        0.78
+    } else if sa_ngram_len > 0 {
+        0.65
+    } else {
+        0.50
+    }
+}
+
+#[inline]
+fn echo_lane_hard_max_vlen(lane: &EchoLaneSpec) -> usize {
+    let max_k = lane
+        .max_extra
+        .min(lane.dspark_k.saturating_add(lane.sa_chain_k))
+        .min(MAX_CHAINED_VERIFY_K);
+    1 + max_k
+}
+
+/// Expected committed tokens (`1 + sum_{j=0..k-1} prod_{m=0..j} p_m`) for one ECHO lane at
+/// verify length `vlen` (`1..=1 + MAX_CHAINED_VERIFY_K`).
+fn echo_lane_expected_tokens(lane: &EchoLaneSpec, vlen: usize) -> f64 {
+    let k = vlen.saturating_sub(1).min(MAX_CHAINED_VERIFY_K);
+    if k == 0 {
+        return 1.0;
+    }
+    let ewma = echo_clamp_ewma(lane.lane_accept_ewma);
+    let dspark_avail = lane.dspark_k.min(DSPARK_MAX_K);
+    let has_confs = lane
+        .dspark_confs
+        .iter()
+        .take(dspark_avail)
+        .any(|&c| c.is_finite() && c > 0.0);
+
+    let mut expected = 1.0f64;
+    let mut cum = 1.0f64;
+    let dspark_steps = k.min(dspark_avail);
+    for d in 0..dspark_steps {
+        let p = if has_confs {
+            let c = lane.dspark_confs[d];
+            if c.is_finite() {
+                f64::from(c.clamp(0.0, 1.0))
+            } else {
+                0.0
+            }
+        } else {
+            ewma
+        };
+        cum *= p;
+        expected += cum;
+    }
+
+    let sa_steps = k.saturating_sub(dspark_steps).min(lane.sa_chain_k);
+    if sa_steps > 0 {
+        let p_sa = echo_sa_step_prob(lane.sa_ngram_len);
+        for _ in 0..sa_steps {
+            cum *= p_sa;
+            expected += cum;
+        }
+    }
+    expected
+}
+
+/// Analytical SM120/GB300 padded-graph DP rank step cost (verify + batched `DSpark` draft) in
+/// microseconds, matching [`DsparkController::estimated_dp_step_us`] / `estimated_dp_draft_us`.
+fn echo_rank_step_cost_us(
+    padded_b: usize,
+    rank_lane_count: usize,
+    max_dspark_k: usize,
+    eff_ep: usize,
+) -> f64 {
+    let b = size_f64(padded_b.max(1));
+    let bw_floor = if eff_ep <= 1 { 8_200.0 } else { 9_000.0 };
+    let verify_us = bw_floor + 120.0 * b.min(16.0) + 350.0 * (b - 16.0).max(0.0);
+    let draft_us = if max_dspark_k == 0 {
+        0.0
+    } else {
+        let t = size_f64(rank_lane_count.saturating_mul(max_dspark_k).max(1));
+        let base = if eff_ep <= 1 { 1_200.0 } else { 1_350.0 };
+        base + 150.0 * size_f64(max_dspark_k)
+            + 90.0 * t.min(16.0)
+            + 150.0 * (t - 16.0).max(0.0)
+    };
+    (verify_us + draft_us).max(1.0)
+}
+
+/// Next legal verify length strictly above `cur_vlen` and `<= max_vlen`, snapped to
+/// [`ECHO_VERIFY_TIERS`] when `use_tiers` is `true` (`nb > 4`).
+#[inline]
+fn echo_next_vlen(cur_vlen: usize, max_vlen: usize, use_tiers: bool) -> Option<usize> {
+    if cur_vlen >= max_vlen {
+        return None;
+    }
+    if use_tiers {
+        ECHO_VERIFY_TIERS
+            .iter()
+            .copied()
+            .find(|&t| t > cur_vlen && t <= max_vlen)
+    } else {
+        Some(cur_vlen + 1)
+    }
+}
+
+/// Greedily fills `budget_tokens` of free slack on one DP rank with highest-marginal-gain
+/// chained `SA-16` continuation steps (only advancing lanes with `sa_chain_k > 0`).
+fn echo_fill_rank_slack(
+    lanes: &[EchoLaneSpec],
+    rank_indices: &[usize],
+    vlens: &mut [usize],
+    rank_sum: &mut usize,
+    target_limit: usize,
+    use_tiers: bool,
+) {
+    loop {
+        let slack = target_limit.saturating_sub(*rank_sum);
+        if slack == 0 {
+            break;
+        }
+        let mut best: Option<(f64, usize, usize)> = None;
+        for &idx in rank_indices {
+            let lane = &lanes[idx];
+            if lane.sa_chain_k == 0 {
+                continue;
+            }
+            let max_vlen = echo_lane_hard_max_vlen(lane);
+            let cur = vlens[idx];
+            let Some(next) = echo_next_vlen(cur, max_vlen, use_tiers) else {
+                continue;
+            };
+            let delta = next.saturating_sub(cur);
+            if delta == 0 || delta > slack {
+                continue;
+            }
+            let gain =
+                echo_lane_expected_tokens(lane, next) - echo_lane_expected_tokens(lane, cur);
+            let gain_per_tok = gain / size_f64(delta);
+            if gain_per_tok <= 1e-9 {
+                continue;
+            }
+            let replace = match best {
+                None => true,
+                Some((best_g, best_idx, _)) => {
+                    gain_per_tok > best_g + 1e-12
+                        || ((gain_per_tok - best_g).abs() <= 1e-12 && idx < best_idx)
+                }
+            };
+            if replace {
+                best = Some((gain_per_tok, idx, next));
+            }
+        }
+
+        let Some((_, win_idx, next_vlen)) = best else {
+            break;
+        };
+        let delta = next_vlen - vlens[win_idx];
+        vlens[win_idx] = next_vlen;
+        *rank_sum = rank_sum.saturating_add(delta);
+    }
+}
+
+/// Minimum token delta needed to advance any SA-chained lane on `rank_indices` by one step.
+fn echo_min_sa_step_delta(
+    lanes: &[EchoLaneSpec],
+    rank_indices: &[usize],
+    vlens: &[usize],
+    use_tiers: bool,
+) -> Option<usize> {
+    let mut min_delta: Option<usize> = None;
+    for &idx in rank_indices {
+        let lane = &lanes[idx];
+        if lane.sa_chain_k == 0 {
+            continue;
+        }
+        let max_vlen = echo_lane_hard_max_vlen(lane);
+        if let Some(next) = echo_next_vlen(vlens[idx], max_vlen, use_tiers) {
+            let d = next.saturating_sub(vlens[idx]);
+            if d > 0 {
+                min_delta = Some(min_delta.map_or(d, |cur| cur.min(d)));
+            }
+        }
+    }
+    min_delta
+}
+
+/// Trims low-acceptance `<think>` lanes (`ewma < 0.22 && sa_chain_k == 0`) to `vlen = 1`, trims
+/// medium lanes (`0.22..0.38 && sa_chain_k == 0`) to `vlen <= 3` when doing so frees slack for
+/// SA-chained lanes or drops a DP graph bucket, and enforces `sum <= per_rank_cap`.
+fn echo_trim_rank_lanes(
+    lanes: &[EchoLaneSpec],
+    rank_indices: &[usize],
+    vlens: &mut [usize],
+    per_rank_cap: usize,
+) {
+    for &idx in rank_indices {
+        let lane = &lanes[idx];
+        if lane.sa_chain_k == 0 && echo_clamp_ewma(lane.lane_accept_ewma) < 0.22 {
+            vlens[idx] = 1;
+        }
+    }
+
+    let has_sa_lane = rank_indices.iter().any(|&i| lanes[i].sa_chain_k > 0);
+    let cur_sum: usize = rank_indices.iter().map(|&i| vlens[i]).sum();
+    let cur_bucket = dp_pad_local_b_shared(cur_sum, per_rank_cap);
+    let med_trimmed_sum: usize = rank_indices
+        .iter()
+        .map(|&i| {
+            let lane = &lanes[i];
+            let ewma = echo_clamp_ewma(lane.lane_accept_ewma);
+            if lane.sa_chain_k == 0 && (0.22..0.38).contains(&ewma) {
+                vlens[i].min(3)
+            } else {
+                vlens[i]
+            }
+        })
+        .sum();
+    let med_bucket = dp_pad_local_b_shared(med_trimmed_sum, per_rank_cap);
+    if has_sa_lane || med_bucket < cur_bucket || cur_sum > per_rank_cap {
+        for &idx in rank_indices {
+            let lane = &lanes[idx];
+            let ewma = echo_clamp_ewma(lane.lane_accept_ewma);
+            if lane.sa_chain_k == 0 && (0.22..0.38).contains(&ewma) {
+                vlens[idx] = vlens[idx].min(3);
+            }
+        }
+    }
+
+    // Strict `per_rank_cap` safety: drop lowest-marginal-gain tokens until `sum <= per_rank_cap`.
+    let mut rank_sum: usize = rank_indices.iter().map(|&i| vlens[i]).sum();
+    while rank_sum > per_rank_cap {
+        let mut drop_cand: Option<(f64, usize, usize)> = None;
+        for &idx in rank_indices {
+            let cur = vlens[idx];
+            if cur <= 1 {
+                continue;
+            }
+            let lane = &lanes[idx];
+            let marg =
+                echo_lane_expected_tokens(lane, cur) - echo_lane_expected_tokens(lane, cur - 1);
+            let replace = match drop_cand {
+                None => true,
+                Some((best_m, best_v, best_i)) => {
+                    marg < best_m - 1e-12
+                        || ((marg - best_m).abs() <= 1e-12
+                            && (cur > best_v || (cur == best_v && idx > best_i)))
+                }
+            };
+            if replace {
+                drop_cand = Some((marg, cur, idx));
+            }
+        }
+        let Some((_, _, victim)) = drop_cand else {
+            break;
+        };
+        vlens[victim] -= 1;
+        rank_sum -= 1;
+    }
+}
+
+/// Evaluates stepping one DP rank up into higher [`DP_GRAPH_BUCKETS`] tiers (<= `per_rank_cap`)
+/// as long as filling the next bucket with chained `SA-16` tokens strictly improves expected
+/// committed tokens per microsecond.
+fn echo_step_up_rank_bucket(
+    lanes: &[EchoLaneSpec],
+    rank_indices: &[usize],
+    vlens: &mut [usize],
+    per_rank_cap: usize,
+    eff_ep: usize,
+    use_tiers: bool,
+) {
+    let mut rank_sum: usize = rank_indices.iter().map(|&i| vlens[i]).sum();
+    let mut cur_bucket = dp_pad_local_b_shared(rank_sum, per_rank_cap);
+    let max_dspark_k = rank_indices
+        .iter()
+        .map(|&i| lanes[i].dspark_k.min(DSPARK_MAX_K))
+        .max()
+        .unwrap_or(0);
+
+    while let Some(min_delta) = echo_min_sa_step_delta(lanes, rank_indices, vlens, use_tiers) {
+        let min_needed = rank_sum.saturating_add(min_delta);
+        if min_needed > per_rank_cap {
+            break;
+        }
+        let next_bucket = dp_pad_local_b_shared(min_needed.max(cur_bucket + 1), per_rank_cap);
+        if next_bucket <= cur_bucket || next_bucket > per_rank_cap {
+            break;
+        }
+
+        let cur_exp: f64 = rank_indices
+            .iter()
+            .map(|&i| echo_lane_expected_tokens(&lanes[i], vlens[i]))
+            .sum();
+        let cur_cost =
+            echo_rank_step_cost_us(cur_bucket, rank_indices.len(), max_dspark_k, eff_ep);
+        let cur_tps = cur_exp / cur_cost;
+
+        let mut trial_vlens = vlens.to_vec();
+        let mut trial_sum = rank_sum;
+        echo_fill_rank_slack(
+            lanes,
+            rank_indices,
+            &mut trial_vlens,
+            &mut trial_sum,
+            next_bucket,
+            use_tiers,
+        );
+        if trial_sum <= rank_sum {
+            break;
+        }
+
+        let trial_bucket = dp_pad_local_b_shared(trial_sum, per_rank_cap);
+        let trial_exp: f64 = rank_indices
+            .iter()
+            .map(|&i| echo_lane_expected_tokens(&lanes[i], trial_vlens[i]))
+            .sum();
+        let trial_cost =
+            echo_rank_step_cost_us(trial_bucket, rank_indices.len(), max_dspark_k, eff_ep);
+        let trial_tps = trial_exp / trial_cost;
+
+        if trial_tps > cur_tps {
+            for &idx in rank_indices {
+                vlens[idx] = trial_vlens[idx];
+            }
+            rank_sum = trial_sum;
+            cur_bucket = trial_bucket;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Allocates per-lane verify lengths `vlen_i in 1..=(1 + max_extra_i)` using ECHO waterfill:
+/// 1. Starts each lane at its base `DSpark` depth (`1 + dspark_k.min(max_extra)`), trimming
+///    persistently low-acceptance lanes (`lane_accept_ewma < 0.22 && sa_chain_k == 0`) down to
+///    `vlen = 1` (or `1 + 2` for `0.22..0.38`) when trimming frees budget for high-confidence
+///    lanes or drops a DP graph bucket.
+/// 2. Computes each DP rank's padded CUDA graph bucket
+///    `B_target = dp_pad_local_b_shared(cur_rank_sum, per_rank_cap)` and greedily fills ALL free
+///    padded bucket slack (`B_target - cur_rank_sum`) with highest-marginal-gain chained `SA-16`
+///    continuation tokens (quantized onto compact verify-depth steps `{1, 3, 6, 8, 11, 16}` when
+///    `nb > 4` so sharded verify stays in `<= 4..6` batched P2P chunks).
+/// 3. Never causes a DP rank's token sum to exceed `B_target` (or `per_rank_cap`) unless
+///    `allow_bucket_step_up` (or `C == 1`) is enabled and marginal expected tokens/us strictly
+///    beats stepping up to the next [`DP_GRAPH_BUCKETS`] tier.
+#[must_use]
+pub fn allocate_echo_waterfill_lens(
+    lanes: &[EchoLaneSpec],
+    ep_size: usize,
+    per_rank_cap: usize,
+    allow_bucket_step_up: bool,
+) -> Vec<usize> {
+    let nb = lanes.len();
+    if nb == 0 {
+        return Vec::new();
+    }
+
+    let eff_ep = ep_size.max(1);
+    let max_seen_rank = lanes.iter().map(|l| l.dp_rank).max().unwrap_or(0);
+    let num_ranks = eff_ep.max(max_seen_rank.saturating_add(1));
+    let use_tiers = nb > 4;
+
+    let mut by_rank: Vec<Vec<usize>> = vec![Vec::new(); num_ranks];
+    let mut vlens: Vec<usize> = Vec::with_capacity(nb);
+
+    for (idx, lane) in lanes.iter().enumerate() {
+        by_rank[lane.dp_rank].push(idx);
+        let hard_max_vlen = echo_lane_hard_max_vlen(lane);
+        let base_k = lane.dspark_k.min(DSPARK_MAX_K).min(lane.max_extra);
+        vlens.push((1 + base_k).min(hard_max_vlen));
+    }
+
+    let can_step_up = allow_bucket_step_up || nb == 1;
+    for rank_indices in &by_rank {
+        if rank_indices.is_empty() {
+            continue;
+        }
+        echo_trim_rank_lanes(lanes, rank_indices, &mut vlens, per_rank_cap);
+
+        let mut rank_sum: usize = rank_indices.iter().map(|&i| vlens[i]).sum();
+        let b_limit = dp_pad_local_b_shared(rank_sum, per_rank_cap).min(per_rank_cap);
+        echo_fill_rank_slack(
+            lanes,
+            rank_indices,
+            &mut vlens,
+            &mut rank_sum,
+            b_limit,
+            use_tiers,
+        );
+
+        if can_step_up {
+            echo_step_up_rank_bucket(
+                lanes,
+                rank_indices,
+                &mut vlens,
+                per_rank_cap,
+                eff_ep,
+                use_tiers,
+            );
+        }
+    }
+
+    vlens
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2546,5 +2991,230 @@ mod tests {
                 "low-acceptance stochastic prose must stay <= K=5 (never waste OOD K=7), got k={k}"
             );
         }
+    }
+
+    #[test]
+    fn echo_waterfill_c1_coding_chains_dspark5_plus_sa10_to_vlen16() {
+        assert_eq!(DSPARK_MAX_K, 7, "neural DSPARK_MAX_K must remain 7");
+        assert_eq!(
+            MAX_CHAINED_VERIFY_K, 15,
+            "MAX_CHAINED_VERIFY_K must be 15 (vlen <= 16)"
+        );
+
+        let coding_c1 = EchoLaneSpec {
+            dp_rank: 0,
+            max_extra: MAX_CHAINED_VERIFY_K,
+            dspark_k: 5,
+            sa_chain_k: 10,
+            sa_ngram_len: 8,
+            lane_accept_ewma: 0.85,
+            dspark_confs: [0.95, 0.92, 0.90, 0.88, 0.85, 0.0, 0.0],
+        };
+        let lens = allocate_echo_waterfill_lens(&[coding_c1], 4, 1024, true);
+        assert_eq!(
+            lens,
+            vec![16],
+            "C=1 high-acceptance coding must chain DSpark-5 + SA-10 to full vlen=16"
+        );
+
+        // Even with `allow_bucket_step_up = false`, C=1 high-acceptance coding still chains freely!
+        let lens_c1 = allocate_echo_waterfill_lens(&[coding_c1], 4, 1024, false);
+        assert_eq!(
+            lens_c1,
+            vec![16],
+            "C=1 coding must chain 5+10=15 draft tokens freely when acceptance is high"
+        );
+
+        // Low-acceptance C=1 with useless DSpark prefix must NOT blindly jump to vlen=16.
+        let low_c1 = EchoLaneSpec {
+            dp_rank: 0,
+            max_extra: MAX_CHAINED_VERIFY_K,
+            dspark_k: 5,
+            sa_chain_k: 10,
+            sa_ngram_len: 4,
+            lane_accept_ewma: 0.18,
+            dspark_confs: [0.30, 0.20, 0.15, 0.10, 0.05, 0.0, 0.0],
+        };
+        let lens_low = allocate_echo_waterfill_lens(&[low_c1], 4, 1024, true);
+        assert_eq!(
+            lens_low,
+            vec![6],
+            "low-confidence C=1 prefix must not waste bucket 16 when marginal tokens/us loses"
+        );
+    }
+
+    #[test]
+    fn echo_waterfill_c16_mixed_think_and_coding_fills_free_bucket_slack_cleanly() {
+        // C=16 across EP=4 (4 lanes per DP rank):
+        // Each rank has:
+        //   - 2 low-acceptance `<think>` lanes (`ewma = 0.15, sa_chain_k = 0`) -> trimmed to vlen = 1
+        //   - 1 medium lane (`ewma = 0.30, sa_chain_k = 0`) -> trimmed to vlen = 3
+        //   - 1 high-acceptance coding lane (`ewma = 0.85, dspark_k = 5, sa_chain_k = 10`)
+        // Post-trim sum per rank = 1 + 1 + 3 + 6 = 11 -> DP bucket B_target = 16!
+        // Free slack = 16 - 11 = 5 -> coding lane upgrades 6 -> 8 -> 11 (filling all 5 tokens
+        // without ever crossing bucket B_target = 16!).
+        let mut lanes = Vec::with_capacity(16);
+        for rank in 0..4 {
+            lanes.push(EchoLaneSpec {
+                dp_rank: rank,
+                max_extra: MAX_CHAINED_VERIFY_K,
+                dspark_k: 5,
+                sa_chain_k: 0,
+                sa_ngram_len: 0,
+                lane_accept_ewma: 0.15,
+                dspark_confs: [0.25, 0.15, 0.10, 0.05, 0.05, 0.0, 0.0],
+            });
+            lanes.push(EchoLaneSpec {
+                dp_rank: rank,
+                max_extra: MAX_CHAINED_VERIFY_K,
+                dspark_k: 5,
+                sa_chain_k: 0,
+                sa_ngram_len: 0,
+                lane_accept_ewma: 0.18,
+                dspark_confs: [0.25, 0.15, 0.10, 0.05, 0.05, 0.0, 0.0],
+            });
+            lanes.push(EchoLaneSpec {
+                dp_rank: rank,
+                max_extra: MAX_CHAINED_VERIFY_K,
+                dspark_k: 5,
+                sa_chain_k: 0,
+                sa_ngram_len: 0,
+                lane_accept_ewma: 0.30,
+                dspark_confs: [0.55, 0.40, 0.25, 0.15, 0.10, 0.0, 0.0],
+            });
+            lanes.push(EchoLaneSpec {
+                dp_rank: rank,
+                max_extra: MAX_CHAINED_VERIFY_K,
+                dspark_k: 5,
+                sa_chain_k: 10,
+                sa_ngram_len: 10,
+                lane_accept_ewma: 0.85,
+                dspark_confs: [0.95, 0.93, 0.90, 0.88, 0.85, 0.0, 0.0],
+            });
+        }
+
+        let lens = allocate_echo_waterfill_lens(&lanes, 4, 1024, false);
+        assert_eq!(lens.len(), 16, "must return one verify length per lane");
+
+        for rank in 0..4 {
+            let base = rank * 4;
+            assert_eq!(
+                lens[base], 1,
+                "rank {rank}: <think> lane 0 (ewma<0.22) must trim to vlen=1"
+            );
+            assert_eq!(
+                lens[base + 1],
+                1,
+                "rank {rank}: <think> lane 1 (ewma<0.22) must trim to vlen=1"
+            );
+            assert_eq!(
+                lens[base + 2],
+                3,
+                "rank {rank}: medium lane (0.22..0.38) must trim to vlen=3"
+            );
+            assert_eq!(
+                lens[base + 3],
+                11,
+                "rank {rank}: coding lane must absorb all 5 free slack tokens (6 -> 11)"
+            );
+            let rank_sum: usize = lens[base..base + 4].iter().sum();
+            assert_eq!(
+                rank_sum, 16,
+                "rank {rank}: sum must fill bucket B_target=16 exactly without crossing"
+            );
+        }
+
+        // All allocated vlens must belong to compact ECHO_VERIFY_TIERS so `by_k` stays <= 4..6 chunks.
+        let mut unique: Vec<usize> = lens;
+        unique.sort_unstable();
+        unique.dedup();
+        assert!(
+            unique.len() <= 4,
+            "expected <= 4 unique verify lengths for compact P2P chunks, got {unique:?}"
+        );
+        for &v in &unique {
+            assert!(
+                ECHO_VERIFY_TIERS.contains(&v),
+                "vlen {v} must snap onto ECHO_VERIFY_TIERS when nb > 4"
+            );
+        }
+    }
+
+    #[test]
+    fn echo_waterfill_c16_bucket_step_up_gating() {
+        // 4 high-confidence coding lanes per rank across EP=4 (base sum=24):
+        // - `allow_bucket_step_up = false` pins strictly to bucket B=24 (`[6, 6, 6, 6]`).
+        // - `allow_bucket_step_up = true` steps up to B=32 (`[8, 8, 8, 8]`) because expected tokens/us wins.
+        let mut high_coding = Vec::with_capacity(16);
+        for rank in 0..4 {
+            for _ in 0..4 {
+                high_coding.push(EchoLaneSpec {
+                    dp_rank: rank,
+                    max_extra: MAX_CHAINED_VERIFY_K,
+                    dspark_k: 5,
+                    sa_chain_k: 10,
+                    sa_ngram_len: 10,
+                    lane_accept_ewma: 0.90,
+                    dspark_confs: [0.95, 0.94, 0.93, 0.92, 0.90, 0.0, 0.0],
+                });
+            }
+        }
+        let pinned = allocate_echo_waterfill_lens(&high_coding, 4, 1024, false);
+        assert!(
+            pinned.iter().all(|&v| v == 6),
+            "allow_bucket_step_up=false must pin 4x6=24 lanes strictly inside bucket B=24, got {pinned:?}"
+        );
+        let stepped = allocate_echo_waterfill_lens(&high_coding, 4, 1024, true);
+        assert!(
+            stepped.iter().all(|&v| v >= 8),
+            "allow_bucket_step_up=true should step high-confidence coding lanes up when tokens/us strictly beats B=24, got {stepped:?}"
+        );
+    }
+
+    #[test]
+    fn echo_waterfill_strictly_respects_per_rank_cap_and_lane_bounds() {
+        // 8 lanes per rank across EP=2 (16 lanes total), with tight `per_rank_cap = 20`
+        // (well below naive `8 * 6 = 48`!).
+        let mut lanes = Vec::with_capacity(16);
+        for rank in 0..2 {
+            for i in 0..8 {
+                lanes.push(EchoLaneSpec {
+                    dp_rank: rank,
+                    max_extra: if i == 0 { 2 } else { MAX_CHAINED_VERIFY_K },
+                    dspark_k: 5,
+                    sa_chain_k: if i >= 6 { 10 } else { 0 },
+                    sa_ngram_len: if i >= 6 { 8 } else { 0 },
+                    lane_accept_ewma: if i < 2 { 0.85 } else { 0.65 },
+                    dspark_confs: [0.90, 0.85, 0.80, 0.75, 0.70, 0.0, 0.0],
+                });
+            }
+        }
+
+        let per_rank_cap = 20;
+        let lens = allocate_echo_waterfill_lens(&lanes, 2, per_rank_cap, true);
+        assert_eq!(lens.len(), 16, "must return 16 lengths");
+
+        let mut rank_sums = [0usize; 2];
+        for (i, (&vlen, lane)) in lens.iter().zip(lanes.iter()).enumerate() {
+            let max_allowed =
+                1 + lane.max_extra.min(lane.dspark_k + lane.sa_chain_k).min(MAX_CHAINED_VERIFY_K);
+            assert!(
+                (1..=max_allowed).contains(&vlen),
+                "lane {i}: vlen={vlen} outside 1..={max_allowed}"
+            );
+            rank_sums[lane.dp_rank] += vlen;
+        }
+        for (rank, &sum) in rank_sums.iter().enumerate() {
+            assert!(
+                sum <= per_rank_cap,
+                "rank {rank}: sum {sum} exceeded strict per_rank_cap {per_rank_cap}"
+            );
+        }
+
+        // Empty input returns empty Vec cleanly.
+        assert!(
+            allocate_echo_waterfill_lens(&[], 4, 1024, true).is_empty(),
+            "empty lane slice must return empty Vec"
+        );
     }
 }
