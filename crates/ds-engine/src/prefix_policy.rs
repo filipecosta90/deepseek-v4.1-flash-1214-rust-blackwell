@@ -192,8 +192,10 @@ fn varied_length_ancestors(snaps: &[PrefixView<'_>]) -> Vec<usize> {
                 // Locate the first mismatch inside the first unequal block.
                 // Repeated comparisons can then reject on that token alone.
                 let start = first.tokens[..shared]
-                    .chunks_exact(BLOCK)
-                    .zip(other.chunks_exact(BLOCK))
+                    .as_chunks::<BLOCK>()
+                    .0
+                    .iter()
+                    .zip(other.as_chunks::<BLOCK>().0.iter())
                     .take_while(|(a, b)| a == b)
                     .count()
                     * BLOCK;
