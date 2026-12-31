@@ -663,7 +663,7 @@ impl PagedKvSource {
                     run += 1;
                 }
                 // SAFETY: `p0 + run <= num_phys_pages`, `off + run <= chunk <= max_chunk_pages`.
-                check_cuda(
+                if let Err(e) = check_cuda(
                     unsafe {
                         ffi::ds_cuda_memcpy_d2h(
                             stage_ptr.add(off * COMP_KV_PAGE_BYTES).cast(),
@@ -673,9 +673,14 @@ impl PagedKvSource {
                         )
                     },
                     "kvpark_export_comp_d2h",
-                )?;
+                ) {
+                    if off > 0 {
+                        let _ = stream.sync();
+                    }
+                    return Err(e);
+                }
                 // SAFETY: index_k staging lives directly after `comp_stage_bytes`.
-                check_cuda(
+                if let Err(e) = check_cuda(
                     unsafe {
                         ffi::ds_cuda_memcpy_d2h(
                             stage_ptr.add(comp_stage_bytes + off * INDEX_K_PAGE_BYTES).cast(),
@@ -685,7 +690,10 @@ impl PagedKvSource {
                         )
                     },
                     "kvpark_export_idx_d2h",
-                )?;
+                ) {
+                    let _ = stream.sync();
+                    return Err(e);
+                }
                 off += run;
             }
             stream.sync()?;
@@ -786,7 +794,9 @@ impl PagedKvSource {
                     "kvpark_upload_comp_h2d",
                 );
                 if let Err(e) = r1 {
-                    self.core.release_snapshot_pages(&allocated);
+                    if base == 0 && off == 0 || stream.sync().is_ok() {
+                        self.core.release_snapshot_pages(&allocated);
+                    }
                     return Err(e);
                 }
                 let r2 = check_cuda(
@@ -801,14 +811,18 @@ impl PagedKvSource {
                     "kvpark_upload_idx_h2d",
                 );
                 if let Err(e) = r2 {
-                    self.core.release_snapshot_pages(&allocated);
+                    // At least `r1` was already enqueued on `stream`; drain before freeing pages.
+                    if stream.sync().is_ok() {
+                        self.core.release_snapshot_pages(&allocated);
+                    }
                     return Err(e);
                 }
                 off += run;
             }
             if base + chunk < n_pages {
                 if let Err(e) = stream.sync() {
-                    self.core.release_snapshot_pages(&allocated);
+                    // Stream drain failed: keep `allocated` pinned off the free list so no later
+                    // allocation can alias in-flight H2D writes.
                     return Err(e);
                 }
             }

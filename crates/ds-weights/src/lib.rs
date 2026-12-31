@@ -65,6 +65,25 @@ pub fn host_mem_available_bytes() -> Option<u64> {
     None
 }
 
+/// Read Linux `/proc/meminfo` `MemTotal:` in bytes (`None` on non-Linux or read error).
+#[cfg(target_os = "linux")]
+pub fn host_mem_total_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+/// Read Linux `/proc/meminfo` `MemTotal:` in bytes (`None` on non-Linux targets).
+#[cfg(not(target_os = "linux"))]
+pub fn host_mem_total_bytes() -> Option<u64> {
+    None
+}
+
 #[expect(
     clippy::exhaustive_enums,
     reason = "SAGE_PIN_ENGRAM_RAM is a fixed three-state boot policy"
@@ -189,15 +208,11 @@ fn find_missing_engram_chunks(
         let clamped_len = len.min(mm.len() - off);
         let n_pages = clamped_len.div_ceil(page_size);
         vec_buf.resize(n_pages, 0);
-        // SAFETY: `[mm.as_ptr() + off, +clamped_len)` is page-aligned (`chunk_start` is 1 GiB aligned)
+        // SAFETY: `off <= mm.len()`, so `mm[off..]` is in bounds of the live `Mmap`.
+        let base_ptr = mm[off..].as_ptr().cast::<std::ffi::c_void>().cast_mut();
+        // SAFETY: `[base_ptr, +clamped_len)` is page-aligned (`chunk_start` is 1 GiB aligned)
         // within the live `Mmap`, and `vec_buf` has `n_pages` bytes.
-        let rc = unsafe {
-            mincore(
-                mm.as_ptr().add(off).cast::<std::ffi::c_void>().cast_mut(),
-                clamped_len,
-                vec_buf.as_mut_ptr(),
-            )
-        };
+        let rc = unsafe { mincore(base_ptr, clamped_len, vec_buf.as_mut_ptr()) };
         if rc == 0 {
             let res_pages = vec_buf.iter().filter(|&&b| (b & 1) != 0).count();
             if res_pages.saturating_mul(100) < n_pages.saturating_mul(99) {
@@ -342,14 +357,9 @@ pub fn engram_residency_pct(paths: &[(PathBuf, u64)]) -> f64 {
             let clamped_len = (mm.len() - off).min(step);
             let n_pages = clamped_len.div_ceil(page_size);
             vec_buf.resize(n_pages, 0);
-            // SAFETY: `[mm.as_ptr() + off, +clamped_len)` is page-aligned within `mm`.
-            let rc = unsafe {
-                mincore(
-                    mm.as_ptr().add(off).cast::<std::ffi::c_void>().cast_mut(),
-                    clamped_len,
-                    vec_buf.as_mut_ptr(),
-                )
-            };
+            let base_ptr = mm[off..].as_ptr().cast::<std::ffi::c_void>().cast_mut();
+            // SAFETY: `[base_ptr, +clamped_len)` is page-aligned within `mm`.
+            let rc = unsafe { mincore(base_ptr, clamped_len, vec_buf.as_mut_ptr()) };
             if rc == 0 {
                 let res = vec_buf.iter().filter(|&&b| (b & 1) != 0).count();
                 resident = resident.saturating_add(u64::try_from(res).unwrap_or(0));
@@ -361,7 +371,11 @@ pub fn engram_residency_pct(paths: &[(PathBuf, u64)]) -> f64 {
     if total == 0 {
         return 0.0;
     }
-    #[expect(clippy::cast_precision_loss, reason = "residency percentage display only")]
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        reason = "residency percentage display only"
+    )]
     let pct = 100.0 * (resident as f64) / (total as f64);
     pct
 }

@@ -5896,6 +5896,30 @@ impl Gb300ModelRunner {
                             arr
                         };
 
+                        let planned_hot_total: usize = per_layer_hot.iter().sum();
+                        let planned_cold_total = total_local_experts.saturating_sub(planned_hot_total);
+                        if ep_rank == 0 && planned_cold_total > 0 {
+                            let cluster_cold_bytes = u64::try_from(
+                                planned_cold_total
+                                    .saturating_mul(expert_layout.stride)
+                                    .saturating_mul(ep_size),
+                            )
+                            .unwrap_or(u64::MAX);
+                            let min_host_headroom: u64 = 32 * 1024 * 1024 * 1024;
+                            if let Some(mem_total) = ds_weights::host_mem_total_bytes()
+                                && cluster_cold_bytes.saturating_add(min_host_headroom) > mem_total
+                            {
+                                let cold_gib = wide_f64(cluster_cold_bytes) / (1024.0 * 1024.0 * 1024.0);
+                                let total_gib = wide_f64(mem_total) / (1024.0 * 1024.0 * 1024.0);
+                                bail!(
+                                    "refusing to pin {cold_gib:.1} GiB of cold UVA routed experts on a {total_gib:.1} GiB host \
+                                     (ep_size={ep_size}, cold_experts_per_rank={planned_cold_total}); \
+                                     requires >= {:.1} GiB host RAM (with 32 GiB OS/Engram headroom) or >= 2 GPUs",
+                                    cold_gib + 32.0
+                                );
+                            }
+                        }
+
                         let mut staging = UvaPinnedBuf::<u8>::alloc(
                             max_local_per_layer.max(1) * expert_layout.stride,
                         )?;

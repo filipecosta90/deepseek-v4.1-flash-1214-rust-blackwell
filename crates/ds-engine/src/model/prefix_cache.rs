@@ -781,6 +781,19 @@ impl Gb300ModelRunner {
         self.flush_pending_prefix_save()
     }
 
+    /// Releases retained snapshot page IDs across all 4 `paged_kv` sources on this rank,
+    /// and on all worker ranks when operating in non-DP `EP=N` lockstep mode.
+    fn release_kv_pages_all_ranks(&mut self, kv_pages: &[Vec<u32>; 4]) {
+        self.release_kv_pages(kv_pages);
+        if !self.dp_attn_enabled
+            && let Some(ref mut pool) = self.ep_pool
+        {
+            let _ = pool.run_sync(|_| super::ep_mesh::EpCommand::KvReleaseSnapshotPages {
+                kv_pages: kv_pages.clone(),
+            });
+        }
+    }
+
     /// Releases retained snapshot page IDs across all 4 `paged_kv` sources.
     #[inline]
     fn release_kv_pages(&mut self, kv_pages: &[Vec<u32>; 4]) {
@@ -839,7 +852,7 @@ impl Gb300ModelRunner {
         } = match unpacked {
             Ok(v) => v,
             Err(err) => {
-                self.release_kv_pages(&p.kv_pages);
+                self.release_kv_pages_all_ranks(&p.kv_pages);
                 return Err(err);
             }
         };
@@ -941,7 +954,7 @@ impl Gb300ModelRunner {
                 shift_generation: p.shift_generation,
             });
         } else {
-            self.release_kv_pages(&p.kv_pages);
+            self.release_kv_pages_all_ranks(&p.kv_pages);
         }
         Ok(true)
     }
@@ -1688,11 +1701,13 @@ impl Gb300ModelRunner {
         }
         if !self.dp_attn_enabled
             && let Some(ref mut pool) = self.ep_pool
-        {
-            pool.run_sync(|_| super::ep_mesh::EpCommand::KvSaveSnapshotPages {
+            && let Err(err) = pool.run_sync(|_| super::ep_mesh::EpCommand::KvSaveSnapshotPages {
                 seq_slot,
                 comp_lens,
-            })?;
+            })
+        {
+            self.release_kv_pages(&kv_pages);
+            return Err(err);
         }
 
         // Order `self.swap_stream` behind `self.stream` on GPU without blocking CPU!
@@ -1792,11 +1807,7 @@ impl Gb300ModelRunner {
             Ok(())
         })();
         if let Err(err) = launch_res {
-            for (src, pages) in kv_pages.iter().enumerate() {
-                if let Some(pkv) = self.scratch.paged_kv.get_mut(src) {
-                    pkv.release_snapshot_pages(pages);
-                }
-            }
+            self.release_kv_pages_all_ranks(&kv_pages);
             return Err(err);
         }
 
@@ -2272,6 +2283,7 @@ impl Gb300ModelRunner {
                                     }
                                 }
                             }
+                            let mut workers_uploaded = false;
                             if upload_ok {
                                 if !self.dp_attn_enabled
                                     && let Some(ref mut pool) = self.ep_pool
@@ -2282,75 +2294,91 @@ impl Gb300ModelRunner {
                                             idx_ptrs,
                                             n_pages: need_pages,
                                         })
-                                        .is_err()
+                                        .is_ok()
                                     {
+                                        workers_uploaded = true;
+                                    } else {
                                         upload_ok = false;
                                     }
                                 }
-                                if upload_ok && self.stream.sync().is_ok() {
-                                    let mut approx_bytes = win_total
-                                        + 6 * st_elems * 4
-                                        + payload.mtp_window_kv.as_ref().map_or(0, Vec::len);
-                                    for &cl in &payload.comp_lens {
-                                        approx_bytes += cl * (COMP_KV_BYTES + INDEX_K_BYTES);
+                            }
+                            let any_local = kv_pages.iter().any(|v| !v.is_empty());
+                            let local_synced = !any_local || self.stream.sync().is_ok();
+                            if upload_ok && local_synced {
+                                let mut approx_bytes = win_total
+                                    + 6 * st_elems * 4
+                                    + payload.mtp_window_kv.as_ref().map_or(0, Vec::len);
+                                for &cl in &payload.comp_lens {
+                                    approx_bytes += cl * (COMP_KV_BYTES + INDEX_K_BYTES);
+                                }
+                                self.prefix_cache_clock += 1;
+                                while !self.prefix_cache.is_empty()
+                                    && (self.prefix_cache.len() >= MAX_PREFIX_SNAPSHOTS
+                                        || self
+                                            .prefix_cache
+                                            .iter()
+                                            .map(|sn| sn.approx_bytes)
+                                            .sum::<usize>()
+                                            .saturating_add(approx_bytes)
+                                            > MAX_PREFIX_SNAPSHOT_BYTES)
+                                {
+                                    if !self.evict_one_prefix_snapshot() {
+                                        break;
                                     }
-                                    self.prefix_cache_clock += 1;
-                                    while !self.prefix_cache.is_empty()
-                                        && (self.prefix_cache.len() >= MAX_PREFIX_SNAPSHOTS
-                                            || self
-                                                .prefix_cache
-                                                .iter()
-                                                .map(|sn| sn.approx_bytes)
-                                                .sum::<usize>()
-                                                .saturating_add(approx_bytes)
-                                                > MAX_PREFIX_SNAPSHOT_BYTES)
-                                    {
-                                        if !self.evict_one_prefix_snapshot() {
-                                            break;
-                                        }
-                                    }
-                                    if let Some(ref idx) = self.dp_l1_index {
-                                        idx.register(
-                                            self.ep_rank,
-                                            &payload.prefix_tokens,
-                                            payload.cache_salt.as_deref(),
-                                        );
-                                    }
-                                    self.prefix_cache.push(PrefixSnapshot {
-                                        prefix_tokens: payload.prefix_tokens.clone(),
-                                        prefix_images: Vec::new(),
-                                        engram_hist: payload.engram_hist,
-                                        window_kv: payload.window_kv.clone(),
-                                        mtp_window_kv: payload.mtp_window_kv.clone(),
-                                        window_blocks: Vec::new(),
-                                        kv_pages,
-                                        comp_kv_state: payload.comp_kv_state.clone(),
-                                        comp_sc_state: payload.comp_sc_state.clone(),
-                                        approx_bytes,
-                                        last_used: self.prefix_cache_clock,
-                                        hit_count: 0,
-                                        kind: crate::prefix_policy::PrefixSnapshotKind::TurnTail,
-                                        cache_salt: payload.cache_salt.clone(),
-                                        shift_generation: 0,
-                                    });
-                                    best_idx = Some(self.prefix_cache.len() - 1);
-                                    best_len = l3_cand_len;
-                                    best_exact = l3_is_exact;
-                                    best_enc_replay = l3_enc_replay;
-                                    tracing::info!(
-                                        ep_rank = self.ep_rank,
-                                        prefix_len = best_len,
-                                        exact = best_exact,
-                                        enc_replay = best_enc_replay,
-                                        load_ms = format_args!("{:.2}", t_l3.elapsed().as_secs_f64() * 1e3),
-                                        source = %l3_src,
-                                        "kvpark L2/L3 prefix cache HIT -> promoted to GDDR7"
+                                }
+                                if let Some(ref idx) = self.dp_l1_index {
+                                    idx.register(
+                                        self.ep_rank,
+                                        &payload.prefix_tokens,
+                                        payload.cache_salt.as_deref(),
                                     );
-                                } else {
+                                }
+                                self.prefix_cache.push(PrefixSnapshot {
+                                    prefix_tokens: payload.prefix_tokens.clone(),
+                                    prefix_images: Vec::new(),
+                                    engram_hist: payload.engram_hist,
+                                    window_kv: payload.window_kv.clone(),
+                                    mtp_window_kv: payload.mtp_window_kv.clone(),
+                                    window_blocks: Vec::new(),
+                                    kv_pages,
+                                    comp_kv_state: payload.comp_kv_state.clone(),
+                                    comp_sc_state: payload.comp_sc_state.clone(),
+                                    approx_bytes,
+                                    last_used: self.prefix_cache_clock,
+                                    hit_count: 0,
+                                    kind: crate::prefix_policy::PrefixSnapshotKind::TurnTail,
+                                    cache_salt: payload.cache_salt.clone(),
+                                    shift_generation: 0,
+                                });
+                                best_idx = Some(self.prefix_cache.len() - 1);
+                                best_len = l3_cand_len;
+                                best_exact = l3_is_exact;
+                                best_enc_replay = l3_enc_replay;
+                                tracing::info!(
+                                    ep_rank = self.ep_rank,
+                                    prefix_len = best_len,
+                                    exact = best_exact,
+                                    enc_replay = best_enc_replay,
+                                    load_ms = format_args!("{:.2}", t_l3.elapsed().as_secs_f64() * 1e3),
+                                    source = %l3_src,
+                                    "kvpark L2/L3 prefix cache HIT -> promoted to GDDR7"
+                                );
+                            } else {
+                                // Only free local pages if in-flight H2D transfers drained cleanly;
+                                // if worker ranks uploaded pages before local sync failed, release
+                                // them on workers too (their own streams already synced).
+                                if local_synced {
                                     self.release_kv_pages(&kv_pages);
                                 }
-                            } else {
-                                self.release_kv_pages(&kv_pages);
+                                if workers_uploaded
+                                    && let Some(ref mut pool) = self.ep_pool
+                                {
+                                    let _ = pool.run_sync(|_| {
+                                        super::ep_mesh::EpCommand::KvReleaseSnapshotPages {
+                                            kv_pages: kv_pages.clone(),
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
@@ -2883,12 +2911,14 @@ impl Gb300ModelRunner {
         }
 
         if batch.is_none() {
-            self.stream.sync()?;
+            let mut sync_res: Result<()> = self.stream.sync().map_err(Into::into);
+            // Always join dispatched workers reading Rank 0's bounce buffer even if local sync failed.
             if !self.dp_attn_enabled
                 && let Some(ref pool) = self.ep_pool
             {
-                pool.wait_all()?;
+                sync_res = sync_res.and(pool.wait_all());
             }
+            sync_res?;
         }
         Ok(Some((best_len, hist, dspark_seeded_len)))
     }
@@ -3171,6 +3201,9 @@ impl Gb300ModelRunner {
             }
         }
 
+        // Hoist `src_page_bufs` outside `mat_res` so device page-ID buffers remain live across
+        // error-path `stream.sync()` instead of being `cudaFree`d while earlier kernels run.
+        let mut src_page_bufs: Vec<ds_cuda::DeviceBuf<i32>> = Vec::with_capacity(4);
         let mat_res: Result<bool> = (|| {
             if !self.ensure_local_kv_pages_for_cacheslide(seq_slot, m.seam_end, m.suffix_end)? {
                 return Ok(false);
@@ -3178,7 +3211,6 @@ impl Gb300ModelRunner {
             let abs_delta = count_i32(m.delta.unsigned_abs());
             let sign: i32 = if m.delta < 0 { -1 } else { 1 };
             let s = self.stream.raw();
-            let mut src_page_bufs: Vec<ds_cuda::DeviceBuf<i32>> = Vec::with_capacity(4);
             for src in 0..4 {
                 let ratio = if src < 3 { 2 } else { 1 };
                 let src_start_comp = m.old_seam_end / ratio;
@@ -3221,14 +3253,22 @@ impl Gb300ModelRunner {
                 src_page_bufs.push(src_pages_dev);
             }
             self.stream.sync()?;
-            drop(src_page_bufs);
             Ok(true)
         })();
 
-        if mat_res.is_err() {
-            let _ = self.stream.sync();
+        let drained_ok = if mat_res.is_err() {
+            src_page_bufs.is_empty() || self.stream.sync().is_ok()
+        } else {
+            true
+        };
+        if drained_ok {
+            drop(src_page_bufs);
+            self.release_kv_pages(&src_kv_pages);
+        } else {
+            // Drain failed while shift kernels may still read `src_page_bufs` / `src_kv_pages`:
+            // leak both handles intentionally rather than risking GPU UAF.
+            std::mem::forget(src_page_bufs);
         }
-        self.release_kv_pages(&src_kv_pages);
         self.publish_dp_free_kv_pages();
         if !mat_res? {
             return Ok(None);

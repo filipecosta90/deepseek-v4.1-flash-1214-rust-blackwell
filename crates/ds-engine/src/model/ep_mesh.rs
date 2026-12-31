@@ -652,11 +652,22 @@ impl Gb300ModelRunner {
                 seq_slot,
                 comp_lens,
             } => {
+                let mut saved: [Vec<u32>; 4] = std::array::from_fn(|_| Vec::new());
                 for (src, &comp_len) in comp_lens.iter().enumerate() {
                     if comp_len > 0
                         && let Some(pkv) = self.scratch.paged_kv.get_mut(src)
                     {
-                        let _ = pkv.save_snapshot_pages(seq_slot, comp_len)?;
+                        match pkv.save_snapshot_pages(seq_slot, comp_len) {
+                            Ok(pages) => saved[src] = pages,
+                            Err(err) => {
+                                for (r_src, r_pages) in saved.iter().enumerate() {
+                                    if let Some(r_pkv) = self.scratch.paged_kv.get_mut(r_src) {
+                                        r_pkv.release_snapshot_pages(r_pages);
+                                    }
+                                }
+                                return Err(err);
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -680,22 +691,39 @@ impl Gb300ModelRunner {
                 idx_ptrs,
                 n_pages,
             } => {
-                for src in 0..self.scratch.paged_kv.len() {
-                    let np = n_pages[src];
-                    if np > 0 {
-                        let comp_ptr = crate::nums::addr_ptr::<u8>(comp_ptrs[src]);
-                        let idx_ptr = crate::nums::addr_ptr::<u8>(idx_ptrs[src]);
-                        let res = self.scratch.paged_kv[src].alloc_and_upload_pages_h2d(
-                            comp_ptr,
-                            idx_ptr,
-                            np,
-                            &self.stream,
-                        )?;
-                        anyhow::ensure!(
-                            res.is_some(),
-                            "worker KvParkUploadPages out of free pages on src={src} (need {np})"
-                        );
+                let mut uploaded: [Vec<u32>; 4] = std::array::from_fn(|_| Vec::new());
+                let upload_res: Result<()> = (|| {
+                    for src in 0..self.scratch.paged_kv.len().min(4) {
+                        let np = n_pages[src];
+                        if np > 0 {
+                            let comp_ptr = crate::nums::addr_ptr::<u8>(comp_ptrs[src]);
+                            let idx_ptr = crate::nums::addr_ptr::<u8>(idx_ptrs[src]);
+                            let res = self.scratch.paged_kv[src].alloc_and_upload_pages_h2d(
+                                comp_ptr,
+                                idx_ptr,
+                                np,
+                                &self.stream,
+                            )?;
+                            let Some(pages) = res else {
+                                anyhow::bail!(
+                                    "worker KvParkUploadPages out of free pages on src={src} (need {np})"
+                                );
+                            };
+                            uploaded[src] = pages;
+                        }
                     }
+                    Ok(())
+                })();
+                if let Err(err) = upload_res {
+                    let any_uploaded = uploaded.iter().any(|v| !v.is_empty());
+                    if !any_uploaded || self.stream.sync().is_ok() {
+                        for (r_src, r_pages) in uploaded.iter().enumerate() {
+                            if let Some(r_pkv) = self.scratch.paged_kv.get_mut(r_src) {
+                                r_pkv.release_snapshot_pages(r_pages);
+                            }
+                        }
+                    }
+                    return Err(err);
                 }
                 self.stream.sync().map_err(|e| anyhow!("{e}"))?;
                 Ok(())
