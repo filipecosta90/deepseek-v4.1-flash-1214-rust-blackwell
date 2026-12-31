@@ -1757,7 +1757,7 @@ mod tests {
             (16000, "high"),
             (24000, "xhigh"),
             (48000, "ultra"),
-            (100000, "max"),
+            (100_000, "max"),
         ] {
             let req: ResponsesRequest = serde_json::from_value(json!({
                 "input": "hi",

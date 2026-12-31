@@ -63,7 +63,7 @@ fn split_exact_bpe_chunks(text: &str, target_bytes: usize) -> Vec<&str> {
     chunks
 }
 
-/// Builds the inverse GPT-2 ByteLevel BPE Unicode-char -> raw byte table.
+/// Builds the inverse GPT-2 `ByteLevel` BPE Unicode-char -> raw byte table.
 fn build_byte_level_decoder_table() -> HashMap<char, u8> {
     let mut bs: Vec<u8> = Vec::with_capacity(256);
     bs.extend(b'!'..=b'~');
@@ -79,7 +79,7 @@ fn build_byte_level_decoder_table() -> HashMap<char, u8> {
         }
     }
     let mut inv = HashMap::with_capacity(256);
-    for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+    for (b, c) in bs.into_iter().zip(cs) {
         if let Some(ch) = char::from_u32(c) {
             inv.insert(ch, b);
         }
@@ -93,7 +93,9 @@ fn build_fast_byte_pieces(tok: &Tokenizer, added_vocab: &HashMap<String, u32>) -
     let mut pieces: Vec<Option<Box<[u8]>>> = vec![None; vocab_sz];
     let inv = build_byte_level_decoder_table();
     for (s, &id) in added_vocab {
-        if let Some(slot) = pieces.get_mut(id as usize) {
+        if let Ok(idx) = usize::try_from(id)
+            && let Some(slot) = pieces.get_mut(idx)
+        {
             *slot = Some(s.as_bytes().to_vec().into_boxed_slice());
         }
     }
@@ -101,7 +103,9 @@ fn build_fast_byte_pieces(tok: &Tokenizer, added_vocab: &HashMap<String, u32>) -
         if slot.is_some() {
             continue;
         }
-        if let Some(t) = tok.id_to_token(id as u32) {
+        if let Ok(tid) = u32::try_from(id)
+            && let Some(t) = tok.id_to_token(tid)
+        {
             let mut raw = Vec::with_capacity(t.len());
             let mut ok = true;
             for ch in t.chars() {
@@ -129,8 +133,8 @@ pub struct DeepSeekTokenizer {
     plain: Arc<Tokenizer>,
     /// Map of added-vocabulary special token spellings to their token IDs.
     added_vocab: Arc<HashMap<String, u32>>,
-    /// Precomputed `O(1)` raw byte table for ByteLevel BPE + special tokens (`id -> raw UTF-8 bytes`).
-    byte_pieces: Arc<Vec<Option<Box<[u8]>>>>,
+    /// Precomputed `O(1)` raw byte table for `ByteLevel` BPE + special tokens (`id -> raw UTF-8 bytes`).
+    byte_pieces: Arc<[Option<Box<[u8]>>]>,
 }
 
 impl std::fmt::Debug for DeepSeekTokenizer {
@@ -155,7 +159,7 @@ impl DeepSeekTokenizer {
             inner: Arc::new(tok),
             plain: Arc::new(plain),
             added_vocab: Arc::new(added_vocab),
-            byte_pieces: Arc::new(byte_pieces),
+            byte_pieces: Arc::from(byte_pieces),
         }
     }
 
@@ -499,7 +503,7 @@ impl std::fmt::Debug for IncrementalDecoder {
 }
 
 impl IncrementalDecoder {
-    /// Push token in `O(1)` time via precomputed ByteLevel byte-piece lookup.
+    /// Push token in `O(1)` time via precomputed `ByteLevel` byte-piece lookup.
     pub fn push_token(&mut self, token_id: u32) -> String {
         let mut out = String::new();
         self.push_token_into(token_id, &mut out);
@@ -511,7 +515,8 @@ impl IncrementalDecoder {
     pub fn push_token_into(&mut self, token_id: u32, out: &mut String) {
         out.clear();
         if !self.use_fallback
-            && let Some(Some(bytes)) = self.tokenizer.byte_pieces.get(token_id as usize)
+            && let Ok(idx) = usize::try_from(token_id)
+            && let Some(Some(bytes)) = self.tokenizer.byte_pieces.get(idx)
         {
             if self.pending_bytes.is_empty()
                 && let Ok(s) = std::str::from_utf8(bytes)
@@ -542,39 +547,36 @@ impl IncrementalDecoder {
         if self.pending_bytes.is_empty() {
             return;
         }
-        match std::str::from_utf8(&self.pending_bytes) {
-            Ok(s) => {
-                out.push_str(s);
-                self.pending_bytes.clear();
-            }
-            Err(_) => {
-                let mut pos = 0usize;
-                loop {
-                    match std::str::from_utf8(&self.pending_bytes[pos..]) {
-                        Ok(s) => {
+        if let Ok(s) = std::str::from_utf8(&self.pending_bytes) {
+            out.push_str(s);
+            self.pending_bytes.clear();
+        } else {
+            let mut pos = 0usize;
+            loop {
+                match std::str::from_utf8(&self.pending_bytes[pos..]) {
+                    Ok(s) => {
+                        out.push_str(s);
+                        self.pending_bytes.clear();
+                        break;
+                    }
+                    Err(err) => {
+                        let valid = err.valid_up_to();
+                        if valid > 0
+                            && let Ok(s) =
+                                std::str::from_utf8(&self.pending_bytes[pos..pos + valid])
+                        {
                             out.push_str(s);
-                            self.pending_bytes.clear();
-                            break;
+                            pos += valid;
                         }
-                        Err(err) => {
-                            let valid = err.valid_up_to();
-                            if valid > 0
-                                && let Ok(s) =
-                                    std::str::from_utf8(&self.pending_bytes[pos..pos + valid])
-                            {
-                                out.push_str(s);
-                                pos += valid;
+                        if let Some(bad_len) = err.error_len() {
+                            out.push('\u{FFFD}');
+                            pos += bad_len;
+                        } else {
+                            // Incomplete trailing multi-byte UTF-8 sequence (1..=3 bytes): hold for next token!
+                            if pos > 0 {
+                                self.pending_bytes.drain(..pos);
                             }
-                            if let Some(bad_len) = err.error_len() {
-                                out.push('\u{FFFD}');
-                                pos += bad_len;
-                            } else {
-                                // Incomplete trailing multi-byte UTF-8 sequence (1..=3 bytes): hold for next token!
-                                if pos > 0 {
-                                    self.pending_bytes.drain(..pos);
-                                }
-                                break;
-                            }
+                            break;
                         }
                     }
                 }

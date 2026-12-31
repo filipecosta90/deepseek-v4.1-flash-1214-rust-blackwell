@@ -7,6 +7,10 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "build script orchestrates parallel nvcc compilation, freshness checks, archiving, and CUDA link directives"
+)]
 fn main() {
     let cuda_home = env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
     let nvcc = PathBuf::from(&cuda_home).join("bin/nvcc");

@@ -288,6 +288,10 @@ fn prefetch_engram_row(weight: &[u8], scale: &[u8], row: u64) {
     if let Some((w, s)) = engram_row(weight, scale, row) {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
         const { assert!(ds41::ENGRAM_HEAD_DIM == 256, "prefetch covers one 256-byte weight row") };
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "batch of six non-faulting PREFETCHT0 hints covering one checked 256-byte row"
+        )]
         // SAFETY: PREFETCHT0 is a non-faulting cache hint inside the checked rows.
         unsafe {
             _mm_prefetch(s.as_ptr().cast(), _MM_HINT_T0);
@@ -420,6 +424,10 @@ unsafe fn dequant_normal32_avx2(src: &[u8; 32], dst: &mut [bf16; 32], scale: u8)
     let hi_inter = _mm256_unpackhi_epi8(low, high);
     let out0 = _mm256_permute2x128_si256::<0x20>(lo_inter, hi_inter);
     let out1 = _mm256_permute2x128_si256::<0x31>(lo_inter, hi_inter);
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "paired 32-byte AVX2 unaligned stores covering the checked 64-byte output slice"
+    )]
     // SAFETY: `dst` owns 64 writable bytes (32 x bf16).
     unsafe {
         _mm256_storeu_si256(dst.as_mut_ptr().cast(), out0);
@@ -669,7 +677,7 @@ impl EngramHasher {
     }
 
     #[inline]
-    fn dequant_row_bytes(&self, w_row: &[u8; 256], s_row: &[u8; 8], dst: &mut [bf16]) {
+    fn dequant_row_bytes(&self, w_row: &[u8; 256], s_row: [u8; 8], dst: &mut [bf16]) {
         for (blk, s_blk) in s_row.iter().enumerate() {
             let base = blk * ds41::FP8_BLOCK_SIZE;
             dequant_block32(
@@ -700,13 +708,13 @@ impl EngramHasher {
             let t1 = slot.tag.load(Ordering::Acquire);
             if t1 == row_u64 {
                 let mut w_buf = [0u8; 256];
-                for (chunk, src) in w_buf.chunks_exact_mut(8).zip(slot.weights.iter()) {
+                for (chunk, src) in w_buf.as_chunks_mut::<8>().0.iter_mut().zip(slot.weights.iter()) {
                     chunk.copy_from_slice(&src.load(Ordering::Relaxed).to_ne_bytes());
                 }
                 let s_buf = slot.scales.load(Ordering::Relaxed).to_ne_bytes();
                 fence(Ordering::Acquire);
                 if slot.tag.load(Ordering::Relaxed) == row_u64 {
-                    self.dequant_row_bytes(&w_buf, &s_buf, dst);
+                    self.dequant_row_bytes(&w_buf, s_buf, dst);
                     return;
                 }
             }
@@ -714,7 +722,7 @@ impl EngramHasher {
                 dst.fill(bf16::ZERO);
                 return;
             };
-            self.dequant_row_bytes(w_row, s_row, dst);
+            self.dequant_row_bytes(w_row, *s_row, dst);
             // Opportunistically populate L3 slot (zero spin if another thread is writing).
             if t1 != ENGRAM_L3_WRITING_TAG
                 && slot
@@ -722,8 +730,7 @@ impl EngramHasher {
                     .compare_exchange(t1, ENGRAM_L3_WRITING_TAG, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
             {
-                for (dst_a, chunk) in slot.weights.iter().zip(w_row.chunks_exact(8)) {
-                    let b8: [u8; 8] = chunk.try_into().expect("8-byte chunk");
+                for (dst_a, &b8) in slot.weights.iter().zip(w_row.as_chunks::<8>().0) {
                     dst_a.store(u64::from_ne_bytes(b8), Ordering::Relaxed);
                 }
                 slot.scales.store(u64::from_ne_bytes(*s_row), Ordering::Relaxed);
@@ -746,7 +753,7 @@ impl EngramHasher {
             dst.fill(bf16::ZERO);
             return;
         };
-        self.dequant_row_bytes(w_row, s_row, dst);
+        self.dequant_row_bytes(w_row, *s_row, dst);
     }
 
     #[inline]
@@ -785,7 +792,7 @@ impl EngramHasher {
             let t1 = slot.tag.load(Ordering::Acquire);
             if t1 == row_u64 {
                 let mut w_buf = [0u8; 256];
-                for (chunk, src) in w_buf.chunks_exact_mut(8).zip(slot.weights.iter()) {
+                for (chunk, src) in w_buf.as_chunks_mut::<8>().0.iter_mut().zip(slot.weights.iter()) {
                     chunk.copy_from_slice(&src.load(Ordering::Relaxed).to_ne_bytes());
                 }
                 let s_buf = slot.scales.load(Ordering::Relaxed).to_ne_bytes();
@@ -810,8 +817,7 @@ impl EngramHasher {
                     .compare_exchange(t1, ENGRAM_L3_WRITING_TAG, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
             {
-                for (dst_a, chunk) in slot.weights.iter().zip(w_row.chunks_exact(8)) {
-                    let b8: [u8; 8] = chunk.try_into().expect("8-byte chunk");
+                for (dst_a, &b8) in slot.weights.iter().zip(w_row.as_chunks::<8>().0) {
                     dst_a.store(u64::from_ne_bytes(b8), Ordering::Relaxed);
                 }
                 slot.scales.store(u64::from_ne_bytes(*s_row), Ordering::Relaxed);
@@ -1047,6 +1053,10 @@ impl EngramHasher {
     /// # Panics
     /// Panics if a 24-column history row is not exactly sized (structurally imppossible: both
     /// sides use `ENGRAM_HASH_COLS`) or if a token id does not fit in `usize`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches across M=0, M=1, inline M<=8, small parallel M<32, and large L3-cached/bypassed gather tiers"
+    )]
     pub fn hash_and_gather_dequant_bf16(
         &self,
         layer_idx: usize,
@@ -1182,7 +1192,7 @@ impl EngramHasher {
     ///
     /// Copies raw `256 B` FP8 E4M3FN rows into `out_fp8` (`[n_tokens, 6144]`) and raw `8 B` UE8M0
     /// block-32 scale rows into `out_scales` (`[n_tokens, 192]`) directly in parallel across
-    /// `engram_pool()`, delivering `1.94x` less PCIe H2D traffic (`6,336 B/tok` vs `12,288 B/tok`),
+    /// `engram_pool()`, delivering `1.94x` less `PCIe` H2D traffic (`6,336 B/tok` vs `12,288 B/tok`),
     /// zero host BF16 dequant CPU time, and zero GPU MXFP8 re-quantization loss.
     ///
     /// When `n_tokens >= 256`, bypasses L3 cache CAS writes to eliminate 24-core cacheline contention.
@@ -1196,7 +1206,8 @@ impl EngramHasher {
     /// impossible) or if a token id does not fit in `usize`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "takes separate FP8 and UE8M0 output slices alongside layer index, tokens, histories, and mmap tables"
+        clippy::too_many_lines,
+        reason = "takes separate FP8 and UE8M0 output slices alongside layer index, tokens, histories, and mmap tables across M-tier fast paths"
     )]
     pub fn hash_and_gather_raw_mxfp8(
         &self,
@@ -1642,7 +1653,7 @@ mod tests {
                     &weights,
                     &scales,
                     &mut vec![0u8; ENGRAM_RAW_FP8_BYTES_PER_TOK - 1],
-                    &mut vec![0u8; ENGRAM_RAW_SCALE_BYTES_PER_TOK],
+                    &mut [0u8; ENGRAM_RAW_SCALE_BYTES_PER_TOK],
                 )
                 .is_err(),
             "short out_fp8 must error"
@@ -1656,7 +1667,7 @@ mod tests {
                     &weights,
                     &scales,
                     &mut vec![0u8; ENGRAM_RAW_FP8_BYTES_PER_TOK],
-                    &mut vec![0u8; ENGRAM_RAW_SCALE_BYTES_PER_TOK - 1],
+                    &mut [0u8; ENGRAM_RAW_SCALE_BYTES_PER_TOK - 1],
                 )
                 .is_err(),
             "short out_scales must error"
@@ -1687,7 +1698,7 @@ mod tests {
             let mut dst_blk = [bf16::ZERO; ds41::FP8_BLOCK_SIZE];
             for (blk_idx, (&s_byte, w_blk)) in raw_scales
                 .iter()
-                .zip(raw_fp8.chunks_exact(ds41::FP8_BLOCK_SIZE))
+                .zip(raw_fp8.as_chunks::<{ ds41::FP8_BLOCK_SIZE }>().0)
                 .enumerate()
             {
                 dequant_block32(w_blk, s_byte, &mut dst_blk, &hasher.fp8_lut, &hasher.fp8_bf16_lut);
