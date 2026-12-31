@@ -169,6 +169,73 @@ impl PrefixSnapshot {
     }
 }
 
+/// Return the original L1 slot, restore length, exact hit and encoder replay flags.
+fn select_l1_prefix(
+    snapshots: &[PrefixSnapshot],
+    prompt: PrefixView<'_>,
+) -> (Option<usize>, usize, bool, bool) {
+    let max_strict = prompt.tokens.len().saturating_sub(1);
+    let mut best_idx: Option<usize> = None;
+    let mut best_len = 0usize;
+    let mut best_exact = false;
+    let mut best_enc_replay = false;
+
+    let mut remaining = snapshots.iter();
+    while let Some(snap) = remaining.next() {
+        let slen = snap.prefix_tokens.len();
+        let lcp = snap.view().shared(prompt).min(max_strict);
+        if lcp < 64 {
+            continue;
+        }
+        let (cand_len, is_exact, enc_replay) = if lcp == slen {
+            (slen, true, false)
+        } else {
+            // Arbitrary partial prefix must stop on an EVEN position so ratio-2 compressor
+            // pairs `[0 .. cand_len)` are complete and `comp_{kv,sc}_state` has zero live state.
+            let even_lcp = lcp & !1;
+            if even_lcp < 64 {
+                continue;
+            }
+            let in_tail_ring =
+                even_lcp.saturating_sub(PREFIX_WIN_BLOCK) >= slen.saturating_sub(WINDOW_RING_CAP);
+            let blk_cov = snap.window_blocks.len() * PREFIX_WIN_BLOCK;
+            if in_tail_ring || even_lcp <= blk_cov {
+                (even_lcp, false, false)
+            } else {
+                // DeepInfer Encoder SWA bounded replay: block KV (compress_kv/index_k) covers
+                // `even_lcp`, but SWA WindowBlocks ended at `blk_cov`. Back off by 128 tokens
+                // (one SWA window, even-aligned) and replay those 128 tokens instead of missing!
+                let replay_pos = even_lcp.saturating_sub(ds41::SLIDING_WINDOW) & !1;
+                if replay_pos > blk_cov && replay_pos >= 64 {
+                    (replay_pos, false, true)
+                } else if blk_cov >= 64 {
+                    (blk_cov, false, false)
+                } else {
+                    continue;
+                }
+            }
+        };
+        if cand_len > best_len || (cand_len == best_len && is_exact && !best_exact) {
+            best_len = cand_len;
+            best_idx = Some(snapshots.len() - remaining.len() - 1);
+            best_exact = is_exact;
+            best_enc_replay = enc_replay;
+
+            // A snapshot can restore at most its own length. An exact tie
+            // can still displace a partial hit, but never another exact hit.
+            let min_len = cand_len + usize::from(is_exact);
+            while remaining
+                .as_slice()
+                .first()
+                .is_some_and(|s| s.prefix_tokens.len() < min_len)
+            {
+                let _ = remaining.next();
+            }
+        }
+    }
+    (best_idx, best_len, best_exact, best_enc_replay)
+}
+
 /// Owned Grace RAM buffers unpacked from `prefix_bounce_u8`.
 struct UnpackedPrefixBounce {
     window_kv: Vec<u8>,
@@ -2141,53 +2208,8 @@ impl Gb300ModelRunner {
             FlightPhase::PrefixRestore,
             prompt_tokens.len(),
         );
-        let max_strict = prompt_tokens.len() - 1;
-        let mut best_idx: Option<usize> = None;
-        let mut best_len = 0usize;
-        let mut best_exact = false;
-        let mut best_enc_replay = false;
-
-        for (i, snap) in self.prefix_cache.iter().enumerate() {
-            let slen = snap.prefix_tokens.len();
-            let lcp = snap.view().shared(prompt).min(max_strict);
-            if lcp < 64 {
-                continue;
-            }
-            let (cand_len, is_exact, enc_replay) = if lcp == slen {
-                (slen, true, false)
-            } else {
-                // Arbitrary partial prefix must stop on an EVEN position so ratio-2 compressor
-                // pairs `[0 .. cand_len)` are complete and `comp_{kv,sc}_state` has zero live state.
-                let even_lcp = lcp & !1;
-                if even_lcp < 64 {
-                    continue;
-                }
-                let in_tail_ring = even_lcp.saturating_sub(PREFIX_WIN_BLOCK)
-                    >= slen.saturating_sub(WINDOW_RING_CAP);
-                let blk_cov = snap.window_blocks.len() * PREFIX_WIN_BLOCK;
-                if in_tail_ring || even_lcp <= blk_cov {
-                    (even_lcp, false, false)
-                } else {
-                    // DeepInfer Encoder SWA bounded replay: block KV (compress_kv/index_k) covers
-                    // `even_lcp`, but SWA WindowBlocks ended at `blk_cov`. Back off by 128 tokens
-                    // (one SWA window, even-aligned) and replay those 128 tokens instead of missing!
-                    let replay_pos = even_lcp.saturating_sub(ds41::SLIDING_WINDOW) & !1;
-                    if replay_pos > blk_cov && replay_pos >= 64 {
-                        (replay_pos, false, true)
-                    } else if blk_cov >= 64 {
-                        (blk_cov, false, false)
-                    } else {
-                        continue;
-                    }
-                }
-            };
-            if cand_len > best_len || (cand_len == best_len && is_exact && !best_exact) {
-                best_len = cand_len;
-                best_idx = Some(i);
-                best_exact = is_exact;
-                best_enc_replay = enc_replay;
-            }
-        }
+        let (mut best_idx, mut best_len, mut best_exact, mut best_enc_replay) =
+            select_l1_prefix(&self.prefix_cache, prompt);
         // Check shared DDR5 L2 mirror + persistent L3 Gen-5 NVMe `kvpark` if meaningfully deeper than L1
         // (require >= 256 extra tokens over an existing L1 hit so a 4-token longer turn tail never
         // triggers a 67 MiB H2D DMA + VRAM duplication just to skip 4 tokens of prefill!).
@@ -4161,10 +4183,79 @@ impl Gb300ModelRunner {
 
 #[cfg(test)]
 mod tests {
-    use super::{UnpackedPrefixBounce, unpack_prefix_bounce_snapshot};
+    use super::{
+        PrefixSnapshot, PrefixView, UnpackedPrefixBounce, select_l1_prefix,
+        unpack_prefix_bounce_snapshot,
+    };
     use crate::alined::alined_slice_mut;
     use crate::model::paged_kv::{KvPageTableCore, PageEnsureResult};
     use crate::prefix_policy::PrefixSnapshotKind;
+
+    fn text_snapshot(len: usize) -> PrefixSnapshot {
+        PrefixSnapshot {
+            prefix_tokens: vec![1; len],
+            prefix_images: vec![],
+            engram_hist: [0; 3],
+            window_kv: vec![],
+            mtp_window_kv: None,
+            window_blocks: vec![],
+            kv_pages: std::array::from_fn(|_| vec![]),
+            comp_kv_state: vec![],
+            comp_sc_state: vec![],
+            approx_bytes: 0,
+            last_used: 0,
+            hit_count: 0,
+            kind: PrefixSnapshotKind::TurnTail,
+            cache_salt: None,
+            shift_generation: 0,
+        }
+    }
+
+    #[test]
+    fn l1_restore_preserves_slot_after_skips_and_reserves_last_token() {
+        let prompt = PrefixView {
+            tokens: &[1; 257],
+            images: &[],
+            salt: None,
+        };
+        let snaps = [128, 64, 96, 257, 192, 256].map(text_snapshot);
+        // A full prompt match is partial because the last token must be replayed.
+        assert_eq!(
+            select_l1_prefix(&snaps[..5], prompt),
+            (Some(3), 256, false, false)
+        );
+        assert_eq!(
+            select_l1_prefix(&snaps, prompt),
+            (Some(5), 256, true, false)
+        );
+    }
+
+    #[test]
+    fn l1_restore_keeps_encoder_replay_until_an_exact_tie() {
+        let prompt = PrefixView {
+            tokens: &[1; 512],
+            images: &[],
+            salt: None,
+        };
+        // Start the tail ring at 320, after the window needed for position 416.
+        let len = super::WINDOW_RING_CAP + 320;
+        let mut snaps = [128, 96, len, 224, 288, 288].map(text_snapshot);
+        snaps[2].prefix_tokens[416] = 2;
+        snaps[4].cache_salt = Some("other".into());
+        assert_eq!(
+            select_l1_prefix(&snaps[..5], prompt),
+            (Some(2), 288, false, true)
+        );
+        assert_eq!(
+            select_l1_prefix(&snaps, prompt),
+            (Some(5), 288, true, false)
+        );
+        snaps[4].cache_salt = None;
+        assert_eq!(
+            select_l1_prefix(&snaps, prompt),
+            (Some(4), 288, true, false)
+        );
+    }
 
     /// Build a deterministic synthetic bounce buffer matching `save_prefix_snapshot`'s layout:
     /// `[window_kv (win_total)] [mtp_window_kv (mtp_total)] [3 x (comp_kv_state, comp_sc_state)]`.
