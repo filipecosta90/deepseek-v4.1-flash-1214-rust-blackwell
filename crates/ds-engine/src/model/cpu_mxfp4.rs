@@ -135,6 +135,31 @@ pub fn has_avx512_mxfp4() -> bool {
     }
 }
 
+// A finite dot can overflow either the unscaled block accumulator or a
+// predecoded weight. Retry only non-finite scalar results with finite inputs.
+// Keep the original result for NaN/Inf activations and preserve the scale-255
+// policy. This widens intermediate range without promising exact summation.
+#[cold]
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "round the widened dot once to the FP32 output format, including overflow"
+)]
+fn retry_scalar_dot(packed: &[u8], scales: &[u8], x: &[f32], original: f32) -> f32 {
+    if !x.iter().all(|v| v.is_finite()) {
+        return original;
+    }
+    let mut total = 0.0_f64;
+    for (i, &activation) in x.iter().enumerate() {
+        let byte = packed[i / 2];
+        let nibble = if i % 2 == 0 { byte & 15 } else { byte >> 4 };
+        let scale = decode_ue8m0(scales[i / MXFP4_BLOCK_SIZE]);
+        let weight = f64::from(decode_e2m1_nibble(nibble)) * f64::from(scale);
+        total = weight.mul_add(f64::from(activation), total);
+    }
+    total as f32
+}
+
 /// Safe portable scalar MXFP4 row dot product: `sum_k dequant(w_packed, w_scales)[k] * x_f32[k]`.
 ///
 /// # Panics
@@ -176,7 +201,11 @@ pub fn dot_mxfp4_row_scalar(w_packed: &[u8], w_scales: &[u8], x_f32: &[f32]) -> 
         }
         total = blk_acc.mul_add(half_scale, total);
     }
-    total
+    if total.is_finite() {
+        total
+    } else {
+        retry_scalar_dot(w_packed, w_scales, x_f32, total)
+    }
 }
 
 /// Safe portable scalar multi-token MXFP4 row dot product streaming one weight row once across
@@ -247,6 +276,11 @@ pub fn dot_mxfp4_row_multi_scalar(
                 sum = wv.mul_add(xv, sum);
             }
             *acc = sum;
+        }
+    }
+    for (acc, x) in out.iter_mut().zip(xs) {
+        if !acc.is_finite() {
+            *acc = retry_scalar_dot(w_packed, w_scales, x, *acc);
         }
     }
 }
@@ -1426,6 +1460,30 @@ mod tests {
             (got_nolim - exp_nolim).abs() < 1e-5,
             "disabled clamp mismatch: got={got_nolim}, expected={exp_nolim}"
         );
+    }
+
+    #[test]
+    fn scalar_dots_recover_finite_results_after_intermediate_overflow() {
+        let mut packed = [0u8; 16];
+        packed[0] = 6; // E2M1 +4 at k=0
+        let mut x = [0.0; 32];
+        let zero = [0.0; 32];
+        let mut out = [0.0; 2];
+        // FP32 predecode overflows at 4 * 2^127. The unscaled path can
+        // instead overflow on the doubled integer weight times 2^126.
+        for (scale, input, expected) in [
+            (254, 0.25, 2.0_f32.powi(127)),
+            (1, 2.0_f32.powi(126), 4.0),
+            (254, 1.0, f32::INFINITY),
+            (255, 1.0, 0.0),
+        ] {
+            x[0] = input;
+            let single = dot_mxfp4_row_scalar(&packed, &[scale], &x);
+            dot_mxfp4_row_multi_scalar(&packed, &[scale], &[&x, &zero], &mut out);
+            assert_eq!(single.to_bits(), expected.to_bits());
+            assert_eq!(out[0].to_bits(), expected.to_bits());
+            assert_eq!(out[1].to_bits(), 0);
+        }
     }
 
     #[test]
