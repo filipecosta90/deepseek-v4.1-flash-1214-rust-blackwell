@@ -88,12 +88,14 @@ Ran `vok 0.6.6` (`vok bench run ai/endpoint`, no `--submit`) against `http://127
 *(At `VokBench` `C=4096 × 8,258` cold uncached input = `33.8M` tokens, which exceeds the `7.16M` GPU KV pool by `4.7×` and timed out at the 600s client SLA; `4,096/4,096` timed out. Against VokBench's published 4× NVIDIA B200 vLLM entry [`4,858.7 tok/s` decode at `C=256`, `16K` ctx, pre-1214 `0909` checkpoint], **4× B200 is ahead at every concurrency up to `C=256`**; our 4× Max-Q engine passes 4× B200's peak aggregate decode only at `C=1024` [`7,075.3 DEC` / `2,463 E2E`].)*
 
 ### C. `rtx6kpro` Wiki & R38 Style (`temp=1.0, top_p=0.95`, 5×30s Windows + R38 Sieve 5× + 32K Cold Prefill)
-| Metric (`sage-infer`, 4× Max-Q 300/325 W stock, 1M ctx, DSpark K=5) | Measured Result | Reference Context (Different Hardware / Config — See [`REPORT.md`](./bench/comparable/2026-12-30/REPORT.md)) |
-| --- | ---: | --- |
-| `C=1` median (5×30s windows, 0 added ctx) | **`168.59 DEC`** (`168.31 E2E`, `DSpark 2.81–3.32`) | vLLM KK (`325 W +6000 OC`, 131K, K=7): `249.1`; vLLM R38 (`600 W`, 131K, K=7): `259.27` |
-| `C=8` median (5×30s windows, 0 added ctx) | **`535.46 DEC`** (`534.29 E2E`, `DSpark 3.65–3.89`) | vLLM KK: `805.5`; vLLM R38: `810.61` |
-| R38 Sieve 5× median (`reasoning_effort=75`) | **`196.97 tok/s`** (`181.3–202.3`, `54 ms` TTFT) | vLLM R38 (`600 W`, K=7): `375.58` |
-| `32K` cold prefill `C=1` median (`41,754` tok) | **`5,186.4 tok/s`** (`5.0k–6.8k`; jumps to `30.7k` at `C=16`) | vLLM KK / R38 (TP4 attn): `17,982` / `21,035`; FLARE (`600 W`): `32.7k–88.2k` |
+Updated on **`v0.2.0` (`d109503`, `2026-12-31`)** — raw JSON in [`bench/comparable/2026-12-31/rtx6kpro_v0.2.0_t1.0.json`](./bench/comparable/2026-12-31/rtx6kpro_v0.2.0_t1.0.json) (`4× Max-Q 300/325 W stock clocks, 0% OC, 1M ctx, 100% DDR5 Engram, TP=2×EP=2 default, adaptive DSpark K=7`):
+
+| Metric (`sage-infer`, 4× Max-Q 300/325 W stock, 1M ctx) | `v0.1.0` (`K=5`) | **`v0.2.0` (`K=7`, `d109503`)** | Reference Context (Different Hardware / Config — See [`REPORT.md`](./bench/comparable/2026-12-30/REPORT.md)) |
+| --- | ---: | ---: | --- |
+| `C=1` median (5×30s windows, 0 added ctx) | `168.59 DEC` | **`253.39 DEC`** (`253.0 E2E`, pk `264.5`, `38–39 ms` TTFT) | vLLM KK (`325 W +6000 OC`, 131K, K=7): `249.1`; vLLM R38 (`600 W`, 131K, K=7): `259.27` |
+| `C=8` median (5×30s windows, 0 added ctx) | `535.46 DEC` | **`710.59 DEC`** (`707.56 E2E`, pk `783.9`, `123–130 ms` TTFT) | vLLM KK: `805.5`; vLLM R38: `810.61` |
+| R38 Sieve 5× median (`reasoning_effort=75`) | `196.97 tok/s` | **`236.17 tok/s`** (`222.0–248.4`, `0` err) | vLLM R38 (`600 W`, K=7): `375.58` |
+| `32K` cold prefill `C=1` median (`41,754` tok) | `5,186.4 tok/s` | **`23,850.8 tok/s`** (`4.60×` vs `v0.1.0`) | vLLM KK / R38 (TP4 attn): `17,982` / `21,035`; FLARE (`600 W`): `32.7k–88.2k` |
 
 ### D. Long Context (`32K` & `128K` in / `1,024` out, `temp=1.0, top_p=1.0`, Cold vs. Warm `KvPark` Separate)
 | Context & Concurrency | Cold (`0%` hit): E2E / DEC / TTFT p50 | Warm `KvPark` (`99.9–100%` hit): E2E / DEC / TTFT p50 | Warm vs Cold TTFT | Total Warm (In+Out) | Err / TO |
