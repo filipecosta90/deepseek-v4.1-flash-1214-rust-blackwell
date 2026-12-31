@@ -3640,7 +3640,7 @@ impl Gb300ModelRunner {
             },
             "narrow_tp_grouped_wo_a_slice",
         )?;
-        if let Some(ref w_tp) = layer.wo_b_tp {
+        if b > 16 && let Some(ref w_tp) = layer.wo_b_tp {
             check_cuda(
                 // SAFETY: Wave 39B boot-time K-sliced `wo_b_tp` (`[5120, my_g_count * O_LORA_RANK]`)
                 // with swizzled scales; `ds_cublaslt_mxfp8_gemm_bf16` quantizes BF16 `o_lora` and

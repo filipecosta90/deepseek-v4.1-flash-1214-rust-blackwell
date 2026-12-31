@@ -2063,7 +2063,15 @@ impl EngineHandle {
                                                 }
                                             }
                                         }
-                                        if total_toks >= 64 {
+                                        // Wave 39.2: When 100%-GDDR7 `CP4` (`max_prefill_chunk >= 4096`, `40.2K tok/s`)
+                                        // is active, require `total_toks >= 4096` (`>= 32` concurrent long prompts)
+                                        // before choosing lockstep `DP=N YOCO`, so `ctx32k` (`16 x 32K`) runs
+                                        // sequential `CP4` `8,192`-tok chunks (4x faster TTFT, zero head-of-line block).
+                                        let cp4_fast_avail = r.loaded_uva_experts() == 0
+                                            && r.max_prefill_chunk() >= 4096
+                                            && crate::model::tp_prefill::cp_prefill_env_enabled();
+                                        let yoco_min_toks = if cp4_fast_avail { 4096 } else { 64 };
+                                        if total_toks >= yoco_min_toks {
                                             if !deferred_sends.is_empty() {
                                                 flush_deferred_sends(&mut deferred_sends, &metrics_thread);
                                             }
@@ -3296,7 +3304,14 @@ impl EngineHandle {
                                                 if !s.has_logit_constraint()
                                                     && (s.req.temperature <= 1e-4 || sa16_stoch_ok)
                                                 {
-                                                    let corpus = fleet_corpus_on
+                                                    // Wave 39.2: Keep greedy `C = 2..=8` `BatchDraftChoice::Pld` strictly
+                                                    // on per-stream self-suffix matches so cross-stream `FleetCorpusSa`
+                                                    // hits never starve non-matching lanes or degrade `c8` DSpark-5/7.
+                                                    let allow_corpus_here =
+                                                        decode_indices.len() == 1
+                                                            || decode_indices.len() > 8
+                                                            || s.req.temperature > 1e-4;
+                                                    let corpus = (fleet_corpus_on && allow_corpus_here)
                                                         .then(|| {
                                                             fleet_corpora
                                                                 .get(s.req.cache_salt.as_deref())
@@ -5455,6 +5470,9 @@ fn has_peer_shared_prefix(
     if plen < 65 || cur >= plen - 1 {
         return false;
     }
+    if plen <= 256 && active.len().saturating_add(waiting.len()) > 128 {
+        return false;
+    }
     for (j, other) in active.iter().enumerate() {
         if j == seq_idx || other.req.cache_salt != seq.req.cache_salt {
             continue;
@@ -5498,6 +5516,9 @@ fn compute_shared_prefix_target(
     let plen = seq.req.prompt_tokens.len();
     if plen < 65 || cur >= plen - 1 {
         return None;
+    }
+    if plen <= 256 && active.len().saturating_add(waiting.len()) > 128 {
+        return Some(plen - 1);
     }
     let mut best_shared: Option<usize> = None;
     for (j, other) in active.iter().enumerate() {

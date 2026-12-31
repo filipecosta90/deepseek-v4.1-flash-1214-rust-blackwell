@@ -7793,9 +7793,9 @@ static inline int compute_indexer_qtiled_splits(
         return max(1, min(max_k_tiles, target_ctas / q_tiles));
     };
     if constexpr (INDEX_FP4) {
-        if (idx_use_qtile16() && n_tokens >= 64 && n_tokens % 16 == 0) return calc(16, 188 * 2);
         if (n_tokens % 6 == 0) return calc(6, 188 * 4);
         if (n_tokens % 3 == 0) return calc(3, 188 * 4);
+        if (idx_use_qtile16() && n_tokens >= 64 && n_tokens % 16 == 0) return calc(16, 188 * 2);
         if (idx_use_qtile16() && n_tokens >= 16 && n_tokens % 16 == 0) return calc(16, 188 * 2);
         if (n_tokens % 8 == 0) return calc(8, 188 * 2);
         if (n_tokens % 4 == 0) return calc(4, 188 * 4);
@@ -7844,12 +7844,12 @@ static inline int launch_indexer_score_qtiled(
     };
 
     if constexpr (INDEX_FP4) {
-        if (idx_use_qtile16() && n_tokens >= 64 && n_tokens % 16 == 0) {
-            return launch_qt.template operator()<16, 188 * 2>();
-        } else if (n_tokens % 6 == 0) {
+        if (n_tokens % 6 == 0) {
             return launch_qt.template operator()<6, 188 * 4>();
         } else if (n_tokens % 3 == 0) {
             return launch_qt.template operator()<3, 188 * 4>();
+        } else if (idx_use_qtile16() && n_tokens >= 64 && n_tokens % 16 == 0) {
+            return launch_qt.template operator()<16, 188 * 2>();
         } else if (idx_use_qtile16() && n_tokens >= 16 && n_tokens % 16 == 0) {
             return launch_qt.template operator()<16, 188 * 2>();
         } else if (n_tokens % 8 == 0) {

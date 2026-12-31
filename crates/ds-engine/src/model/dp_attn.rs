@@ -394,15 +394,16 @@ pub(super) fn engram_use_raw_mxfp8(b_global: usize) -> bool {
     env_on && b_global >= 1
 }
 
-/// Wave 39B: Default ON (`SAGE_FUSED_AR_NORM=0` opt-out) for `b <= 16` (`P2P_MODE == 1 || 2`)
-/// fused PCIe P2P AllReduce + optional Masked TopK-Sum (`direct_partials`) + HC-Post + RMSNorm
-/// backed by Track 39A's `K_SPLIT=4` multi-CTA BAR1 saturation kernel.
+/// Opt-in (`SAGE_FUSED_AR_NORM=1`, default OFF) for `b <= 16` (`P2P_MODE == 1 || 2`)
+/// fused PCIe P2P AllReduce + optional Masked TopK-Sum (`direct_partials`) + HC-Post + RMSNorm.
+/// Unfused 15-CTA 4 KiB-aligned RHD overlapped with `aux_stream` `hc_attn_mixes` beats fused
+/// `K_SPLIT=4` on `b = 6` Narrow TP4 (`12–13.5 ms` vs `18–28 ms` on 4x RTX PRO 6000).
 #[inline]
 pub(super) fn fused_ar_norm_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("SAGE_FUSED_AR_NORM")
-            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     })
 }
 

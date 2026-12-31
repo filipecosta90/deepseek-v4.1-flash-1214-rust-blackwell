@@ -6667,7 +6667,7 @@ mod layers;
 mod paged_kv;
 mod prefill;
 mod prefix_cache;
-mod tp_prefill;
+pub(crate) mod tp_prefill;
 #[cfg(test)]
 mod tests;
 

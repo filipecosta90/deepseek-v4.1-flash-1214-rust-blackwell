@@ -8814,7 +8814,7 @@ static int g_sm120_swap_ab_max_m = -1;
 
 static inline int sm120_init_swap_ab_max_m() {
     if (g_sm120_swap_ab_max_m < 0) {
-        int val = 384;
+        int val = 512;
         if (const char* env = std::getenv("DS_SM120_SWAP_AB_MAX_M")) {
             int parsed = std::atoi(env);
             if (parsed >= 0) val = parsed;

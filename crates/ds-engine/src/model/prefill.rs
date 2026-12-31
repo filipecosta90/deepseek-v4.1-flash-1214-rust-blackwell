@@ -6572,10 +6572,19 @@ impl Gb300ModelRunner {
                 Some(m)
             })
             .collect();
-        let pld_hints: Vec<Option<crate::dspark_control::PldMatchHint>> = valid_pld_matches
-            .iter()
-            .map(|opt| opt.map(crate::suffix_draft::SuffixMatch::hint))
-            .collect();
+        // Wave 39.2: Only allow whole-batch `BatchDraftChoice::Pld` (which skips DSpark for the
+        // entire batch and sets non-matching streams to `vlen = 1`) on small batches `nb <= 8`.
+        // At `nb > 8` (`C = 16..256`), whole-batch PLD starves non-matching streams and creates
+        // ragged DP buckets; `SA-16`/`FleetCorpusSa` still fires automatically when `dp_k == 0`
+        // or in stochastic `Plain` fallback (and via chained `DSpark + SA-16` in Wave 40A).
+        let pld_hints: Vec<Option<crate::dspark_control::PldMatchHint>> = if nb <= 8 {
+            valid_pld_matches
+                .iter()
+                .map(|opt| opt.map(crate::suffix_draft::SuffixMatch::hint))
+                .collect()
+        } else {
+            vec![None; nb]
+        };
         let batch_choice = self.dspark_controller.choose_batch_strategy(
             batch_mode,
             dspark_avail,
@@ -6677,35 +6686,17 @@ impl Gb300ModelRunner {
                     flight.set_subop(FlightSubop::DsparkDraft);
                     let draft_k = dp_k_opt.unwrap_or(ds41::DSPARK_BLOCK_SIZE);
                     let t0 = Instant::now();
-                    let (mut d, rc) = self.dspark_draft_batch_k(items, &max_extra, draft_k)?;
+                    let (d, rc) = self.dspark_draft_batch_k(items, &max_extra, draft_k)?;
                     let cal_confs: Vec<[f32; MAX_K]> = rc
                         .iter()
                         .map(|&c| self.dspark_controller.calibrate_confidences(c))
                         .collect();
                     let d_us = total_u64(t0.elapsed().as_micros());
-                    let mut vl: Vec<usize> = if let Some(chosen_k) = dp_k_opt {
+                    let vl: Vec<usize> = if let Some(chosen_k) = dp_k_opt {
                         max_extra.iter().map(|&me| 1 + me.min(chosen_k)).collect()
                     } else {
                         schedule_dspark_varlen_by_confidence(total_budget, &cal_confs, &max_extra)
                     };
-                    // Wave 38B: When `dp_k > 0`, per-stream `SA-16` matches with `m.len >= dp_k`
-                    // (and meeting `sa16_min_match_len` for stochastic) override ONLY their own
-                    // slot with `point_mass_draft: true` while non-matching streams continue
-                    // verifying DSpark `k = dp_k` untouched!
-                    if let Some(chosen_k) = dp_k_opt {
-                        for s_idx in 0..nb {
-                            if let Some(m) = valid_pld_matches[s_idx]
-                                && m.len >= chosen_k
-                            {
-                                let sa_k = m.len.min(max_extra[s_idx]).min(MAX_K);
-                                if sa_k >= vl[s_idx].saturating_sub(1) && sa_k > 0 {
-                                    d[s_idx][..sa_k].copy_from_slice(&m.draft[..sa_k]);
-                                    vl[s_idx] = 1 + sa_k;
-                                    stream_is_pm[s_idx] = true;
-                                }
-                            }
-                        }
-                    }
                     (d, rc, vl, d_us, false)
                 }
             }
