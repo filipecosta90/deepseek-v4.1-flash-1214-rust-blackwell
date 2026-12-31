@@ -709,23 +709,23 @@ impl Gb300ModelRunner {
                     "q_norm_wq_b_skip_idx",
                 )?;
             } else {
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_rmsnorm_strided_bf16(
-                            self.scratch.qr.as_ptr(),
-                            qr_kv_stride,
-                            layer.q_norm.as_ptr(),
-                            self.scratch.qr_norm.as_ptr().cast_mut(),
-                            count_i32(b),
-                            count_i32(ds41::Q_LORA_RANK),
-                            ds41::RMS_NORM_EPS,
-                            s,
-                        )
-                    },
-                    "q_norm_strided",
-                )?;
                 if b == 1 {
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            ffi::ds_rmsnorm_strided_bf16(
+                                self.scratch.qr.as_ptr(),
+                                qr_kv_stride,
+                                layer.q_norm.as_ptr(),
+                                self.scratch.qr_norm.as_ptr().cast_mut(),
+                                count_i32(b),
+                                count_i32(ds41::Q_LORA_RANK),
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        },
+                        "q_norm_strided",
+                    )?;
                     check_cuda(
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
@@ -759,24 +759,29 @@ impl Gb300ModelRunner {
                         "indexer_wq_b",
                     )?;
                 } else {
+                    // Wave 56B: Fuse `q_norm + MXFP8 quant + wq_b` (eliminates standalone `ds_rmsnorm_strided_bf16`
+                    // and `qr_norm` GDDR7 round-trip while populating `act_fp8/act_sf` reused by `idx.wq_b`!).
                     check_cuda(
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        // SAFETY: live device buffers sized for `b`; writes `qr_norm` MXFP8 quant into `act_fp8/act_sf`.
                         unsafe {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                                self.scratch.qr_norm.as_ptr(),
+                            ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                self.scratch.qr.as_ptr(),
+                                qr_kv_stride,
+                                layer.q_norm.as_ptr(),
                                 layer.wq_b.weight.as_ptr(),
                                 layer.wq_b.scale_swizzled.as_ptr(),
                                 self.scratch.q.as_ptr().cast_mut(),
                                 count_i32(b),
                                 count_i32(layer.wq_b.n),
                                 count_i32(layer.wq_b.k),
+                                ds41::RMS_NORM_EPS,
                                 s,
                             )
                         },
-                        "wq_b_post_qnorm",
+                        "q_norm_wq_b_idx",
                     )?;
                     check_cuda(
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        // SAFETY: reuses `qr_norm` MXFP8 quant in `act_fp8/act_sf` from `q_norm_wq_b_idx` above.
                         unsafe {
                             ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
                                 idx.wq_b.weight.as_ptr(),
@@ -851,6 +856,11 @@ impl Gb300ModelRunner {
             let eff_index_topk = layer_comp_topk.map_or(ds41::INDEX_TOPK, |(_, k, _)| k);
             let topk_row = ds41::SLIDING_WINDOW + eff_index_topk;
             let pkv = &self.scratch.paged_kv[idx.kv_src_idx];
+            let slot_min_win_pos_p = if lid >= super::ENC_SWA_LAYERS {
+                self.scratch.d_slot_dec_min_win_pos.as_ptr()
+            } else {
+                std::ptr::null()
+            };
             let mut off = 0usize;
             while off < b {
                 let sub = (b - off).min(idx_row_tile);
@@ -860,9 +870,10 @@ impl Gb300ModelRunner {
                         reason = "row-tile pointer offsets and the strided indexer launch are one stream-ordered step"
                     )]
                     // SAFETY: all input/output buffers have >= b rows and `sub * score_stride <= idx_score_scratch.len()`,
-                    // and `sub * cand_block_stride <= cand_block_scores.len()` when `cand_mode == 1`.
+                    // `sub * cand_block_stride <= cand_block_scores.len()` when `cand_mode == 1`, and
+                    // `slot_min_win_pos_p` is null or indexed by `slots_p[tok] < max_batch` (0 = unmasked).
                     unsafe {
-                        ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
+                        ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged_masked(
                             self.scratch.idx_q_bf16.as_ptr().add(off * idx_q_row),
                             self.scratch.idx_w_f32.as_ptr().add(off * ds41::INDEX_N_HEADS),
                             pkv.index_k_pool.as_ptr(),
@@ -870,6 +881,7 @@ impl Gb300ModelRunner {
                             pkv.max_pages_i32(),
                             pos_p.add(off),
                             slots_p.add(off),
+                            slot_min_win_pos_p,
                             self.scratch.idx_score_scratch.as_ptr().cast_mut(),
                             self.scratch.cand_block_scores.as_ptr().cast_mut(),
                             cand_blocks_p.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
@@ -895,24 +907,34 @@ impl Gb300ModelRunner {
                 )?;
                 off += sub;
             }
-            if lid >= super::ENC_SWA_LAYERS {
+            // Wave 56B: Build cross-layer GroupQ presched ONCE on each of the 8 indexer layers
+            // for `c32` (`b == 64`) and `c64..c1024` (`96 <= b <= 2048`), reusing across all downstream layers!
+            let presched_group_off = row_off.div_ceil(4);
+            let presched_groups = b.div_ceil(4);
+            if layer_comp_topk.is_some()
+                && (b == 64 || (96..=2048).contains(&b))
+                && presched_group_off + presched_groups <= 520
+            {
                 check_cuda(
-                    // SAFETY: `pos_p`, `slots_p`, `active_topk_p` are offset to `[row_off..row_off+b]`;
-                    // `d_slot_dec_min_win_pos` is indexed by `slots_p[tok] < max_batch` (0 = unmasked,
-                    // 100% CUDA Graph safe!).
+                    // SAFETY: `slots_p`, `pos_p`, `active_topk_p` cover `[row_off..row_off+b]`;
+                    // `presched_group_off` keeps half-0 (`0..h0/4`) and half-1 (`h0/4..`) strictly disjoint.
                     unsafe {
-                        ffi::ds_mask_window_topk_per_slot_before_pos(
-                            pos_p,
+                        ffi::ds_mla_groupq_build_presched(
                             slots_p,
-                            self.scratch.d_slot_dec_min_win_pos.as_ptr(),
+                            pos_p,
                             active_topk_p,
+                            pkv.page_table.as_ptr(),
                             count_i32(b),
+                            count_i32(WINDOW_RING_CAP),
                             count_i32(topk_row),
-                            count_i32(ds41::SLIDING_WINDOW),
+                            4,
+                            pkv.max_pages_i32(),
+                            count_i32(presched_group_off),
+                            1,
                             s,
                         )
                     },
-                    "mask_window_topk_per_slot_idx",
+                    "mla_groupq_build_presched",
                 )?;
             }
         } else {
@@ -1060,7 +1082,13 @@ impl Gb300ModelRunner {
                             s,
                         )
                     } else {
-                        ffi::ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged(
+                        let presched_group_off = row_off.div_ceil(4);
+                        let presched_groups = b.div_ceil(4);
+                        let use_cached_presched = layer_comp_topk.is_some()
+                            && (b == 64 || (96..=2048).contains(&b))
+                            && presched_group_off + presched_groups <= 520
+                            && self.layers.get(2).is_some_and(|l| l.indexer.is_some());
+                        ffi::ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged_ex(
                             self.scratch.q.as_ptr(),
                             self.scratch.window_kv.as_ptr().add(win_layer_off),
                             comp_ptr,
@@ -1080,6 +1108,8 @@ impl Gb300ModelRunner {
                             max_comp,
                             topk,
                             size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                            i32::from(use_cached_presched),
+                            count_i32(presched_group_off),
                             s,
                         )
                     }
@@ -2449,28 +2479,15 @@ impl Gb300ModelRunner {
                         "tp_owner_q_norm_wq_b_skip_idx",
                     )?;
                 } else {
-                    check_cuda(
-                        // SAFETY: live device buffers sized for `b`.
-                        unsafe {
-                            ffi::ds_rmsnorm_strided_bf16(
-                                self.scratch.qr.as_ptr(),
-                                qr_kv_stride,
-                                layer.q_norm.as_ptr(),
-                                self.scratch.qr_norm.as_ptr().cast_mut(),
-                                count_i32(b),
-                                count_i32(ds41::Q_LORA_RANK),
-                                ds41::RMS_NORM_EPS,
-                                s,
-                            )
-                        },
-                        "tp_owner_q_norm_strided",
-                    )?;
+                    // Wave 56B: Fuse `q_norm + MXFP8 quant + wq_b` (populates `act_fp8/act_sf` reused by `idx.wq_b`!).
                     check_cuda(
                         // SAFETY: owner always owns heads `[0..my_h_count)` -> weight offset 0, writes directly into `c_ld = 32768`.
                         unsafe {
                             if tp_wqb {
-                                ffi::ds_cublaslt_mxfp8_gemm_bf16_strided_out(
-                                    self.scratch.qr_norm.as_ptr(),
+                                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided_out(
+                                    self.scratch.qr.as_ptr(),
+                                    qr_kv_stride,
+                                    layer.q_norm.as_ptr(),
                                     layer.wq_b.weight.as_ptr(),
                                     layer.wq_b.scale_swizzled.as_ptr(),
                                     self.scratch.q.as_ptr().cast_mut(),
@@ -2478,26 +2495,29 @@ impl Gb300ModelRunner {
                                     count_i32(my_n_len),
                                     count_i32(layer.wq_b.k),
                                     count_i32(layer.wq_b.n),
-                                    0,
+                                    ds41::RMS_NORM_EPS,
                                     s,
                                 )
                             } else {
-                                ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                                    self.scratch.qr_norm.as_ptr(),
+                                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                    self.scratch.qr.as_ptr(),
+                                    qr_kv_stride,
+                                    layer.q_norm.as_ptr(),
                                     layer.wq_b.weight.as_ptr(),
                                     layer.wq_b.scale_swizzled.as_ptr(),
                                     self.scratch.q.as_ptr().cast_mut(),
                                     count_i32(b),
                                     count_i32(layer.wq_b.n),
                                     count_i32(layer.wq_b.k),
+                                    ds41::RMS_NORM_EPS,
                                     s,
                                 )
                             }
                         },
-                        "tp_owner_wq_b_post_qnorm",
+                        "tp_owner_q_norm_wq_b_idx",
                     )?;
                     check_cuda(
-                        // SAFETY: reuses `qr_norm` MXFP8 quant in `act_fp8/act_sf` from `wq_b` immediately above.
+                        // SAFETY: reuses `qr_norm` MXFP8 quant in `act_fp8/act_sf` from `tp_owner_q_norm_wq_b_idx` above.
                         unsafe {
                             ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
                                 idx.wq_b.weight.as_ptr(),
@@ -2566,6 +2586,11 @@ impl Gb300ModelRunner {
                     .map_or(ds41::INDEX_TOPK, |(_, k, _)| k);
                 let topk_row = ds41::SLIDING_WINDOW + eff_index_topk;
                 let pkv = &self.scratch.paged_kv[idx.kv_src_idx];
+                let slot_min_win_pos_p = if lid >= super::ENC_SWA_LAYERS {
+                    self.scratch.d_slot_dec_min_win_pos.as_ptr()
+                } else {
+                    std::ptr::null()
+                };
                 let mut off = 0usize;
                 while off < b {
                     let sub = (b - off).min(idx_row_tile);
@@ -2574,9 +2599,9 @@ impl Gb300ModelRunner {
                             clippy::multiple_unsafe_ops_per_block,
                             reason = "row-tile pointer offsets and indexer launch are one stream-ordered step"
                         )]
-                        // SAFETY: live device buffers sized for `b`.
+                        // SAFETY: live device buffers sized for `b`; `slot_min_win_pos_p` is null or indexed by `slots_p[tok] < max_batch`.
                         unsafe {
-                            ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
+                            ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged_masked(
                                 self.scratch.idx_q_bf16.as_ptr().add(off * idx_q_row),
                                 self.scratch.idx_w_f32.as_ptr().add(off * ds41::INDEX_N_HEADS),
                                 pkv.index_k_pool.as_ptr(),
@@ -2584,6 +2609,7 @@ impl Gb300ModelRunner {
                                 pkv.max_pages_i32(),
                                 pos_p.add(off),
                                 slots_p.add(off),
+                                slot_min_win_pos_p,
                                 self.scratch.idx_score_scratch.as_ptr().cast_mut(),
                                 self.scratch.cand_block_scores.as_ptr().cast_mut(),
                                 cand_blocks_p.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
@@ -2612,24 +2638,6 @@ impl Gb300ModelRunner {
                         "tp_owner_indexer_score_topk",
                     )?;
                     off += sub;
-                }
-                if lid >= super::ENC_SWA_LAYERS {
-                    check_cuda(
-                        // SAFETY: `d_slot_dec_min_win_pos` is indexed by `slots_p[tok] < max_batch`.
-                        unsafe {
-                            ffi::ds_mask_window_topk_per_slot_before_pos(
-                                pos_p,
-                                slots_p,
-                                self.scratch.d_slot_dec_min_win_pos.as_ptr(),
-                                self.scratch.d_active_topk_idxs.as_ptr().cast_mut(),
-                                count_i32(b),
-                                count_i32(topk_row),
-                                count_i32(ds41::SLIDING_WINDOW),
-                                s,
-                            )
-                        },
-                        "tp_owner_mask_window_topk_per_slot_idx",
-                    )?;
                 }
             } else {
                 check_cuda(
@@ -3525,47 +3533,36 @@ impl Gb300ModelRunner {
                     ev[2].record(stream)?;
                 }
             } else {
-                check_cuda(
-                    // SAFETY: live device buffers sized for `b`.
-                    unsafe {
-                        ffi::ds_rmsnorm_strided_bf16(
-                            self.scratch.qr.as_ptr(),
-                            qr_kv_stride,
-                            layer.q_norm.as_ptr(),
-                            self.scratch.qr_norm.as_ptr().cast_mut(),
-                            count_i32(b),
-                            count_i32(ds41::Q_LORA_RANK),
-                            ds41::RMS_NORM_EPS,
-                            s,
-                        )
-                    },
-                    "narrow_tp_q_norm_strided",
-                )?;
+                // Wave 56B: Fuse `q_norm + MXFP8 quant + wq_b` slice (eliminates standalone `ds_rmsnorm_strided_bf16`
+                // while populating `act_fp8/act_sf` reused immediately below by `idx.wq_b`!).
                 check_cuda(
                     #[expect(
                         clippy::multiple_unsafe_ops_per_block,
-                        reason = "128-row-aligned wq_b slice offsets and GEMM launch are one stream-ordered op"
+                        reason = "128-row-aligned wq_b slice offsets and fused norm+GEMM launch are one stream-ordered op"
                     )]
                     // SAFETY: `n_start` and `n_len` are multiples of 8192 (`64 * 128`); leaves `qr_norm` prequant in `act_fp8/sf`.
                     unsafe {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                            self.scratch.qr_norm.as_ptr(),
+                        ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                            self.scratch.qr.as_ptr(),
+                            qr_kv_stride,
+                            layer.q_norm.as_ptr(),
                             layer.wq_b.weight.as_ptr().add(wq_b_w_off),
                             layer.wq_b.scale_swizzled.as_ptr().add(wq_b_sf_off),
                             self.scratch.q.as_ptr().cast_mut(),
                             count_i32(b),
                             count_i32(n_len),
                             count_i32(layer.wq_b.k),
+                            ds41::RMS_NORM_EPS,
                             s,
                         )
                     },
-                    "narrow_tp_wq_b_slice_post_qnorm",
+                    "narrow_tp_q_norm_wq_b_slice_idx",
                 )?;
                 if let Some(ev) = phase_evs {
                     ev[2].record(stream)?;
                 }
                 check_cuda(
-                    // SAFETY: reuses `qr_norm` MXFP8 quant in `act_fp8/act_sf` from `wq_b` immediately above.
+                    // SAFETY: reuses `qr_norm` MXFP8 quant in `act_fp8/act_sf` from `narrow_tp_q_norm_wq_b_slice_idx` above.
                     unsafe {
                         ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
                             idx.wq_b.weight.as_ptr(),
@@ -3637,6 +3634,11 @@ impl Gb300ModelRunner {
             let eff_index_topk = layer_comp_topk.map_or(ds41::INDEX_TOPK, |(_, k, _)| k);
             let topk_row = ds41::SLIDING_WINDOW + eff_index_topk;
             let pkv = &self.scratch.paged_kv[idx.kv_src_idx];
+            let slot_min_win_pos_p = if lid >= super::ENC_SWA_LAYERS {
+                self.scratch.d_slot_dec_min_win_pos.as_ptr()
+            } else {
+                std::ptr::null()
+            };
             let mut off = 0usize;
             while off < b {
                 let sub = (b - off).min(idx_row_tile);
@@ -3645,9 +3647,9 @@ impl Gb300ModelRunner {
                         clippy::multiple_unsafe_ops_per_block,
                         reason = "row-tile pointer offsets and indexer launch are one stream-ordered step"
                     )]
-                    // SAFETY: live device buffers sized for `b`.
+                    // SAFETY: live device buffers sized for `b`; `slot_min_win_pos_p` is null or indexed by `slots_p[tok] < max_batch`.
                     unsafe {
-                        ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
+                        ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged_masked(
                             self.scratch.idx_q_bf16.as_ptr().add(off * idx_q_row),
                             self.scratch.idx_w_f32.as_ptr().add(off * ds41::INDEX_N_HEADS),
                             pkv.index_k_pool.as_ptr(),
@@ -3655,6 +3657,7 @@ impl Gb300ModelRunner {
                             pkv.max_pages_i32(),
                             pos_p.add(off),
                             slots_p.add(off),
+                            slot_min_win_pos_p,
                             self.scratch.idx_score_scratch.as_ptr().cast_mut(),
                             self.scratch.cand_block_scores.as_ptr().cast_mut(),
                             cand_blocks_p.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
@@ -3684,22 +3687,28 @@ impl Gb300ModelRunner {
                 )?;
                 off += sub;
             }
-            if lid >= super::ENC_SWA_LAYERS {
+            // Wave 56B: Build cross-layer GroupQ presched ONCE on each of the 8 indexer layers
+            // for Narrow-TP4 `my_h_count == 16`, `b in 8..=64` (`c1` `m=8`, `c8` `m=64`)!
+            if layer_comp_topk.is_some() && my_h_count == 16 && (8..=64).contains(&b) {
                 check_cuda(
-                    // SAFETY: `d_slot_dec_min_win_pos` is indexed by `slots_p[tok] < max_batch`.
+                    // SAFETY: `slots_p`, `pos_p`, `d_active_topk_idxs` hold `b` rows; `b <= 64` -> `<= 16 <= 520` groups.
                     unsafe {
-                        ffi::ds_mask_window_topk_per_slot_before_pos(
-                            pos_p,
+                        ffi::ds_mla_groupq_build_presched(
                             slots_p,
-                            self.scratch.d_slot_dec_min_win_pos.as_ptr(),
-                            self.scratch.d_active_topk_idxs.as_ptr().cast_mut(),
+                            pos_p,
+                            self.scratch.d_active_topk_idxs.as_ptr(),
+                            pkv.page_table.as_ptr(),
                             count_i32(b),
+                            count_i32(WINDOW_RING_CAP),
                             count_i32(topk_row),
-                            count_i32(ds41::SLIDING_WINDOW),
+                            4,
+                            pkv.max_pages_i32(),
+                            0,
+                            1,
                             s,
                         )
                     },
-                    "narrow_tp_mask_window_topk_per_slot_idx",
+                    "narrow_tp_mla_groupq_build_presched",
                 )?;
             }
             // Wave 45A: When `skip_idx_score == true`, the exact short-context indexer fill and
@@ -3850,7 +3859,11 @@ impl Gb300ModelRunner {
             )]
             // SAFETY: `scratch.q` holds `[b, my_h_count * 512]`; local KV pools and `slots_p` are rank-local.
             unsafe {
-                ffi::ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged(
+                let use_cached_presched = layer_comp_topk.is_some()
+                    && my_h_count == 16
+                    && (8..=64).contains(&b)
+                    && self.layers.get(2).is_some_and(|l| l.indexer.is_some());
+                ffi::ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged_ex(
                     self.scratch.q.as_ptr(),
                     self.scratch.window_kv.as_ptr().add(win_layer_off),
                     comp_ptr,
@@ -3870,6 +3883,8 @@ impl Gb300ModelRunner {
                     max_comp,
                     topk,
                     size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                    i32::from(use_cached_presched),
+                    0,
                     s,
                 )
             },

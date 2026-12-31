@@ -704,6 +704,35 @@ int ds_indexer_score_topk_candidates_ring_fp4(
     int index_head_dim,
     ds_stream_t stream);
 
+int ds_indexer_score_topk_candidates_ring_strided_fp4_paged_masked(
+    const uint16_t* q_idx_bf16,
+    const float* w_idx_f32,
+    const uint8_t* index_k_pool,
+    const int32_t* page_table,
+    int max_pages,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    const int32_t* slot_min_win_pos,
+    float* score_scratch,
+    float* cand_block_scores,
+    int32_t* cand_blocks,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int window_size,
+    int ring_cap,
+    int index_topk,
+    int compress_ratio,
+    int max_comp_len,
+    int score_stride,
+    int max_cand_blocks,
+    int cand_block_stride,
+    int cand_topk_blocks,
+    int cand_block_size,
+    int cand_mode,
+    int index_n_heads,
+    int index_head_dim,
+    ds_stream_t stream);
+
 int ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
     const uint16_t* q_idx_bf16,
     const float* w_idx_f32,
@@ -1065,6 +1094,44 @@ int ds_sparse_mla_attn_rope_dual_qkv_bf16_paged(
     int max_comp_len,
     int topk,
     float softmax_scale,
+    ds_stream_t stream);
+
+int ds_mla_groupq_build_presched(
+    const int32_t* seq_slots,
+    const int32_t* pos_ids,
+    const int32_t* topk_idxs,
+    const int32_t* comp_page_table,
+    int m,
+    int window_size,
+    int topk,
+    int q_grp,
+    int comp_max_pages,
+    int group_offset,
+    int fast_contig,
+    ds_stream_t stream);
+
+int ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged_ex(
+    const uint16_t* q_bf16,
+    const uint8_t* win_kv_base,
+    const uint8_t* comp_kv_pool,
+    const int32_t* comp_page_table,
+    int comp_max_pages,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int o_groups,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    int use_cached_presched,
+    int presched_group_off,
     ds_stream_t stream);
 
 int ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged(
@@ -2458,6 +2525,14 @@ int ds_p2p_sharded_reject_verify_f32(
     ds_stream_t stream);
 int ds_p2p_dspark_markov_extract_topk_f32(
     const float* local_logits,
+    uint64_t* out_topk_pairs,
+    int n_rows,
+    int row_stride,
+    int local_vocab,
+    int topk,
+    ds_stream_t stream);
+int ds_p2p_dspark_markov_extract_topk_bf16(
+    const uint16_t* local_logits_bf16,
     uint64_t* out_topk_pairs,
     int n_rows,
     int row_stride,

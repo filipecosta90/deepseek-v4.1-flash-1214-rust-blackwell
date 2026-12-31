@@ -23,7 +23,9 @@ static constexpr int P2P_PKT_MAX_CTAS = 64;
 static constexpr int P2P_PKT_SLOT_U4 = 544; // max(Q8_PKT_U4=544, ROW_USED_U4=340) = 8,704 B/CTA
 static constexpr size_t P2P_PKT_PEER_STRIDE = static_cast<size_t>(P2P_PKT_MAX_CTAS) * P2P_PKT_SLOT_U4 * sizeof(uint4);
 static constexpr int P2P_PKT_FLAG_BASE = P2P_TP_GATHER_PEER_FLAG_BASE + DS_MAX_GPUS;
-static constexpr int P2P_PEER_FLAGS_LEN = P2P_PKT_FLAG_BASE + DS_MAX_GPUS * P2P_PKT_MAX_CTAS;
+static constexpr int P2P_DIRECT_AG_FLAG_BASE = P2P_PKT_FLAG_BASE + DS_MAX_GPUS * P2P_PKT_MAX_CTAS;
+static constexpr int P2P_DIRECT_AG_ACK_BASE = P2P_DIRECT_AG_FLAG_BASE + DS_MAX_GPUS;
+static constexpr int P2P_PEER_FLAGS_LEN = P2P_DIRECT_AG_ACK_BASE + DS_MAX_GPUS;
 static constexpr int P2P_LOCAL_CTRL_NORM_OFF = 40; // 160 B (32B aligned): 32 tokens x 4 splits x u64 (val|epoch)
 static constexpr int P2P_LOCAL_CTRL_PKT_EPOCH_OFF = P2P_LOCAL_CTRL_NORM_OFF + 32 * 4 * 2; // 296
 static constexpr int P2P_LOCAL_CTRL_LEN = P2P_LOCAL_CTRL_PKT_EPOCH_OFF + P2P_PKT_MAX_CTAS; // 360 u32
@@ -91,7 +93,7 @@ struct DsP2pState {
     uint32_t* peer_flags[DS_MAX_GPUS] = {};      // [P2P_PEER_FLAGS_LEN] u32 on `rank`
     // Per-GPU local scratch counters:
     //   [0..3]:   1-shot (epoch, push_done_ctas, peers_ready_epoch, spare)
-    //   [4..7]:   ring   (ring_epoch, bar_cnt, bar_gen, spare)
+    //   [4..7]:   ring/direct (ring_epoch, bar_cnt, bar_gen, last_direct_ack_epoch)
     //   [8..11]:  vocab gather (epoch, done_ctas, ready_epoch, spare)
     //   [12..15]: sharded argmax (epoch, done_ctas, ready_epoch, spare)
     //   [16..19]: C=1 TP MLA scatter (epoch, done_ctas, ready_epoch, spare)
@@ -4149,6 +4151,178 @@ struct DsP2pVarSlices {
     int lens[DS_MAX_GPUS];    // in uint4 (8 BF16 elements)
 };
 
+// Wave 55A: 1-Hop Direct PCIe Gen 5 Variable-Length All-Gather (N = 2..16, DP-Attention!).
+// Replaces 3-hop Ring AG (120 sequential PCIe round-trips/step + 2x GDDR7 forwarding copies)
+// with a single simultaneous broadcast hop (40 round-trips/step, 1x L2-resident read of local_src)
+// while staying 100% epoch-compatible with Ring RS / CE collectives sharing `my_ctrl[4]` & `peer_recv`.
+static inline bool use_direct_allgather() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("SAGE_P2P_DIRECT_AG");
+        if (env && env[0] != '\0') {
+            cached = (strcmp(env, "1") == 0 || strcmp(env, "true") == 0) ? 1 : 0;
+        } else {
+            cached = 0; // Opt-in: Ring AG beat interleaved Direct AG (4.83 vs 4.99 ms at b=512)
+        }
+    }
+    return cached != 0;
+}
+
+__global__ void __launch_bounds__(256, 2) p2p_allgather_var_direct_bf16_kernel(
+    const uint16_t* __restrict__ local_src,
+    uint16_t* __restrict__ global_dst,
+    DsP2pVarSlices sl,
+    DsP2pKernelArgs args) {
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int n_blks = gridDim.x;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const int prev = (rank == 0) ? (n_gpus - 1) : (rank - 1);
+    const int global_tid = bid * blockDim.x + tid;
+    const int stride = n_blks * blockDim.x;
+
+    __shared__ uint32_t s_base_epoch;
+    __shared__ uint32_t s_bar_gen;
+    if (tid == 0) {
+        s_base_epoch = ld_acquire_gpu_u32(&args.my_ctrl[4]);
+        s_bar_gen = ld_acquire_gpu_u32(&args.my_ctrl[6]);
+    }
+    __syncthreads();
+    const uint32_t step_epoch = s_base_epoch + 1u;
+    const uint32_t slot = step_epoch & 1u;
+    uint32_t bar_gen = s_bar_gen;
+
+    uint4* dst4 = reinterpret_cast<uint4*>(global_dst);
+    const int my_off = sl.offsets[rank];
+    const int my_len = sl.lens[rank];
+    const bool need_local_copy = (my_len > 0 && local_src != nullptr &&
+                                  reinterpret_cast<const uint4*>(local_src) != dst4 + my_off);
+
+    // 1. Single pass: read local slice ONCE into registers -> optional local copy + direct push to all N-1 peers!
+    if (my_len > 0) {
+        const uint4* src_slice = need_local_copy
+            ? reinterpret_cast<const uint4*>(local_src)
+            : (dst4 + my_off);
+        uint4* dst_local = dst4 + my_off;
+        const int chunk = (my_len + n_blks - 1) / n_blks;
+        const int c_start = bid * chunk;
+        const int c_end = min(my_len, c_start + chunk);
+        int i = c_start + tid;
+        for (; i + 768 < c_end; i += 1024) {
+            uint4 v0 = src_slice[i];
+            uint4 v1 = src_slice[i + 256];
+            uint4 v2 = src_slice[i + 512];
+            uint4 v3 = src_slice[i + 768];
+            if (need_local_copy) {
+                dst_local[i] = v0;
+                dst_local[i + 256] = v1;
+                dst_local[i + 512] = v2;
+                dst_local[i + 768] = v3;
+            }
+            for (int step = 1; step < n_gpus; ++step) {
+                int p = rank + step;
+                if (p >= n_gpus) p -= n_gpus;
+                uint4* pd = reinterpret_cast<uint4*>(args.peer_recv[p][slot]) + my_off;
+                pd[i] = v0;
+                pd[i + 256] = v1;
+                pd[i + 512] = v2;
+                pd[i + 768] = v3;
+            }
+        }
+        for (; i < c_end; i += 256) {
+            uint4 v = src_slice[i];
+            if (need_local_copy) {
+                dst_local[i] = v;
+            }
+            for (int step = 1; step < n_gpus; ++step) {
+                int p = rank + step;
+                if (p >= n_gpus) p -= n_gpus;
+                reinterpret_cast<uint4*>(args.peer_recv[p][slot])[my_off + i] = v;
+            }
+        }
+    }
+
+    // 2. Single system fence + 1-hop broadcast signal + wait for all N-1 peers.
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        uint32_t next_gen = bar_gen + 1u;
+        uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[5], 1u) + 1u;
+        if (done == static_cast<uint32_t>(n_blks)) {
+            args.my_ctrl[5] = 0u;
+            for (int step = 1; step < n_gpus; ++step) {
+                int p = rank + step;
+                if (p >= n_gpus) p -= n_gpus;
+                st_release_sys_u32(&args.peer_flags[p][P2P_DIRECT_AG_FLAG_BASE + rank], step_epoch);
+            }
+            for (int step = 1; step < n_gpus; ++step) {
+                int p = rank + step;
+                if (p >= n_gpus) p -= n_gpus;
+                while (ld_acquire_sys_u32(&args.peer_flags[rank][P2P_DIRECT_AG_FLAG_BASE + p]) < step_epoch) {}
+            }
+            st_release_gpu_u32(&args.my_ctrl[6], next_gen);
+        } else {
+            while (ld_acquire_gpu_u32(&args.my_ctrl[6]) < next_gen) {}
+        }
+        bar_gen = next_gen;
+    }
+    __syncthreads();
+
+    // 3. Copy all N-1 peers' slices from local GDDR7 `peer_recv[rank][slot]` into `global_dst`.
+    const uint4* my_recv = reinterpret_cast<const uint4*>(args.peer_recv[rank][slot]);
+    for (int step = 1; step < n_gpus; ++step) {
+        int p = rank + step;
+        if (p >= n_gpus) p -= n_gpus;
+        const int p_off = sl.offsets[p];
+        const int p_len = sl.lens[p];
+        if (p_len <= 0) continue;
+        const uint4* src_p = my_recv + p_off;
+        uint4* dst_p = dst4 + p_off;
+        int i = global_tid;
+        for (; i + stride * 3 < p_len; i += stride * 4) {
+            uint4 v0 = src_p[i];
+            uint4 v1 = src_p[i + stride];
+            uint4 v2 = src_p[i + stride * 2];
+            uint4 v3 = src_p[i + stride * 3];
+            dst_p[i] = v0;
+            dst_p[i + stride] = v1;
+            dst_p[i + stride * 2] = v2;
+            dst_p[i + stride * 3] = v3;
+        }
+        for (; i < p_len; i += stride) {
+            dst_p[i] = src_p[i];
+        }
+    }
+
+    // 4. Tail consumed ack across all peers + update ring consumed flag & `my_ctrl[4]`.
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        uint32_t next_gen = bar_gen + 1u;
+        uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[5], 1u) + 1u;
+        if (done == static_cast<uint32_t>(n_blks)) {
+            args.my_ctrl[5] = 0u;
+            st_release_sys_u32(&args.peer_flags[prev][DS_MAX_GPUS + 1], step_epoch);
+            for (int step = 1; step < n_gpus; ++step) {
+                int p = rank + step;
+                if (p >= n_gpus) p -= n_gpus;
+                st_release_sys_u32(&args.peer_flags[p][P2P_DIRECT_AG_ACK_BASE + rank], step_epoch);
+            }
+            for (int step = 1; step < n_gpus; ++step) {
+                int p = rank + step;
+                if (p >= n_gpus) p -= n_gpus;
+                while (ld_acquire_sys_u32(&args.peer_flags[rank][P2P_DIRECT_AG_ACK_BASE + p]) < step_epoch) {}
+            }
+            st_release_gpu_u32(&args.my_ctrl[7], step_epoch);
+            st_release_gpu_u32(&args.my_ctrl[4], step_epoch);
+            st_release_gpu_u32(&args.my_ctrl[6], next_gen);
+        } else {
+            while (ld_acquire_gpu_u32(&args.my_ctrl[6]) < next_gen) {}
+        }
+    }
+}
+
 // Arbitrary-N Zero-Contention PCIe Gen 5 Variable-Length Ring All-Gather (N = 2..16, DP-Attention!).
 // Transfers ONLY (N - 1) / N of global_dst (half the hops of Ring AllReduce), handles 0-token ranks safely.
 // When `local_src == nullptr` (in-place packed buffer!), skips local copy AND pre-step-0 barrier!
@@ -4800,6 +4974,150 @@ __global__ void __launch_bounds__(32, 1) p2p_ce_ring_ack_kernel(
     }
 }
 
+// Wave 57A: 1-Hop Direct Hardware DMA Copy-Engine All-Gather (`SAGE_CE_DIRECT_AG=0|1`,
+// default AUTO ON when total_bytes >= 1.5 MB): replaces 3 serial Ring hops + 6 SM/CE handoffs
+// with 1 staggered full-duplex DMA wave + 2 1-warp sync kernels (~50 GB/s, 0 SMs, CUDA-Graph safe).
+static inline bool use_ce_direct_allgather(size_t total_bytes) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("SAGE_CE_DIRECT_AG");
+        if (env && env[0] != '\0') {
+            if (env[0] == '0' || env[0] == 'f' || env[0] == 'F') {
+                cached = 0;
+            } else if (env[0] == '1' || env[0] == 't' || env[0] == 'T') {
+                cached = 1;
+            } else {
+                cached = 2;
+            }
+        } else {
+            cached = 2; // AUTO: default ON for >= 1.5 MB All-Gather (proven -0.92..1.18 ms on b=512..1536)
+        }
+    }
+    if (cached == 0) return false;
+    if (cached == 1) return true;
+    return total_bytes >= 1500000ULL;
+}
+
+__global__ void __launch_bounds__(32, 1) p2p_ce_direct_prep_kernel(DsP2pKernelArgs args) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const uint32_t base_epoch = ld_acquire_gpu_u32(&args.my_ctrl[4]);
+    const uint32_t last_direct = ld_acquire_gpu_u32(&args.my_ctrl[7]);
+    if (base_epoch > 0u && last_direct < base_epoch) {
+        if (lane < n_gpus && lane != rank) {
+            st_release_sys_u32(&args.peer_flags[lane][P2P_DIRECT_AG_ACK_BASE + rank], base_epoch);
+        }
+        if (lane < n_gpus && lane != rank) {
+            while (ld_acquire_sys_u32(&args.peer_flags[rank][P2P_DIRECT_AG_ACK_BASE + lane]) < base_epoch) {}
+        }
+        __syncwarp();
+        if (lane == 0) {
+            st_release_gpu_u32(&args.my_ctrl[7], base_epoch);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32, 1) p2p_ce_direct_arrive_kernel(DsP2pKernelArgs args) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const uint32_t epoch = ld_acquire_gpu_u32(&args.my_ctrl[4]) + 1u;
+    if (lane == 0) {
+        __threadfence_system();
+    }
+    __syncwarp();
+    if (lane < n_gpus && lane != rank) {
+        st_release_sys_u32(&args.peer_flags[lane][P2P_DIRECT_AG_FLAG_BASE + rank], epoch);
+    }
+    if (lane < n_gpus && lane != rank) {
+        while (ld_acquire_sys_u32(&args.peer_flags[rank][P2P_DIRECT_AG_FLAG_BASE + lane]) < epoch) {}
+    }
+    __syncwarp();
+}
+
+__global__ void __launch_bounds__(32, 1) p2p_ce_direct_ack_kernel(DsP2pKernelArgs args) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const uint32_t epoch = ld_acquire_gpu_u32(&args.my_ctrl[4]) + 1u;
+    if (lane == 0) {
+        __threadfence_system();
+        const int prev = (rank == 0) ? (n_gpus - 1) : (rank - 1);
+        st_release_sys_u32(&args.peer_flags[prev][DS_MAX_GPUS + 1], epoch);
+    }
+    __syncwarp();
+    if (lane < n_gpus && lane != rank) {
+        st_release_sys_u32(&args.peer_flags[lane][P2P_DIRECT_AG_ACK_BASE + rank], epoch);
+    }
+    if (lane < n_gpus && lane != rank) {
+        while (ld_acquire_sys_u32(&args.peer_flags[rank][P2P_DIRECT_AG_ACK_BASE + lane]) < epoch) {}
+    }
+    __syncwarp();
+    if (lane == 0) {
+        while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS + 1]) < epoch) {}
+        st_release_gpu_u32(&args.my_ctrl[7], epoch);
+        st_release_gpu_u32(&args.my_ctrl[4], epoch);
+    }
+}
+
+static int p2p_allgather_var_bytes_direct_ce(
+    int rank,
+    const uint8_t* local_src,
+    uint8_t* global_dst,
+    const DsP2pVarSlices& sl,
+    cudaStream_t st) {
+    const int n_gpus = g_p2p.n_gpus;
+    const size_t slot_peer_stride = g_p2p.max_bytes_per_peer;
+    DsP2pKernelArgs args = make_p2p_args(rank);
+
+    const size_t my_off_bytes = static_cast<size_t>(sl.offsets[rank]) * 16ULL;
+    const size_t my_bytes = static_cast<size_t>(sl.lens[rank]) * 16ULL;
+    uint8_t* my_dst = global_dst + my_off_bytes;
+    if (my_bytes > 0ULL && local_src != nullptr && local_src != my_dst) {
+        cudaError_t err = cudaMemcpyAsync(my_dst, local_src, my_bytes, cudaMemcpyDeviceToDevice, st);
+        if (err != cudaSuccess) return static_cast<int>(err);
+    }
+
+    // Quiesce any preceding Ring collective before remote DMA writes into recv_buf[peer][0]
+    // (no-op L2 check with zero PCIe traffic when preceded by any Direct collective).
+    p2p_ce_direct_prep_kernel<<<1, 32, 0, st>>>(args);
+
+    const uint8_t* send_src = (local_src != nullptr) ? local_src : my_dst;
+    for (int offset = 1; offset < n_gpus; ++offset) {
+        const int peer = (rank + offset) % n_gpus;
+        if (my_bytes > 0ULL) {
+            cudaError_t err = cudaMemcpyAsync(
+                g_p2p.recv_buf[peer][0] + static_cast<size_t>(rank) * slot_peer_stride,
+                send_src,
+                my_bytes,
+                cudaMemcpyDeviceToDevice,
+                st);
+            if (err != cudaSuccess) return static_cast<int>(err);
+        }
+    }
+
+    p2p_ce_direct_arrive_kernel<<<1, 32, 0, st>>>(args);
+
+    for (int offset = 1; offset < n_gpus; ++offset) {
+        const int peer = (rank + offset) % n_gpus;
+        const size_t peer_off_bytes = static_cast<size_t>(sl.offsets[peer]) * 16ULL;
+        const size_t peer_bytes = static_cast<size_t>(sl.lens[peer]) * 16ULL;
+        if (peer_bytes > 0ULL) {
+            cudaError_t err = cudaMemcpyAsync(
+                global_dst + peer_off_bytes,
+                g_p2p.recv_buf[rank][0] + static_cast<size_t>(peer) * slot_peer_stride,
+                peer_bytes,
+                cudaMemcpyDeviceToDevice,
+                st);
+            if (err != cudaSuccess) return static_cast<int>(err);
+        }
+    }
+
+    p2p_ce_direct_ack_kernel<<<1, 32, 0, st>>>(args);
+    return static_cast<int>(cudaGetLastError());
+}
+
 static int p2p_allgather_var_bytes_ce(
     int rank,
     const uint8_t* local_src,
@@ -4882,12 +5200,26 @@ int ds_p2p_allgather_var_bytes(
     auto st = static_cast<cudaStream_t>(stream);
     const size_t total_bytes = static_cast<size_t>(cur_off) * 16ULL;
     const size_t max_slice_bytes = static_cast<size_t>(max_len) * 16ULL;
-    const size_t recv_slot_cap = static_cast<size_t>(g_p2p.n_gpus) * g_p2p.max_bytes_per_peer;
+    const size_t slot_peer_stride = g_p2p.max_bytes_per_peer;
+    const size_t recv_slot_cap = static_cast<size_t>(g_p2p.n_gpus) * slot_peer_stride;
+    if (use_ce_direct_allgather(total_bytes) && max_slice_bytes <= slot_peer_stride) {
+        return p2p_allgather_var_bytes_direct_ce(rank, local_src, global_dst, sl, st);
+    }
     // Gate CE ring on >= 64 KiB/rank so small B=1..8 DSpark/decode AGs stay on the 1-kernel SM path.
     if (use_ce_allgather_for_bytes(total_bytes) && max_slice_bytes >= 65536ULL && max_slice_bytes <= recv_slot_cap) {
         return p2p_allgather_var_bytes_ce(rank, local_src, global_dst, sl, st);
     }
     DsP2pKernelArgs args = make_p2p_args(rank);
+    if (use_direct_allgather() && total_bytes <= recv_slot_cap) {
+        int max_blks = (max_slice_bytes >= 131072ULL) ? 32 : 16;
+        int blks = max(1, min(max_blks, (max_len + 255) / 256));
+        p2p_allgather_var_direct_bf16_kernel<<<blks, 256, 0, st>>>(
+            reinterpret_cast<const uint16_t*>(local_src),
+            reinterpret_cast<uint16_t*>(global_dst),
+            sl,
+            args);
+        return static_cast<int>(cudaGetLastError());
+    }
     int blks = max(1, min(16, (max_len + 255) / 256));
     p2p_allgather_var_ring_bf16_kernel<<<blks, 256, 0, st>>>(
         reinterpret_cast<const uint16_t*>(local_src),
@@ -4923,21 +5255,38 @@ int ds_p2p_allgather_var_bytes_strided(
     DsP2pVarSlices sl{};
     int max_len = 0;
     int total_len = 0;
+    int max_end_u4 = 0;
     for (int r = 0; r < g_p2p.n_gpus; ++r) {
         sl.offsets[r] = rank_dst_tok_offsets[r] * row_u4;
         sl.lens[r] = rank_token_counts[r] * row_u4;
         total_len += sl.lens[r];
         if (sl.lens[r] > max_len) max_len = sl.lens[r];
+        if (sl.offsets[r] + sl.lens[r] > max_end_u4) max_end_u4 = sl.offsets[r] + sl.lens[r];
     }
     if (total_len <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
     const size_t total_bytes = static_cast<size_t>(total_len) * 16ULL;
     const size_t max_slice_bytes = static_cast<size_t>(max_len) * 16ULL;
-    const size_t recv_slot_cap = static_cast<size_t>(g_p2p.n_gpus) * g_p2p.max_bytes_per_peer;
+    const size_t max_end_bytes = static_cast<size_t>(max_end_u4) * 16ULL;
+    const size_t slot_peer_stride = g_p2p.max_bytes_per_peer;
+    const size_t recv_slot_cap = static_cast<size_t>(g_p2p.n_gpus) * slot_peer_stride;
+    if (use_ce_direct_allgather(total_bytes) && max_slice_bytes <= slot_peer_stride) {
+        return p2p_allgather_var_bytes_direct_ce(rank, local_src, global_dst, sl, st);
+    }
     if (use_ce_allgather_for_bytes(total_bytes) && max_slice_bytes >= 65536ULL && max_slice_bytes <= recv_slot_cap) {
         return p2p_allgather_var_bytes_ce(rank, local_src, global_dst, sl, st);
     }
     DsP2pKernelArgs args = make_p2p_args(rank);
+    if (use_direct_allgather() && max_end_bytes <= recv_slot_cap) {
+        int max_blks = (max_slice_bytes >= 131072ULL) ? 32 : 16;
+        int blks = max(1, min(max_blks, (max_len + 255) / 256));
+        p2p_allgather_var_direct_bf16_kernel<<<blks, 256, 0, st>>>(
+            reinterpret_cast<const uint16_t*>(local_src),
+            reinterpret_cast<uint16_t*>(global_dst),
+            sl,
+            args);
+        return static_cast<int>(cudaGetLastError());
+    }
     // 16 CTAs (8 SMs @ 2 CTAs/SM): saturates 40 GB/s PCIe 5.0 while halving SM footprint vs 32 CTAs!
     int blks = max(1, min(16, (max_len + 255) / 256));
     p2p_allgather_var_ring_bf16_kernel<<<blks, 256, 0, st>>>(
@@ -5665,6 +6014,361 @@ __global__ void __launch_bounds__(256, 2) p2p_reducescatter_var_ring_colslice_q8
 }
 
 // =============================================================================
+// Wave 57A: 1-Hop Hardware DMA Copy-Engine Q8 Reduce-Scatter (`CE-RS`)
+// =============================================================================
+// Offloads PCIe 5.0 P2P transfers to hardware Copy Engines (~50 GB/s full-duplex, 0 SMs, ~5W)
+// using 1-hop staggered permutation DMA over existing `recv_buf[r][0..1]` (zero extra VRAM!).
+// Each 32-element block is packed contiguously as 32B INT8 (data slab) + 2B BF16 scale (scale slab)
+// = 34 B/block (1.0625 B/elem, 1.88x fewer bytes than BF16, 1x quantization vs 3x in 3-hop Ring!).
+static inline bool use_ce_reducescatter(int cur_tok) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("SAGE_CE_RS");
+        if (env && env[0] != '\0') {
+            if (env[0] == '0' || env[0] == 'f' || env[0] == 'F') {
+                cached = 0;
+            } else if (env[0] == '1' || env[0] == 't' || env[0] == 'T') {
+                cached = 1;
+            } else {
+                cached = 2;
+            }
+        } else {
+            cached = 0; // Opt-in: 4-slice W2||RS SM Ring Q8 RS beats CE-RS on 4x RTX PRO 6000 (`=1` or `=auto` to enable)
+        }
+    }
+    if (cached == 0) return false;
+    if (cached == 1) return cur_tok >= 64;
+    return cur_tok >= 512;
+}
+
+static inline size_t p2p_ce_rs_q8_peer_bytes(int n_tok_p, int col_len) {
+    if (n_tok_p <= 0 || col_len <= 0) return 0ULL;
+    const size_t n_blks = static_cast<size_t>(n_tok_p) * static_cast<size_t>(col_len >> 5);
+    const size_t raw_bytes = n_blks * 34ULL; // 32B int8 data slab + 2B BF16 scale slab
+    return (raw_bytes + 15ULL) & ~15ULL;     // 16B aligned for optimal DMA bursts
+}
+
+template <bool ZERO_SRC_F32, bool HAS_WORK>
+__global__ void __launch_bounds__(256, 4) p2p_ce_rs_pack_local_kernel(
+    uint16_t* __restrict__ work_bf16,
+    float* __restrict__ src_f32,
+    uint16_t* __restrict__ local_dst,
+    int hidden_dim,
+    int col_off,
+    int col_len,
+    DsP2pVarSlices tok_sl,
+    DsP2pKernelArgs args) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bid = static_cast<int>(blockIdx.x);
+    const int sw = tid >> 2;      // 0..63 sub-warps per CTA
+    const int slane = tid & 3;    // 0..3 within 4-thread sub-warp (8 elems/thread = 32 elems/block)
+    const int global_sw = bid * 64 + sw;
+    const int stride_sw = static_cast<int>(gridDim.x) * 64;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const size_t row_n8 = static_cast<size_t>(hidden_dim >> 3);
+    const size_t col_off_n8 = static_cast<size_t>(col_off >> 3);
+    const int blks_per_row = col_len >> 5;
+    const int r_step = stride_sw / blks_per_row;
+    const int cb_step = stride_sw - r_step * blks_per_row;
+
+    uint4* work4 = reinterpret_cast<uint4*>(work_bf16);
+    float4* f4 = reinterpret_cast<float4*>(src_f32);
+    const bool has_f32 = (src_f32 != nullptr);
+
+    for (int owner = 0; owner < n_gpus; ++owner) {
+        const int n_tok_p = tok_sl.lens[owner];
+        if (n_tok_p <= 0) continue;
+        const int tok_base_p = tok_sl.offsets[owner];
+        const int n_blks_p = n_tok_p * blks_per_row;
+
+        int r = global_sw / blks_per_row;
+        int cb = global_sw - r * blks_per_row;
+
+        if (owner == rank) {
+            uint4* my_out4 = (local_dst != nullptr)
+                ? reinterpret_cast<uint4*>(local_dst)
+                : work4;
+            const int my_dst_tok_base = (local_dst != nullptr) ? 0 : tok_base_p;
+            if constexpr (HAS_WORK) {
+                if (my_out4 == work4 && !has_f32) {
+                    continue;
+                }
+            }
+            for (int b = global_sw; b < n_blks_p; b += stride_sw) {
+                const size_t src_u4 = static_cast<size_t>(tok_base_p + r) * row_n8
+                    + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
+                const size_t dst_u4 = static_cast<size_t>(my_dst_tok_base + r) * row_n8
+                    + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
+
+                uint4 bv;
+                if constexpr (HAS_WORK) {
+                    bv = work4[src_u4];
+                } else {
+                    bv = make_uint4(0u, 0u, 0u, 0u);
+                }
+                if (has_f32) {
+                    const float4 f0 = f4[src_u4 * 2];
+                    const float4 f1 = f4[src_u4 * 2 + 1];
+                    if constexpr (ZERO_SRC_F32) {
+                        const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        f4[src_u4 * 2] = z4;
+                        f4[src_u4 * 2 + 1] = z4;
+                    }
+                    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+                    float2 c0 = __bfloat1622float2(b2[0]);
+                    float2 c1 = __bfloat1622float2(b2[1]);
+                    float2 c2 = __bfloat1622float2(b2[2]);
+                    float2 c3 = __bfloat1622float2(b2[3]);
+                    __nv_bfloat162 o0 = __floats2bfloat162_rn(c0.x + f0.x, c0.y + f0.y);
+                    __nv_bfloat162 o1 = __floats2bfloat162_rn(c1.x + f0.z, c1.y + f0.w);
+                    __nv_bfloat162 o2 = __floats2bfloat162_rn(c2.x + f1.x, c2.y + f1.y);
+                    __nv_bfloat162 o3 = __floats2bfloat162_rn(c3.x + f1.z, c3.y + f1.w);
+                    my_out4[dst_u4] = make_uint4(
+                        *reinterpret_cast<const uint32_t*>(&o0),
+                        *reinterpret_cast<const uint32_t*>(&o1),
+                        *reinterpret_cast<const uint32_t*>(&o2),
+                        *reinterpret_cast<const uint32_t*>(&o3));
+                } else {
+                    my_out4[dst_u4] = bv;
+                }
+
+                r += r_step;
+                cb += cb_step;
+                if (cb >= blks_per_row) { cb -= blks_per_row; ++r; }
+            }
+        } else {
+            uint8_t* dst_base = args.peer_recv[rank][1]
+                + static_cast<size_t>(owner) * args.peer_stride_bytes;
+            uint2* dst_q2 = reinterpret_cast<uint2*>(dst_base);
+            uint16_t* dst_sc = reinterpret_cast<uint16_t*>(
+                dst_base + static_cast<size_t>(n_blks_p) * 32ULL);
+
+            for (int b = global_sw; b < n_blks_p; b += stride_sw) {
+                const size_t src_u4 = static_cast<size_t>(tok_base_p + r) * row_n8
+                    + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
+
+                float2 c0, c1, c2, c3;
+                if constexpr (HAS_WORK) {
+                    uint4 bv = work4[src_u4];
+                    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+                    c0 = __bfloat1622float2(b2[0]);
+                    c1 = __bfloat1622float2(b2[1]);
+                    c2 = __bfloat1622float2(b2[2]);
+                    c3 = __bfloat1622float2(b2[3]);
+                } else {
+                    c0 = make_float2(0.0f, 0.0f);
+                    c1 = make_float2(0.0f, 0.0f);
+                    c2 = make_float2(0.0f, 0.0f);
+                    c3 = make_float2(0.0f, 0.0f);
+                }
+                if (has_f32) {
+                    const float4 f0 = f4[src_u4 * 2];
+                    const float4 f1 = f4[src_u4 * 2 + 1];
+                    if constexpr (ZERO_SRC_F32) {
+                        const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        f4[src_u4 * 2] = z4;
+                        f4[src_u4 * 2 + 1] = z4;
+                    }
+                    c0.x += f0.x; c0.y += f0.y; c1.x += f0.z; c1.y += f0.w;
+                    c2.x += f1.x; c2.y += f1.y; c3.x += f1.z; c3.y += f1.w;
+                }
+
+                float amax = fmaxf(
+                    fmaxf(fmaxf(fabsf(c0.x), fabsf(c0.y)), fmaxf(fabsf(c1.x), fabsf(c1.y))),
+                    fmaxf(fmaxf(fabsf(c2.x), fabsf(c2.y)), fmaxf(fabsf(c3.x), fabsf(c3.y))));
+                unsigned mask = __activemask();
+                amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2));
+
+                float scale = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+                uint16_t sc_bf = f32_to_bf16(scale);
+                float sc_exact = bf16_to_f32(sc_bf);
+                float inv_s = (sc_exact > 0.0f) ? (1.0f / sc_exact) : 0.0f;
+                uint2 q2;
+                q2.x = pack_i8x4(c0.x, c0.y, c1.x, c1.y, inv_s);
+                q2.y = pack_i8x4(c2.x, c2.y, c3.x, c3.y, inv_s);
+
+                dst_q2[(static_cast<size_t>(b) << 2) + slane] = q2;
+                if (slane == 0) dst_sc[b] = sc_bf;
+
+                r += r_step;
+                cb += cb_step;
+                if (cb >= blks_per_row) { cb -= blks_per_row; ++r; }
+            }
+        }
+    }
+
+    // Quiesce any preceding Ring collective before Step 2 DMA writes into recv_buf[peer][0]
+    // (no-op L2 check with zero PCIe traffic when preceded by any Direct collective).
+    if (bid == 0 && tid < 32) {
+        __syncwarp();
+        const uint32_t base_epoch = ld_acquire_gpu_u32(&args.my_ctrl[4]);
+        const uint32_t last_direct = ld_acquire_gpu_u32(&args.my_ctrl[7]);
+        if (base_epoch > 0u && last_direct < base_epoch) {
+            if (tid < n_gpus && tid != rank) {
+                st_release_sys_u32(&args.peer_flags[tid][P2P_DIRECT_AG_ACK_BASE + rank], base_epoch);
+            }
+            if (tid < n_gpus && tid != rank) {
+                while (ld_acquire_sys_u32(&args.peer_flags[rank][P2P_DIRECT_AG_ACK_BASE + tid]) < base_epoch) {}
+            }
+            __syncwarp();
+            if (tid == 0) {
+                st_release_gpu_u32(&args.my_ctrl[7], base_epoch);
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) p2p_ce_rs_accum_local_kernel(
+    uint16_t* __restrict__ out_bf16,
+    int dst_tok_base,
+    int n_my_toks,
+    int hidden_dim,
+    int col_off,
+    int col_len,
+    DsP2pKernelArgs args) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bid = static_cast<int>(blockIdx.x);
+    const int sw = tid >> 2;
+    const int slane = tid & 3;
+    const int global_sw = bid * 64 + sw;
+    const int stride_sw = static_cast<int>(gridDim.x) * 64;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const size_t row_n8 = static_cast<size_t>(hidden_dim >> 3);
+    const size_t col_off_n8 = static_cast<size_t>(col_off >> 3);
+    const int blks_per_row = col_len >> 5;
+    const int n_blks_my = n_my_toks * blks_per_row;
+    const size_t sc_off_bytes = static_cast<size_t>(n_blks_my) * 32ULL;
+    const int r_step = stride_sw / blks_per_row;
+    const int cb_step = stride_sw - r_step * blks_per_row;
+
+    uint4* out4 = reinterpret_cast<uint4*>(out_bf16);
+    int r = global_sw / blks_per_row;
+    int cb = global_sw - r * blks_per_row;
+
+    for (int b = global_sw; b < n_blks_my; b += stride_sw) {
+        const size_t dst_u4 = static_cast<size_t>(dst_tok_base + r) * row_n8
+            + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
+
+        uint4 lv = out4[dst_u4];
+        const __nv_bfloat162* l2 = reinterpret_cast<const __nv_bfloat162*>(&lv);
+        float2 a0 = __bfloat1622float2(l2[0]);
+        float2 a1 = __bfloat1622float2(l2[1]);
+        float2 a2 = __bfloat1622float2(l2[2]);
+        float2 a3 = __bfloat1622float2(l2[3]);
+
+        const size_t q2_idx = (static_cast<size_t>(b) << 2) + slane;
+        for (int p = 0; p < n_gpus; ++p) {
+            if (p == rank) continue;
+            const uint8_t* peer_base = args.peer_recv[rank][0]
+                + static_cast<size_t>(p) * args.peer_stride_bytes;
+            const uint2 q2 = reinterpret_cast<const uint2*>(peer_base)[q2_idx];
+            const float sc = bf16_to_f32(
+                reinterpret_cast<const uint16_t*>(peer_base + sc_off_bytes)[b]);
+            a0.x += static_cast<float>(static_cast<int8_t>(q2.x & 0xFFu)) * sc;
+            a0.y += static_cast<float>(static_cast<int8_t>((q2.x >> 8) & 0xFFu)) * sc;
+            a1.x += static_cast<float>(static_cast<int8_t>((q2.x >> 16) & 0xFFu)) * sc;
+            a1.y += static_cast<float>(static_cast<int8_t>((q2.x >> 24) & 0xFFu)) * sc;
+            a2.x += static_cast<float>(static_cast<int8_t>(q2.y & 0xFFu)) * sc;
+            a2.y += static_cast<float>(static_cast<int8_t>((q2.y >> 8) & 0xFFu)) * sc;
+            a3.x += static_cast<float>(static_cast<int8_t>((q2.y >> 16) & 0xFFu)) * sc;
+            a3.y += static_cast<float>(static_cast<int8_t>((q2.y >> 24) & 0xFFu)) * sc;
+        }
+
+        __nv_bfloat162 o0 = __floats2bfloat162_rn(a0.x, a0.y);
+        __nv_bfloat162 o1 = __floats2bfloat162_rn(a1.x, a1.y);
+        __nv_bfloat162 o2 = __floats2bfloat162_rn(a2.x, a2.y);
+        __nv_bfloat162 o3 = __floats2bfloat162_rn(a3.x, a3.y);
+        out4[dst_u4] = make_uint4(
+            *reinterpret_cast<const uint32_t*>(&o0),
+            *reinterpret_cast<const uint32_t*>(&o1),
+            *reinterpret_cast<const uint32_t*>(&o2),
+            *reinterpret_cast<const uint32_t*>(&o3));
+
+        r += r_step;
+        cb += cb_step;
+        if (cb >= blks_per_row) { cb -= blks_per_row; ++r; }
+    }
+}
+
+static int p2p_reducescatter_var_colslice_ce_q8(
+    int rank,
+    uint16_t* work_bf16,
+    float* src_f32,
+    uint16_t* local_dst,
+    int hidden_dim,
+    int col_off,
+    int col_len,
+    const DsP2pVarSlices& tok_sl,
+    int max_tok,
+    bool do_zero,
+    cudaStream_t st) {
+    const int n_gpus = g_p2p.n_gpus;
+    if (rank < 0 || rank >= n_gpus) return static_cast<int>(cudaErrorInvalidValue);
+    const size_t slot_peer_stride = g_p2p.max_bytes_per_peer;
+    DsP2pKernelArgs args = make_p2p_args(rank);
+
+    const int blks_per_row = col_len >> 5;
+    const int max_blks_p = max_tok * blks_per_row;
+    const int pack_blks = max(1, min(188, (max_blks_p + 63) / 64));
+    const bool has_work = (work_bf16 != nullptr);
+
+    // Step 1: Local-only BF16+F32 -> Q8 pack into recv_buf[rank][1][owner] (and own slice -> local_dst).
+    if (do_zero) {
+        if (has_work) {
+            p2p_ce_rs_pack_local_kernel<true, true><<<pack_blks, 256, 0, st>>>(
+                work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+        } else {
+            p2p_ce_rs_pack_local_kernel<true, false><<<pack_blks, 256, 0, st>>>(
+                work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+        }
+    } else {
+        if (has_work) {
+            p2p_ce_rs_pack_local_kernel<false, true><<<pack_blks, 256, 0, st>>>(
+                work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+        } else {
+            p2p_ce_rs_pack_local_kernel<false, false><<<pack_blks, 256, 0, st>>>(
+                work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+        }
+    }
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+
+    // Step 2: Staggered 1-hop hardware DMA Copy Engine push to all N-1 peers (0 SMs, CUDA-Graph safe!).
+    for (int offset = 1; offset < n_gpus; ++offset) {
+        const int peer = (rank + offset) % n_gpus;
+        const size_t peer_bytes = p2p_ce_rs_q8_peer_bytes(tok_sl.lens[peer], col_len);
+        if (peer_bytes > 0ULL) {
+            err = cudaMemcpyAsync(
+                g_p2p.recv_buf[peer][0] + static_cast<size_t>(rank) * slot_peer_stride,
+                g_p2p.recv_buf[rank][1] + static_cast<size_t>(peer) * slot_peer_stride,
+                peer_bytes,
+                cudaMemcpyDeviceToDevice,
+                st);
+            if (err != cudaSuccess) return static_cast<int>(err);
+        }
+    }
+
+    // Step 3: 1-warp system-scope arrival barrier across all peers.
+    p2p_ce_direct_arrive_kernel<<<1, 32, 0, st>>>(args);
+
+    // Step 4: Local-only GDDR7 Q8 dequant + FP32 sum into own output slice + tail ACK barrier.
+    const int n_my_toks = tok_sl.lens[rank];
+    if (n_my_toks > 0) {
+        const int n_blks_my = n_my_toks * blks_per_row;
+        const int acc_blks = max(1, min(188, (n_blks_my + 63) / 64));
+        uint16_t* out_bf16 = (local_dst != nullptr) ? local_dst : work_bf16;
+        const int dst_tok_base = (local_dst != nullptr) ? 0 : tok_sl.offsets[rank];
+        p2p_ce_rs_accum_local_kernel<<<acc_blks, 256, 0, st>>>(
+            out_bf16, dst_tok_base, n_my_toks, hidden_dim, col_off, col_len, args);
+    }
+    p2p_ce_direct_ack_kernel<<<1, 32, 0, st>>>(args);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// =============================================================================
 // Wave 37B: Tile-Signaled Single-Batch Overlap Ring Reduce-Scatter (SGLang PR #9660)
 // =============================================================================
 // Runs concurrently with W2 using <= 16 CTAs (<= 8.5% of 188 SMs so W2 always retains >= 172 SMs!).
@@ -6280,6 +6984,12 @@ static inline int p2p_reducescatter_var_colslice_impl(
     const bool do_zero = (zero_src_f32 != 0 && src_f32 != nullptr);
     const bool has_work = (work_bf16 != nullptr);
     if (use_q8_reducescatter() && cur_tok >= 64 && (hidden_dim & 31) == 0 && (col_len & 31) == 0) {
+        const size_t max_peer_q8_bytes = p2p_ce_rs_q8_peer_bytes(max_tok, col_len);
+        if (use_ce_reducescatter(cur_tok) && max_peer_q8_bytes <= g_p2p.max_bytes_per_peer) {
+            return p2p_reducescatter_var_colslice_ce_q8(
+                rank, work_bf16, src_f32, local_dst,
+                hidden_dim, col_off, col_len, tok_sl, max_tok, do_zero, st);
+        }
         int max_blks32 = max_tok * (col_len >> 5);
         int n_pkts = (max_blks32 + Q8_PKT_BLKS - 1) / Q8_PKT_BLKS;
         const bool is_final_exposed = (col_off + col_len == hidden_dim);
@@ -6403,6 +7113,12 @@ static inline int p2p_reducescatter_var_full_impl(
     DsP2pKernelArgs args = make_p2p_args(rank);
     const bool has_work = (work_bf16 != nullptr);
     if (allow_q8 && use_q8_reducescatter() && cur_tok >= 64 && (hidden_dim & 31) == 0) {
+        const size_t max_peer_q8_bytes = p2p_ce_rs_q8_peer_bytes(max_tok, hidden_dim);
+        if (use_ce_reducescatter(cur_tok) && max_peer_q8_bytes <= g_p2p.max_bytes_per_peer) {
+            return p2p_reducescatter_var_colslice_ce_q8(
+                rank, work_bf16, src_f32, local_dst,
+                hidden_dim, 0, hidden_dim, tok_sl, max_tok, do_zero, st);
+        }
         int max_blks32 = max_tok * (hidden_dim >> 5);
         int n_pkts = (max_blks32 + Q8_PKT_BLKS - 1) / Q8_PKT_BLKS;
         int blks = max(1, min(q8_rs_max_blks(cur_tok, false), n_pkts));
@@ -6997,6 +7713,426 @@ __device__ __forceinline__ uint64_t p2p_pack_logit_id(float val, uint32_t id) {
     return (static_cast<uint64_t>(__float_as_uint(val)) << 32) | static_cast<uint64_t>(id);
 }
 
+__device__ __forceinline__ uint32_t p2p_topk_bf16_to_ordered_u16(uint16_t h) {
+    if ((h & 0x7F80u) == 0x7F80u && (h & 0x007Fu) != 0u) {
+        return 0u;
+    }
+    return (h & 0x8000u)
+        ? (static_cast<uint32_t>(~h) & 0xFFFFu)
+        : (static_cast<uint32_t>(h) | 0x8000u);
+}
+
+__device__ __forceinline__ uint64_t p2p_pack_bf16_logit_id(uint16_t h, uint32_t id) {
+    return (static_cast<uint64_t>(h) << 48) | static_cast<uint64_t>(id);
+}
+
+// Wave 56B: Vectorized 2-Pass BF16 1-CTA-per-row 512-thread radix Top-K extractor (12b + 4b).
+// Reads `local_logits_bf16` via coalesced `uint4` (8 BF16/load), uses exact order-preserving
+// 16-bit key isomorphic to `p2p_topk_float_to_ordered_u32(bf16_to_f32(h))` (NaN -> 0, `-0.0` < `+0.0`),
+// breaks cutoff ties deterministically by smallest `local_idx`, and emits identical packed
+// `(f32_bits << 32) | local_idx` uint64_t pairs as `ds_p2p_dspark_markov_extract_topk_f32`!
+__global__ void __launch_bounds__(512, 2) p2p_dspark_markov_extract_topk_bf16_kernel(
+    const uint16_t* __restrict__ local_logits_bf16,
+    uint64_t* __restrict__ out_topk_pairs,
+    int row_stride,
+    int local_vocab,
+    int topk) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const uint16_t* row_ptr = local_logits_bf16 + static_cast<size_t>(row) * row_stride;
+    uint64_t* out_row = out_topk_pairs + static_cast<size_t>(row) * topk;
+
+    if (local_vocab <= topk) {
+        for (int i = tid; i < topk; i += 512) {
+            if (i < local_vocab) {
+                out_row[i] = p2p_pack_bf16_logit_id(__ldg(row_ptr + i), static_cast<uint32_t>(i));
+            } else {
+                out_row[i] = p2p_pack_logit_id(-3.402823466e+38f, DS_INVALID_TOKEN_ID);
+            }
+        }
+        return;
+    }
+
+    __shared__ uint32_t s_hist[4096];
+    __shared__ uint32_t s_cand[4096];
+    __shared__ uint32_t s_hist16[16];
+    __shared__ uint32_t s_warp_tot[16];
+    __shared__ uint32_t s_warp_off[16];
+    __shared__ uint32_t s_pivot_bin;
+    __shared__ uint32_t s_gt_count;
+    __shared__ uint32_t s_eq_count;
+    __shared__ uint32_t s_write_gt;
+    __shared__ uint32_t s_write_eq;
+    __shared__ uint32_t s_cand_cnt;
+
+    const uint32_t k_u32 = static_cast<uint32_t>(topk);
+    const bool aligned8 = ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u);
+    const int n8 = local_vocab >> 3;
+
+    // Pass 1: 12-bit top radix histogram [15:4] (4096 bins) via vectorized uint4 (8 BF16/load).
+    for (int i = tid; i < 4096; i += 512) {
+        s_hist[i] = 0u;
+    }
+    __syncthreads();
+
+    if (aligned8) {
+        const uint4* row4 = reinterpret_cast<const uint4*>(row_ptr);
+        for (int i = tid; i < n8; i += 512) {
+            uint4 v4 = __ldg(row4 + i);
+            uint16_t h[8];
+            h[0] = static_cast<uint16_t>(v4.x & 0xFFFFu);
+            h[1] = static_cast<uint16_t>(v4.x >> 16);
+            h[2] = static_cast<uint16_t>(v4.y & 0xFFFFu);
+            h[3] = static_cast<uint16_t>(v4.y >> 16);
+            h[4] = static_cast<uint16_t>(v4.z & 0xFFFFu);
+            h[5] = static_cast<uint16_t>(v4.z >> 16);
+            h[6] = static_cast<uint16_t>(v4.w & 0xFFFFu);
+            h[7] = static_cast<uint16_t>(v4.w >> 16);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                atomicAdd(&s_hist[p2p_topk_bf16_to_ordered_u16(h[j]) >> 4], 1u);
+            }
+        }
+        for (int v = (n8 << 3) + tid; v < local_vocab; v += 512) {
+            uint32_t key = p2p_topk_bf16_to_ordered_u16(__ldg(row_ptr + v));
+            atomicAdd(&s_hist[key >> 4], 1u);
+        }
+    } else {
+        for (int v = tid; v < local_vocab; v += 512) {
+            uint32_t key = p2p_topk_bf16_to_ordered_u16(__ldg(row_ptr + v));
+            atomicAdd(&s_hist[key >> 4], 1u);
+        }
+    }
+    __syncthreads();
+
+    // Descending prefix sum over 4096 bins (8 bins/thread).
+    uint32_t local_sum = 0u;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        local_sum += s_hist[4095 - (tid * 8 + j)];
+    }
+    uint32_t warp_incl = p2p_warp_scan_incl_u32(local_sum, lane);
+    if (lane == 31) s_warp_tot[warp] = warp_incl;
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t wt = (lane < 16) ? s_warp_tot[lane] : 0u;
+        uint32_t wi = p2p_warp_scan_incl_u32(wt, lane);
+        if (lane < 16) s_warp_off[lane] = wi - wt;
+    }
+    __syncthreads();
+    uint32_t prefix = s_warp_off[warp] + (warp_incl - local_sum);
+    if (prefix < k_u32 && prefix + local_sum >= k_u32) {
+        uint32_t running = prefix;
+        for (int j = 0; j < 8; ++j) {
+            uint32_t bin = static_cast<uint32_t>(4095 - (tid * 8 + j));
+            uint32_t cnt = s_hist[bin];
+            if (running + cnt >= k_u32) {
+                s_pivot_bin = bin;
+                s_gt_count = running;
+                s_eq_count = cnt;
+                break;
+            }
+            running += cnt;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t b0 = s_pivot_bin;
+    const uint32_t gt0 = s_gt_count;
+    const uint32_t eq0 = s_eq_count;
+
+    // Fast exit: top 12 bits already partition exact top-K -> emit in Pass 2!
+    if (gt0 + eq0 == k_u32) {
+        if (tid == 0) s_write_gt = 0u;
+        __syncthreads();
+        if (aligned8) {
+            const uint4* row4 = reinterpret_cast<const uint4*>(row_ptr);
+            for (int i = tid; i < n8; i += 512) {
+                uint4 v4 = __ldg(row4 + i);
+                uint16_t h[8];
+                h[0] = static_cast<uint16_t>(v4.x & 0xFFFFu);
+                h[1] = static_cast<uint16_t>(v4.x >> 16);
+                h[2] = static_cast<uint16_t>(v4.y & 0xFFFFu);
+                h[3] = static_cast<uint16_t>(v4.y >> 16);
+                h[4] = static_cast<uint16_t>(v4.z & 0xFFFFu);
+                h[5] = static_cast<uint16_t>(v4.z >> 16);
+                h[6] = static_cast<uint16_t>(v4.w & 0xFFFFu);
+                h[7] = static_cast<uint16_t>(v4.w >> 16);
+                int base_v = i << 3;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if ((p2p_topk_bf16_to_ordered_u16(h[j]) >> 4) >= b0) {
+                        uint32_t slot = atomicAdd(&s_write_gt, 1u);
+                        if (slot < k_u32) out_row[slot] = p2p_pack_bf16_logit_id(h[j], static_cast<uint32_t>(base_v + j));
+                    }
+                }
+            }
+            for (int v = (n8 << 3) + tid; v < local_vocab; v += 512) {
+                uint16_t h = __ldg(row_ptr + v);
+                if ((p2p_topk_bf16_to_ordered_u16(h) >> 4) >= b0) {
+                    uint32_t slot = atomicAdd(&s_write_gt, 1u);
+                    if (slot < k_u32) out_row[slot] = p2p_pack_bf16_logit_id(h, static_cast<uint32_t>(v));
+                }
+            }
+        } else {
+            for (int v = tid; v < local_vocab; v += 512) {
+                uint16_t h = __ldg(row_ptr + v);
+                if ((p2p_topk_bf16_to_ordered_u16(h) >> 4) >= b0) {
+                    uint32_t slot = atomicAdd(&s_write_gt, 1u);
+                    if (slot < k_u32) out_row[slot] = p2p_pack_bf16_logit_id(h, static_cast<uint32_t>(v));
+                }
+            }
+        }
+        return;
+    }
+
+    // Pass 2: emit `(key >> 4) > b0` into `out_row[0..gt0)`, build 16-bin low-nibble histogram
+    // for `(key >> 4) == b0`, and (when `eq0 <= 4096`) stash `(lo4 << 28) | v` in SMEM so we
+    // finish with ZERO Pass-3 global reads!
+    if (tid < 16) s_hist16[tid] = 0u;
+    if (tid == 0) {
+        s_write_gt = 0u;
+        s_cand_cnt = 0u;
+    }
+    __syncthreads();
+
+    const bool use_smem_cand = (eq0 <= 4096u) && (local_vocab < (1 << 28));
+    auto process_elem_p2 = [&](uint16_t h, int v) {
+        uint32_t key = p2p_topk_bf16_to_ordered_u16(h);
+        uint32_t top12 = key >> 4;
+        if (top12 > b0) {
+            uint32_t slot = atomicAdd(&s_write_gt, 1u);
+            if (slot < gt0) out_row[slot] = p2p_pack_bf16_logit_id(h, static_cast<uint32_t>(v));
+        } else if (top12 == b0) {
+            uint32_t lo4 = key & 0xFu;
+            atomicAdd(&s_hist16[lo4], 1u);
+            if (use_smem_cand) {
+                uint32_t cs = atomicAdd(&s_cand_cnt, 1u);
+                if (cs < 4096u) {
+                    s_cand[cs] = (lo4 << 28) | static_cast<uint32_t>(v);
+                }
+            }
+        }
+    };
+
+    if (aligned8) {
+        const uint4* row4 = reinterpret_cast<const uint4*>(row_ptr);
+        for (int i = tid; i < n8; i += 512) {
+            uint4 v4 = __ldg(row4 + i);
+            uint16_t h[8];
+            h[0] = static_cast<uint16_t>(v4.x & 0xFFFFu);
+            h[1] = static_cast<uint16_t>(v4.x >> 16);
+            h[2] = static_cast<uint16_t>(v4.y & 0xFFFFu);
+            h[3] = static_cast<uint16_t>(v4.y >> 16);
+            h[4] = static_cast<uint16_t>(v4.z & 0xFFFFu);
+            h[5] = static_cast<uint16_t>(v4.z >> 16);
+            h[6] = static_cast<uint16_t>(v4.w & 0xFFFFu);
+            h[7] = static_cast<uint16_t>(v4.w >> 16);
+            int base_v = i << 3;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                process_elem_p2(h[j], base_v + j);
+            }
+        }
+        for (int v = (n8 << 3) + tid; v < local_vocab; v += 512) {
+            process_elem_p2(__ldg(row_ptr + v), v);
+        }
+    } else {
+        for (int v = tid; v < local_vocab; v += 512) {
+            process_elem_p2(__ldg(row_ptr + v), v);
+        }
+    }
+    __syncthreads();
+
+    // 16-bin descending scan over s_hist16[15..0] to find exact 4-bit cutoff `b1`.
+    const uint32_t rem1 = k_u32 - gt0;
+    if (tid == 0) {
+        uint32_t running = 0u;
+        for (int bin = 15; bin >= 0; --bin) {
+            uint32_t cnt = s_hist16[bin];
+            if (running + cnt >= rem1) {
+                s_pivot_bin = static_cast<uint32_t>(bin);
+                s_gt_count = gt0 + running;
+                s_eq_count = cnt;
+                break;
+            }
+            running += cnt;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t b1 = s_pivot_bin;
+    const uint32_t gt1 = s_gt_count;
+    const uint32_t eq1 = s_eq_count;
+    const uint32_t rem = k_u32 - gt1;
+
+    if (use_smem_cand) {
+        const uint32_t eq0_n = min(s_cand_cnt, 4096u);
+        if (gt1 + eq1 == k_u32) {
+            if (tid == 0) s_write_gt = gt0;
+            __syncthreads();
+            for (uint32_t i = static_cast<uint32_t>(tid); i < eq0_n; i += 512u) {
+                uint32_t c = s_cand[i];
+                if ((c >> 28) >= b1) {
+                    uint32_t v = c & 0x0FFFFFFFu;
+                    uint32_t slot = atomicAdd(&s_write_gt, 1u);
+                    if (slot < k_u32) {
+                        out_row[slot] = p2p_pack_bf16_logit_id(__ldg(row_ptr + v), v);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Exact SMEM-only smallest-`local_idx` tie-breaking: 4-pass 7-bit ascending radix select
+        // over unique indices `v < 2^28` with `lo4 == b1` to find the `rem`-th smallest `v`!
+        uint32_t vprefix = 0u;
+        uint32_t vmask = 0u;
+        uint32_t v_rem = rem;
+        for (int pass = 0; pass < 4; ++pass) {
+            const int sh = 21 - pass * 7;
+            if (tid < 128) s_hist[tid] = 0u;
+            __syncthreads();
+            for (uint32_t i = static_cast<uint32_t>(tid); i < eq0_n; i += 512u) {
+                uint32_t c = s_cand[i];
+                if ((c >> 28) == b1) {
+                    uint32_t v = c & 0x0FFFFFFFu;
+                    if ((v & vmask) == vprefix) {
+                        atomicAdd(&s_hist[(v >> sh) & 0x7Fu], 1u);
+                    }
+                }
+            }
+            __syncthreads();
+            uint32_t cnt = (tid < 128) ? s_hist[tid] : 0u;
+            uint32_t wi = p2p_warp_scan_incl_u32(cnt, lane);
+            if (warp < 4 && lane == 31) s_warp_tot[warp] = wi;
+            __syncthreads();
+            if (warp == 0) {
+                uint32_t wt = (lane < 4) ? s_warp_tot[lane] : 0u;
+                uint32_t wscan = p2p_warp_scan_incl_u32(wt, lane);
+                if (lane < 4) s_warp_off[lane] = wscan - wt;
+            }
+            __syncthreads();
+            if (tid < 128) {
+                uint32_t exc = s_warp_off[warp] + (wi - cnt);
+                if (exc < v_rem && exc + cnt >= v_rem) {
+                    s_pivot_bin = static_cast<uint32_t>(tid);
+                    s_gt_count = exc;
+                }
+            }
+            __syncthreads();
+            vprefix |= (s_pivot_bin << sh);
+            vmask |= (0x7Fu << sh);
+            v_rem -= s_gt_count;
+        }
+
+        if (tid == 0) {
+            s_write_gt = gt0;
+            s_write_eq = gt1;
+        }
+        __syncthreads();
+        for (uint32_t i = static_cast<uint32_t>(tid); i < eq0_n; i += 512u) {
+            uint32_t c = s_cand[i];
+            uint32_t lo4 = c >> 28;
+            uint32_t v = c & 0x0FFFFFFFu;
+            if (lo4 > b1) {
+                uint32_t slot = atomicAdd(&s_write_gt, 1u);
+                if (slot < gt1) {
+                    out_row[slot] = p2p_pack_bf16_logit_id(__ldg(row_ptr + v), v);
+                }
+            } else if (lo4 == b1 && v <= vprefix) {
+                uint32_t slot = atomicAdd(&s_write_eq, 1u);
+                if (slot < k_u32) {
+                    out_row[slot] = p2p_pack_bf16_logit_id(__ldg(row_ptr + v), v);
+                }
+            }
+        }
+        return;
+    }
+
+    // Degenerate fallback (`eq0 > 4096`): deterministic ascending tile scan taking all `lo4 > b1`
+    // and the exact `rem` smallest-`local_idx` elements with `lo4 == b1`.
+    if (tid == 0) s_write_gt = gt0;
+    __syncthreads();
+
+    uint32_t eq_emitted = 0u;
+    for (int base = 0; base < local_vocab; base += 4096) {
+        const int v0 = base + tid * 8;
+        uint16_t h[8];
+        uint32_t eq_mask = 0u;
+        if (aligned8 && v0 + 8 <= local_vocab) {
+            uint4 v4 = __ldg(reinterpret_cast<const uint4*>(row_ptr + v0));
+            h[0] = static_cast<uint16_t>(v4.x & 0xFFFFu);
+            h[1] = static_cast<uint16_t>(v4.x >> 16);
+            h[2] = static_cast<uint16_t>(v4.y & 0xFFFFu);
+            h[3] = static_cast<uint16_t>(v4.y >> 16);
+            h[4] = static_cast<uint16_t>(v4.z & 0xFFFFu);
+            h[5] = static_cast<uint16_t>(v4.z >> 16);
+            h[6] = static_cast<uint16_t>(v4.w & 0xFFFFu);
+            h[7] = static_cast<uint16_t>(v4.w >> 16);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                uint32_t key = p2p_topk_bf16_to_ordered_u16(h[j]);
+                if ((key >> 4) == b0) {
+                    uint32_t lo4 = key & 0xFu;
+                    if (lo4 > b1) {
+                        uint32_t slot = atomicAdd(&s_write_gt, 1u);
+                        if (slot < gt1) out_row[slot] = p2p_pack_bf16_logit_id(h[j], static_cast<uint32_t>(v0 + j));
+                    } else if (lo4 == b1) {
+                        eq_mask |= (1u << j);
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int v = v0 + j;
+                if (v < local_vocab) {
+                    h[j] = __ldg(row_ptr + v);
+                    uint32_t key = p2p_topk_bf16_to_ordered_u16(h[j]);
+                    if ((key >> 4) == b0) {
+                        uint32_t lo4 = key & 0xFu;
+                        if (lo4 > b1) {
+                            uint32_t slot = atomicAdd(&s_write_gt, 1u);
+                            if (slot < gt1) out_row[slot] = p2p_pack_bf16_logit_id(h[j], static_cast<uint32_t>(v));
+                        } else if (lo4 == b1) {
+                            eq_mask |= (1u << j);
+                        }
+                    }
+                }
+            }
+        }
+        uint32_t my_eq = static_cast<uint32_t>(__popc(eq_mask));
+        uint32_t wi = p2p_warp_scan_incl_u32(my_eq, lane);
+        if (lane == 31) s_warp_tot[warp] = wi;
+        __syncthreads();
+        if (warp == 0) {
+            uint32_t wt = (lane < 16) ? s_warp_tot[lane] : 0u;
+            uint32_t wscan = p2p_warp_scan_incl_u32(wt, lane);
+            if (lane < 16) s_warp_off[lane] = wscan - wt;
+            if (lane == 15) s_eq_count = wscan;
+        }
+        __syncthreads();
+        uint32_t eq_before = eq_emitted + s_warp_off[warp] + (wi - my_eq);
+        if (eq_mask != 0u && eq_before < rem) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if ((eq_mask & (1u << j)) != 0u) {
+                    if (eq_before < rem) {
+                        out_row[gt1 + eq_before] = p2p_pack_bf16_logit_id(h[j], static_cast<uint32_t>(v0 + j));
+                    }
+                    ++eq_before;
+                }
+            }
+        }
+        eq_emitted += s_eq_count;
+        __syncthreads();
+    }
+}
+
 // Exact 1-CTA-per-row 512-thread radix Top-K extractor (12b + 10b + 10b, 16 KiB SMEM, 0 scratch).
 // Extracts the exact top-`topk` `(logit, local_v)` packed uint64_t pairs per row from
 // `local_logits[n_rows, row_stride]` into `out_topk_pairs[n_rows, topk]` (~10-12 us for 5 x 38k!).
@@ -7436,6 +8572,25 @@ int ds_p2p_dspark_markov_extract_topk_f32(
     return static_cast<int>(cudaGetLastError());
 }
 
+int ds_p2p_dspark_markov_extract_topk_bf16(
+    const uint16_t* local_logits_bf16,
+    uint64_t* out_topk_pairs,
+    int n_rows,
+    int row_stride,
+    int local_vocab,
+    int topk,
+    ds_stream_t stream) {
+    if (n_rows <= 0) return 0;
+    if (local_logits_bf16 == nullptr || out_topk_pairs == nullptr ||
+        local_vocab <= 0 || row_stride < local_vocab || topk <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    p2p_dspark_markov_extract_topk_bf16_kernel<<<n_rows, 512, 0, st>>>(
+        local_logits_bf16, out_topk_pairs, row_stride, local_vocab, topk);
+    return static_cast<int>(cudaGetLastError());
+}
+
 int ds_p2p_dspark_markov_step_topk_argmax_f32(
     int rank,
     const uint64_t* topk_pairs,
@@ -7653,7 +8808,9 @@ __global__ void p2p_prog_lm_head_local_floor_kernel(
     __shared__ float s_lb[8];
     __shared__ uint32_t s_fin[8];
 
-    for (int rm = 0; rm < m; ++rm) {
+    const int rm_start = static_cast<int>(blockIdx.y) * 16;
+    const int rm_end = min(m, rm_start + 16);
+    for (int rm = rm_start; rm < rm_end; ++rm) {
         float2 xm = ws_x_meta[rm];
         float inv_t = (inv_temps != nullptr) ? inv_temps[rm] : 0.0f;
         uint64_t seed = (rng_seeds != nullptr) ? rng_seeds[rm] : 0ULL;
@@ -7768,7 +8925,9 @@ __global__ void p2p_prog_lm_head_filter_kernel(
     float2 meta = __ldg(w_row_meta + v);
     uint32_t global_v = static_cast<uint32_t>(vocab_off + v);
 
-    for (int rm = 0; rm < m; ++rm) {
+    const int rm_start = static_cast<int>(blockIdx.y) * 16;
+    const int rm_end = min(m, rm_start + 16);
+    for (int rm = rm_start; rm < rm_end; ++rm) {
         float2 xm = ws_x_meta[rm];
         float inv_t = (inv_temps != nullptr) ? inv_temps[rm] : 0.0f;
         uint64_t seed = (rng_seeds != nullptr) ? rng_seeds[rm] : 0ULL;
@@ -7979,7 +9138,7 @@ int ds_p2p_progressive_lm_head_select_mxfp8_bf16(
     ds_stream_t stream) {
     (void)ws_x_mxfp8;
     (void)ws_x_sf;
-    if (m <= 0 || m > 16 || local_vocab <= 0 || hidden <= 0 || max_cands <= 0 || (hidden & 31) != 0 ||
+    if (m <= 0 || m > 512 || local_vocab <= 0 || hidden <= 0 || max_cands <= 0 || (hidden & 31) != 0 ||
         (g_p2p.n_gpus > 1 && (my_rank < 0 || my_rank >= g_p2p.n_gpus))) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
@@ -7987,6 +9146,7 @@ int ds_p2p_progressive_lm_head_select_mxfp8_bf16(
     const int k_blks = hidden >> 5;
     const int pad_k = ((k_blks + 3) / 4) * 4;
     const int fx = (local_vocab + 255) / 256;
+    const dim3 fgrid(fx, (m + 15) / 16);
 
     uint8_t* act_fp8 = nullptr;
     uint8_t* act_sf = nullptr;
@@ -7999,13 +9159,13 @@ int ds_p2p_progressive_lm_head_select_mxfp8_bf16(
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return static_cast<int>(err);
 
-    // Step 1b: SM120 MXFP8 small-M coarse GEMM (`sm120_mxfp8_smallm_swizzled_sk_kernel<4,1,4>`) -> ws_coarse_bf16
+    // Step 1b: SM120 MXFP8 coarse GEMM (small-M kernel for m<=32, cuBLASLt MXFP8 for m=33..512) -> ws_coarse_bf16
     int lt_err = ds_cublaslt_mxfp8_gemm_bf16_prequant(
         w_mxfp8_shard, w_sf_shard, ws_coarse_bf16, m, local_vocab, hidden, stream);
     if (lt_err != 0) return lt_err;
 
     // Step 2: Local certified lower-bound floor -> 1-hop BAR1 P2P allreduce_max across ranks (4 B/row)
-    p2p_prog_lm_head_local_floor_kernel<<<fx, 256, 0, st>>>(
+    p2p_prog_lm_head_local_floor_kernel<<<fgrid, 256, 0, st>>>(
         ws_coarse_bf16, reinterpret_cast<const float2*>(w_row_meta_shard),
         reinterpret_cast<const float2*>(ws_x_meta), inv_temps, rng_seeds,
         ws_floor_key, m, vocab_off, local_vocab);
@@ -8023,7 +9183,7 @@ int ds_p2p_progressive_lm_head_select_mxfp8_bf16(
     }
 
     // Step 3: Filter local_vocab rows against global floor -> ws_cand_ids, ws_cand_count
-    p2p_prog_lm_head_filter_kernel<<<fx, 256, 0, st>>>(
+    p2p_prog_lm_head_filter_kernel<<<fgrid, 256, 0, st>>>(
         ws_coarse_bf16, reinterpret_cast<const float2*>(w_row_meta_shard),
         reinterpret_cast<const float2*>(ws_x_meta), inv_temps, rng_seeds,
         ws_floor_key, ws_cand_ids, ws_cand_count, m, vocab_off, local_vocab, max_cands);

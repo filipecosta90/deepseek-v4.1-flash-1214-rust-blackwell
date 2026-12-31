@@ -483,9 +483,10 @@ const PREFILL_HBM_RESERVE_BYTES: usize = 384 * 1024 * 1024;
 pub const MAX_PREFILL_GROUP: usize = 4;
 /// Minimum `HBM3e` headroom strictly preserved after allocating `PrefillGroupSlot`s.
 pub const PREFILL_GROUP_HBM_RESERVE_BYTES: usize = 2 * 1024 * 1024 * 1024;
-/// Maximum decode batch size eligible for the certified-exact Blackwell MXFP8 progressive `lm_head`
-/// (matched GB300 benchmarks win across `M = 1..=16`: `1.13x..1.31x` vs `ds_cublaslt_bf16_gemm_f32`).
-pub const PROGRESSIVE_LM_HEAD_MAX_M: usize = 16;
+/// Maximum decode/draft batch size eligible for the Blackwell MXFP8 progressive `lm_head`
+/// (`1024` rows covers `204`-stream `block=5` draft chunks (`1020` rows) AND `256`-stream `K=3`
+/// verify recompute chunks (`768` rows) so both hit 2x-faster MXFP8 `lm_head`).
+pub const PROGRESSIVE_LM_HEAD_MAX_M: usize = 1024;
 /// Maximum candidate survivors per row before Pass 3 automatically falls back to exact full-vocab BF16.
 pub const PROGRESSIVE_LM_HEAD_MAX_CANDS: usize = 1_024;
 /// Minimum `HBM3e` headroom strictly preserved after allocating `ProgressiveLmHeadMxfp8` (legacy single-GPU helper).
@@ -3123,8 +3124,18 @@ pub const DSPARK_MAX_BATCH_TOKENS: usize =
     DSPARK_MAX_BATCH_STREAMS * crate::dspark_control::DSPARK_MAX_K;
 /// Maximum concurrent streams for legacy full-vocab stochastic (`temp > 0`) `draft_logits_batch` staging (`8 * 11 = 88`).
 pub const DSPARK_MAX_PROB_BATCH_STREAMS: usize = 8;
-/// Maximum concurrent streams for zero-gather DP-Attention sharded stochastic batched `DSpark` (`256 * 7 = 1792`).
-pub const DSPARK_MAX_DP_PROB_BATCH_STREAMS: usize = 256;
+/// Maximum concurrent streams for zero-gather DP-Attention sharded stochastic batched `DSpark` (`1024 * 7 = 7168`).
+pub const DSPARK_MAX_DP_PROB_BATCH_STREAMS: usize = 1024;
+/// Reusable chunk width for per-rank vocab-sharded F32 draft logits (`128 * 7 * 32,384 * 4 B = 110.7 MiB/GPU`).
+/// Batches with `nb <= 128` (single chunk) read `dp_prob_draft_local_logits` directly with zero recompute;
+/// high-concurrency batches (`nb = 129..=1024`) persist compact BF16 hidden states (`dp_prob_draft_h_final`,
+/// `70.0 MiB/GPU` at `1024`) and recompute draft logits per chunk into this `896`-row scratch
+/// (`256` streams/chunk at `K = 3` -> `4` chunks at `C = 1024`, down from `16`!).
+pub const DSPARK_DP_PROB_LOGITS_CHUNK_STREAMS: usize = 128;
+/// Maximum streams per sharded DP draft or verify-recompute chunk (`256`, covering `204`-stream
+/// `block = 5` drafts in `dp.local_logits` and `256`-stream `K = 3` verify recompute chunks;
+/// strictly `<= P2P_VERIFY_CHUNK_MAX = 512` in `ds_p2p.cu`).
+pub const DSPARK_DP_CHUNK_MAX_STREAMS: usize = 256;
 /// Maximum per-rank local draft tokens in `DsparkBatchScratch` under `DP=N` (`64 * 7 = 448` -> ~102 MiB).
 /// `C = 1` single-stream `K <= 11` uses at most `11 <= 448` tokens, while `C >= 2` batched DP stays `<= 7`.
 pub const DSPARK_MAX_LOCAL_BATCH_TOKENS: usize = 64 * crate::dspark_control::DSPARK_MAX_DP_BATCH_K;
@@ -3250,7 +3261,7 @@ pub struct DsparkState {
     pub dspark_lm_head_sf: Option<DeviceBuf<u8>>,
     /// Workspace `[DSPARK_MAX_BATCH_TOKENS, DSPARK_MARKOV_TOPK]` (`u64`) for Wave 32C Top-256 fused Markov extraction.
     pub dspark_markov_topk_pairs: Option<DeviceBuf<u64>>,
-    /// `[64, 256]` `BF16` (32 KiB) gathered Markov embeddings for Tensor-Core Markov head (`cur_s >= 8`).
+    /// `[256, 256]` `BF16` (128 KiB) gathered Markov embeddings for Tensor-Core Markov head (`cur_s <= 256`).
     pub markov_emb_tmp: DeviceBuf<u16>,
     /// Optional `mtp.2.confidence_head.proj.weight` (`[5376]` `BF16`) for varlen verification.
     pub confidence_weight: Option<DeviceBuf<u16>>,
@@ -3328,10 +3339,14 @@ pub struct DsparkState {
     pub d_reject_tokens: UvaPinnedBuf<u32>,
     /// `[8]`
     pub d_reject_count: UvaPinnedBuf<u32>,
-    /// Wave 34.5: Maximum concurrent streams allocated for zero-gather DP-Attention sharded stochastic DSpark-5 (`0`, `64`, `128`, or `256`).
+    /// Wave 34.5/56A: Maximum concurrent streams allocated for zero-gather DP-Attention sharded stochastic `DSpark` (`0`, `64`, `128`, `256`, `512`, or `1024`).
     pub dp_prob_max_streams: usize,
-    /// Wave 34.5/36B: Per-rank vocab-sharded Markov-augmented draft logits `[dp_prob_max_streams * DSPARK_MAX_K, head_local_vocab]` (`f32`).
+    /// Wave 34.5/36B/56A/57B: Per-rank vocab-sharded Markov-augmented draft logits scratch
+    /// `[min(dp_prob_max_streams, DSPARK_DP_PROB_LOGITS_CHUNK_STREAMS) * DSPARK_MAX_DP_BATCH_K, head_local_vocab]` (`f32`, `110.5 MiB/GPU` at `128`).
     pub dp_prob_draft_local_logits: Option<DeviceBuf<f32>>,
+    /// Wave 56A/57B: Compact BF16 final-norm draft hidden states `[dp_prob_max_streams * DSPARK_MAX_DP_BATCH_K, 5120]`
+    /// (`70.0 MiB/GPU` at `1024`), used for on-demand draft-logit recompute during verify when `nb > 128`.
+    pub dp_prob_draft_h_final: Option<DeviceBuf<u16>>,
     /// Wave 34.5: Per-stream temperatures `[DSPARK_MAX_DP_PROB_BATCH_STREAMS]` (host UVA, 0 VRAM).
     pub d_dp_prob_temps: UvaPinnedBuf<f32>,
     /// Wave 36B: Per-stream nucleus `top_p` cutoffs `[DSPARK_MAX_DP_PROB_BATCH_STREAMS]` (host UVA, 0 VRAM).
@@ -3348,23 +3363,32 @@ pub struct DsparkState {
     pub d_dp_prob_verify_q_probs: UvaPinnedBuf<f32>,
     /// Wave 36B: Stream-major `[n_streams, k_steps, 3]` exact `(q_max, q_tau, q_z_nuc)` for sharded top-p reject-verify (host UVA, 0 VRAM).
     pub d_dp_prob_verify_q_meta: UvaPinnedBuf<f32>,
+    /// Wave 56A/57B: Stream-major `[DSPARK_DP_CHUNK_MAX_STREAMS, DSPARK_MAX_K]` exact Markov `prev_tok` IDs
+    /// staged for on-demand draft-logit recompute in `run_dp_sharded_reject_verify_chunk` (host UVA, 0 VRAM).
+    pub d_dp_prob_verify_prev_toks: UvaPinnedBuf<u32>,
     /// Wave 34.5/40A: Stream-major `[n_streams, MAX_CHAINED_VERIFY_K + 1]` verified output tokens written on Rank 0 (host UVA, 0 VRAM).
     pub d_dp_prob_out_toks: UvaPinnedBuf<u32>,
     /// Wave 34.5: Per-stream verified token counts `[n_streams]` written on Rank 0 (host UVA, 0 VRAM).
     pub d_dp_prob_out_counts: UvaPinnedBuf<u32>,
     /// Wave 40A: Per-stream `DSpark` draft-depth limits `[DSPARK_MAX_DP_PROB_BATCH_STREAMS]` for chained verify (host UVA, 0 VRAM).
     pub(crate) d_dp_prob_dspark_k_limits: UvaPinnedBuf<u32>,
-    /// Wave 34.5: Rank-0 map `orig_stream_idx -> draft_slot` inside `dp_prob_draft_local_logits` from the most recent sharded stochastic draft.
+    /// Wave 34.5: Rank-0 map `orig_stream_idx -> draft_slot` inside `dp_prob_draft_h_final` / `dp_prob_draft_local_logits` from the most recent sharded stochastic draft.
     pub dp_prob_last_draft_slots: Vec<usize>,
     /// Wave 34.5/36C: Rank-0 exact `q(d_j)` probabilities `[orig_stream_idx][0..DSPARK_MAX_K]` from the most recent sharded stochastic draft.
     pub dp_prob_last_q_probs: Vec<[f32; crate::dspark_control::DSPARK_MAX_K]>,
     /// Wave 36B: Rank-0 exact `(q_max, q_tau, q_z_nuc)` per-step metadata `[orig_stream_idx][0..DSPARK_MAX_K]` when `dp_prob_last_has_top_p`.
     pub dp_prob_last_q_meta: Vec<[[f32; 3]; crate::dspark_control::DSPARK_MAX_K]>,
-    /// Wave 36C: Draft block stride (`5` or `7`) used in `dp_prob_draft_local_logits` on the most recent sharded draft.
+    /// Wave 56A: Rank-0 exact Markov `prev_tok` table `[draft_slot * dp_prob_last_block + step]` from the most recent sharded stochastic draft.
+    pub dp_prob_draft_prev_toks: Vec<u32>,
+    /// Wave 36C: Draft block stride (`5` or `7`) used in `dp_prob_draft_h_final` / `dp_prob_draft_local_logits` on the most recent sharded draft.
     pub dp_prob_last_block: usize,
     /// Wave 36B: True iff the most recent sharded stochastic draft included any `top_p < 0.9999` stream.
     pub dp_prob_last_has_top_p: bool,
-    /// Wave 34.5: True iff `dp_prob_draft_local_logits` holds live Markov-augmented logits for the current decode batch.
+    /// Wave 56A/57B: True iff `dp_prob_draft_local_logits` holds ALL drafted streams' live Markov-augmented logits
+    /// directly (`nb <= DSPARK_DP_PROB_LOGITS_CHUNK_STREAMS` in a single chunk at `draft_stream_off == 0`),
+    /// enabling the zero-copy, zero-recompute verify fast path for `C = 1..=128`.
+    pub dp_prob_logits_direct_valid: bool,
+    /// Wave 34.5: True iff the most recent sharded stochastic draft state is live for the current decode batch.
     pub dp_prob_last_valid: bool,
     /// Single-stream greedy draft graphs keyed by `draft_k` (`5` or `7`).
     pub draft_graphs: HashMap<usize, CudaGraphExec>,
@@ -4959,7 +4983,7 @@ impl DsparkState {
                 None,
             )
         };
-        let markov_emb_tmp_init = vec![0u16; 64 * ds41::DSPARK_MARKOV_RANK];
+        let markov_emb_tmp_init = vec![0u16; DSPARK_DP_CHUNK_MAX_STREAMS * ds41::DSPARK_MARKOV_RANK];
         let markov_emb_tmp = DeviceBuf::from_slice(&markov_emb_tmp_init, stream)?;
         let confidence_weight = if store.tensor_bytes("mtp.2.confidence_head.proj.weight").is_ok() {
             Some(load_u16_hbm(store, "mtp.2.confidence_head.proj.weight", stream)?)
@@ -5250,6 +5274,7 @@ impl DsparkState {
             d_reject_count: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS)?,
             dp_prob_max_streams: 0,
             dp_prob_draft_local_logits: None,
+            dp_prob_draft_h_final: None,
             d_dp_prob_temps: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS)?,
             d_dp_prob_top_ps: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS)?,
             d_dp_prob_seeds: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k)?,
@@ -5266,6 +5291,9 @@ impl DsparkState {
             d_dp_prob_verify_q_meta: UvaPinnedBuf::alloc(
                 DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k * 3,
             )?,
+            d_dp_prob_verify_prev_toks: UvaPinnedBuf::alloc(
+                DSPARK_DP_CHUNK_MAX_STREAMS * max_k,
+            )?,
             d_dp_prob_out_toks: UvaPinnedBuf::alloc(
                 DSPARK_MAX_DP_PROB_BATCH_STREAMS * (max_chained_k + 1),
             )?,
@@ -5274,8 +5302,10 @@ impl DsparkState {
             dp_prob_last_draft_slots: Vec::new(),
             dp_prob_last_q_probs: Vec::new(),
             dp_prob_last_q_meta: Vec::new(),
+            dp_prob_draft_prev_toks: Vec::new(),
             dp_prob_last_block: ds41::DSPARK_BLOCK_SIZE,
             dp_prob_last_has_top_p: false,
+            dp_prob_logits_direct_valid: false,
             dp_prob_last_valid: false,
             draft_graphs: HashMap::new(),
             draft_prob_graphs: HashMap::new(),
@@ -6378,7 +6408,8 @@ impl Gb300ModelRunner {
                                     remaining_cluster_free.saturating_sub(cluster_max_mxfp4_needed);
                                 need_pack_sync = true;
                             }
-                            let topk_elems = DSPARK_MAX_LOCAL_BATCH_TOKENS * DSPARK_MARKOV_TOPK;
+                            let topk_rows = DSPARK_MAX_LOCAL_BATCH_TOKENS.max(1024);
+                            let topk_elems = topk_rows * DSPARK_MARKOV_TOPK;
                             let topk_bytes = topk_elems * std::mem::size_of::<u64>();
                             if remaining_cluster_free
                                 >= topk_bytes.saturating_add(128 * 1024 * 1024)
@@ -6388,18 +6419,23 @@ impl Gb300ModelRunner {
                                 remaining_cluster_free =
                                     remaining_cluster_free.saturating_sub(topk_bytes);
                             }
-                            // Wave 34.5: Allocate per-rank sharded draft-logit buffer for zero-gather
-                            // DP-Attention stochastic batched DSpark-5 (`C = 2..=256`, post-KV so KV
-                            // cache is never shrunk!). Every rank computes the exact same tier from
-                            // cluster-uniform `remaining_cluster_free` and `max_local_vocab`.
+                            // Wave 34.5 + 56A + 57B: Allocate compact BF16 draft hidden-state cache
+                            // (`streams * 7 * 5120 * 2 B = 70.0 MiB/GPU` at `1024`) + reusable
+                            // 128-stream F32 draft-logit scratch (`128 * 7 * lv * 4 B = 110.7 MiB/GPU`)
+                            // for zero-gather DP-Attention stochastic batched DSpark (`C = 2..=1024`,
+                            // still saving ~40.7 MiB/GPU vs the old 256-stream full-logits buffer!). Every
+                            // rank computes the exact same tier from cluster-uniform `remaining_cluster_free`
+                            // and `max_local_vocab` post-KV so KV cache is never shrunk.
                             if dp_attn_enabled && ep_size > 1 && dp_prob_dspark_enabled() {
                                 let max_local_vocab =
                                     (ds41::VOCAB_SIZE / 128).div_ceil(ep_size) * 128;
                                 let cap_streams =
                                     dp_max_global_b.min(DSPARK_MAX_DP_PROB_BATCH_STREAMS);
                                 let tiers: &[(usize, usize)] = &[
-                                    (256, 512 * 1024 * 1024),
-                                    (128, 384 * 1024 * 1024),
+                                    (1024, 512 * 1024 * 1024),
+                                    (512, 384 * 1024 * 1024),
+                                    (256, 384 * 1024 * 1024),
+                                    (128, 256 * 1024 * 1024),
                                     (64, 256 * 1024 * 1024),
                                 ];
                                 for &(tier_s, reserve_b) in tiers {
@@ -6407,18 +6443,31 @@ impl Gb300ModelRunner {
                                     if streams < 2 {
                                         continue;
                                     }
-                                    let cluster_needed = streams
+                                    let logits_streams =
+                                        streams.min(DSPARK_DP_PROB_LOGITS_CHUNK_STREAMS);
+                                    let h_final_bytes = streams
+                                        * crate::dspark_control::DSPARK_MAX_DP_BATCH_K
+                                        * ds41::HIDDEN_SIZE
+                                        * std::mem::size_of::<u16>();
+                                    let logits_cluster_bytes = logits_streams
                                         * crate::dspark_control::DSPARK_MAX_DP_BATCH_K
                                         * max_local_vocab
                                         * std::mem::size_of::<f32>();
+                                    let cluster_needed =
+                                        h_final_bytes.saturating_add(logits_cluster_bytes);
                                     if remaining_cluster_free
                                         >= cluster_needed.saturating_add(reserve_b)
                                     {
-                                        let elems = streams
+                                        let h_elems = streams
+                                            * crate::dspark_control::DSPARK_MAX_DP_BATCH_K
+                                            * ds41::HIDDEN_SIZE;
+                                        let logits_elems = logits_streams
                                             * crate::dspark_control::DSPARK_MAX_DP_BATCH_K
                                             * head_local_vocab;
+                                        dsp.dp_prob_draft_h_final =
+                                            Some(DeviceBuf::<u16>::alloc(h_elems)?);
                                         dsp.dp_prob_draft_local_logits =
-                                            Some(DeviceBuf::<f32>::alloc(elems)?);
+                                            Some(DeviceBuf::<f32>::alloc(logits_elems)?);
                                         dsp.dp_prob_max_streams = streams;
                                         break;
                                     }

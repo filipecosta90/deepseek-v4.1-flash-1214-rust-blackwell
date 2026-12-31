@@ -1268,8 +1268,8 @@ fn plan_decode_batch_with_prob_cap(
     };
 
     // 1. Try DSpark speculative path over synced, context-safe unconstrained streams.
-    //    Wave 36B: Zero-gather sharded `top_p < 1.0` markov sampling + rejection verification
-    //    unlocks `NonGreedyTopP` up to `eff_prob_cap = prob_dspark_max_streams` (256), identical to `NonGreedy`!
+    //    Wave 36B + 56A: Zero-gather sharded `top_p <= 1.0` markov sampling + rejection verification
+    //    unlocks `NonGreedy` and `NonGreedyTopP` up to `eff_prob_cap = prob_dspark_max_streams` (1024)!
     let mut selected: Option<(UnconstrainedSpecMode, SpecPlanFilter, usize)> = None;
     if has_dspark {
         let eff_prob_cap = prob_dspark_max_streams.max(crate::model::DSPARK_MAX_PROB_BATCH_STREAMS);
@@ -8091,6 +8091,35 @@ mod tests {
         );
         assert_eq!(plan_300.speculative_indices.len(), 290, "290 greedy peers");
         assert_eq!(plan_300.plain_slots.len(), 10, "10 stochastic peers routed to plain");
+
+        // 4. Wave 56A: With `prob_dspark_max_streams = 1024`, BOTH `C = 512` and `C = 1024`
+        //    stochastic batches (`NonGreedy` and `NonGreedyTopP`, e.g. `vok parallel-1024x`)
+        //    run in Batched DSpark with zero plain-decode fallback!
+        for (c, state) in [
+            (512usize, NonGreedy),
+            (512usize, NonGreedyTopP),
+            (1024usize, NonGreedy),
+            (1024usize, NonGreedyTopP),
+        ] {
+            let cands: Vec<DecodeCandidate> = (0..c)
+                .map(|i| mk(i, i + 1 < c, i + 1 == c, state))
+                .collect();
+            let plan = plan_decode_batch_with_prob_cap(&cands, 4096, Ready, 1024);
+            assert_eq!(
+                plan.speculative_mode,
+                Some(UnconstrainedSpecMode::Batched),
+                "C={c} {state:?} batch must enable Batched DSpark under prob_dspark_max_streams=1024"
+            );
+            assert_eq!(
+                plan.speculative_indices.len(),
+                c,
+                "all {c} {state:?} streams stay in Batched DSpark"
+            );
+            assert!(
+                plan.plain_slots.is_empty(),
+                "zero plain-decode fallback for C={c} {state:?}"
+            );
+        }
     }
 
     #[test]

@@ -24,7 +24,8 @@ pub const DSPARK_MAX_K: usize = 11;
 pub const DSPARK_DEFAULT_MAX_K: usize = 7;
 
 /// Maximum batched DP-Attention (`C >= 2`) `DSpark` speculative draft depth (`0..7`), keeping
-/// multi-stream `dp_prob_draft_local_logits` (`256 * 7`) and `DsparkBatchScratch` (`64 * 7`) lean.
+/// multi-stream `dp_prob_draft_h_final` (`1024 * 7`), `dp_prob_draft_local_logits` (`64 * 7`),
+/// and `DsparkBatchScratch` (`64 * 7`) lean.
 pub const DSPARK_MAX_DP_BATCH_K: usize = 7;
 
 /// Maximum chained `DSpark + SA-16` verify draft tokens (`DSpark-5 + SA-10 = 15`, `vlen <= 16`).
@@ -1145,10 +1146,12 @@ impl DsparkController {
             let b = size_f64(local_b.max(1));
             let bw_floor = if ep_n <= 1 { 8_200.0 } else { 9_000.0 };
             let low_slope = 120.0 * b.min(16.0);
-            // Wave 44A: Calibrated against live 4x RTX PRO 6000 Max-Q measurements
-            // (`51.5 ms -> 57.8 ms` for `local_b 96 -> 128`, ~195 us/tok) so high-acceptance `c64`
-            // coding naturally selects `K = 7` while `C = 256` low-acceptance still trims to `K = 0`.
-            let high_slope = 200.0 * (b - 16.0).max(0.0);
+            // Wave 44A + 56A: Calibrated against live 4x RTX PRO 6000 Max-Q measurements
+            // (`51.5 ms -> 57.8 ms` for `local_b 96 -> 128`, ~195 us/tok) for `b <= 128`, and
+            // compute-saturated MXFP4 TC slope (~100 us/tok) above `128` where expert weights are
+            // fully amortized so `C = 512..1024` cold-start does not wrongly lock to `K = 0`.
+            let high_slope =
+                200.0 * (b - 16.0).clamp(0.0, 112.0) + 100.0 * (b - 128.0).max(0.0);
             let ctx_per_tok = match cb {
                 0 => 30.0,
                 1 => 120.0,
@@ -1338,8 +1341,9 @@ impl DsparkController {
             let b_pad_v = dp_pad_local_b_shared(raw_local_v, local_cap);
             let verify_us = self.estimated_dp_step_us(b_pad_v, cb, ep_n)
                 + if k > 0 && is_stochastic && has_top_p {
-                    // Wave 36B zero-gather sharded top-p 2-level histogram overhead (~180 us + 12 us/stream).
-                    180.0 + 12.0 * size_f64(nb)
+                    // Wave 36B/56A zero-gather sharded top-p 2-level histogram delta over K=0
+                    // (~180 us base + ~3 us/stream across 64-stream parallel SM chunks).
+                    180.0 + 3.0 * size_f64(nb)
                 } else {
                     0.0
                 };
@@ -1427,6 +1431,28 @@ impl DsparkController {
                     .is_none()
                 {
                     return k_narrow;
+                }
+            }
+        }
+        // Wave 56A: On cold start for high-concurrency batches (`C = 257..=1024`, e.g. `C = 512`
+        // or `1024` stochastic), probe the largest legal `K <= 5` bucket (`K = 5` at `C = 512`,
+        // `K = 3` at `C = 1024`) once while it is unmeasured so the controller measures real GPU
+        // step time and full-depth acceptance instead of locking to `K = 0` or narrow `K = 1`.
+        if nb > 256 && max_legal_k > 0 {
+            let probe_k = CANDIDATES
+                .iter()
+                .copied()
+                .rev()
+                .find(|&c| c <= COPY_LADDER_BASE_K && is_legal(c))
+                .unwrap_or(max_legal_k);
+            if chosen_k == 0 || (cb_steps == 1 && chosen_k < probe_k) {
+                let b_pad_probe =
+                    dp_pad_local_b_shared(max_rank_cnt.saturating_mul(probe_k + 1), local_cap);
+                if self.dp_step_bucket_us[cb][dp_bucket_idx(b_pad_probe)]
+                    .median()
+                    .is_none()
+                {
+                    return probe_k;
                 }
             }
         }
@@ -3972,6 +3998,72 @@ mod tests {
         assert!(
             k_step1 == 3 || k_step2 == 3,
             "ctx32k cb=2 must probe Narrow-TP4 K=3 within first 2 steps after c64, got step1={k_step1} step2={k_step2}"
+        );
+    }
+
+    #[test]
+    fn wave56a_high_c_stochastic_512_and_1024_cold_start_does_not_lock_to_k0() {
+        // 1. Cold-start C=512 stochastic with top_p=0.95 (cb=0): probes K=5 so full-depth acceptance
+        //    and `local_b=768` timing are measured before adapting!
+        let mut ctrl_512 = DsparkController::new();
+        let k_512_cb0 = ctrl_512.choose_dp_adaptive_dspark_k_capped(
+            512, 128, 4, 1024, 4096, 0, true, true, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_512_cb0, 5,
+            "cold-start C=512 stochastic top_p (cb=0) must measure K=5, got {k_512_cb0}"
+        );
+
+        // 2. Cold-start C=1024 stochastic with top_p=0.95 (cb=0): probes K=3 so full-depth acceptance
+        //    and `local_b=1024` timing are measured before adapting!
+        let mut ctrl_1024 = DsparkController::new();
+        let k_1024_cb0 = ctrl_1024.choose_dp_adaptive_dspark_k_capped(
+            1024, 256, 4, 1024, 4096, 0, true, true, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_1024_cb0, 3,
+            "cold-start C=1024 stochastic top_p (cb=0) must measure K=3, got {k_1024_cb0}"
+        );
+
+        // 3. Even at cb=1 (4k..16k context) on cold start, C=1024 probes K=3 and C=512 probes K=5
+        //    rather than blindly locking to K=0 before measuring the bucket!
+        let mut ctrl_1024_cb1 = DsparkController::new();
+        let k_1024_cb1 = ctrl_1024_cb1.choose_dp_adaptive_dspark_k_capped(
+            1024, 256, 4, 1024, 4096, 1, true, true, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_1024_cb1, 3,
+            "cold-start C=1024 stochastic top_p (cb=1) must probe K=3 before ever choosing K=0"
+        );
+        let mut ctrl_512_cb1 = DsparkController::new();
+        let k_512_cb1 = ctrl_512_cb1.choose_dp_adaptive_dspark_k_capped(
+            512, 128, 4, 1024, 4096, 1, true, true, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_512_cb1, 5,
+            "cold-start C=512 stochastic top_p (cb=1) must probe K=5 before ever choosing K=0, got {k_512_cb1}"
+        );
+
+        // 4. Once real high-acceptance C=1024 timings are measured (e.g. K=0=60ms vs K=3=130ms,
+        //    draft=18ms, E[3]=3.04 -> 3.04/148ms > 1.0/60ms), K=3 stays locked!
+        for _ in 0..3 {
+            ctrl_1024.observe_dp_step_bucket(256, 0, 60_000.0);
+            ctrl_1024.observe_dp_step_bucket(512, 0, 90_000.0);
+            ctrl_1024.observe_dp_step_bucket(768, 0, 112_000.0);
+            ctrl_1024.observe_dp_step_bucket(1024, 0, 130_000.0);
+            ctrl_1024.observe_dp_draft_bucket(256, 7_000.0);
+            ctrl_1024.observe_dp_draft_bucket(512, 12_500.0);
+            ctrl_1024.observe_dp_draft_bucket(768, 18_000.0);
+        }
+        for _ in 0..8 {
+            ctrl_1024.observe_dp_batch_acceptance(3, &[3, 3, 3, 3, 2, 2], true);
+        }
+        let k_1024_meas = ctrl_1024.choose_dp_adaptive_dspark_k_capped(
+            1024, 256, 4, 1024, 4096, 0, true, true, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_1024_meas, 3,
+            "measured C=1024 with strong acceptance must select K=3, got {k_1024_meas}"
         );
     }
 }

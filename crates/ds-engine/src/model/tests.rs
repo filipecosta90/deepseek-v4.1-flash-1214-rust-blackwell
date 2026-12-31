@@ -776,8 +776,8 @@
     #[test]
     fn progressive_lm_head_mxfp8_hbm_gating_and_eligibility() {
         let needed = ProgressiveLmHeadMxfp8::hbm_bytes(ds41::VOCAB_SIZE, ds41::HIDDEN_SIZE);
-        // DeepSeek-V4.1 129,280 x 5,120: 631.25 MiB FP8 + 19.73 MiB swizzled scales + 1 MiB meta + ~4 MiB workspace ~= 656 MiB.
-        assert!(needed > 650 * 1024 * 1024 && needed < 665 * 1024 * 1024);
+        // DeepSeek-V4.1 129,280 x 5,120 (MAX_M = 1024): 631.25 MiB FP8 + 19.73 MiB swizzled scales + 1 MiB meta + ~256.5 MiB workspace ~= 908.5 MiB.
+        assert!(needed > 900 * 1024 * 1024 && needed < 920 * 1024 * 1024);
 
         // Must reject whenever free HBM would dip below the 2 GiB safety reserve.
         assert!(!should_alloc_progressive_lm_head(0, needed));
@@ -814,8 +814,8 @@
         assert_eq!(ds41::HIDDEN_SIZE % 128, 0);
 
         let prog_bytes = ProgressiveLmHeadMxfp8::hbm_bytes(local_vocab_avg, ds41::HIDDEN_SIZE);
-        // ~164.05 MiB per GPU for certified MXFP8 progressive lm_head shard.
-        assert!(prog_bytes > 160 * 1024 * 1024 && prog_bytes < 170 * 1024 * 1024);
+        // ~230.15 MiB per GPU for certified MXFP8 progressive lm_head shard (MAX_M = 1024).
+        assert!(prog_bytes > 225 * 1024 * 1024 && prog_bytes < 235 * 1024 * 1024);
 
         let mxfp4_bytes = dspark_mxfp4_head_hbm_bytes(local_vocab_avg, ds41::HIDDEN_SIZE);
         // ~78.91 MiB MXFP4 weights + ~4.94 MiB 128x4 swizzled scales = ~83.85 MiB per GPU.
@@ -1445,4 +1445,75 @@
                 "invalid SAGE_EXPERT_TP={bad:?} must fall back to 1"
             );
         }
+    }
+
+    #[test]
+    fn wave56a_dp_prob_dspark_1024_streams_saves_vram_over_legacy_256() {
+        assert_eq!(DSPARK_MAX_DP_PROB_BATCH_STREAMS, 1024);
+        assert_eq!(DSPARK_DP_PROB_LOGITS_CHUNK_STREAMS, 128);
+        assert_eq!(DSPARK_DP_CHUNK_MAX_STREAMS, 256);
+
+        // 4-GPU EP=4 vocab shard (max rank = 32,384, avg = 32,320).
+        let max_local_vocab = (ds41::VOCAB_SIZE / 128).div_ceil(4) * 128;
+        assert_eq!(max_local_vocab, 32_384);
+
+        let k = crate::dspark_control::DSPARK_MAX_DP_BATCH_K;
+        let legacy_256_bytes = 256 * k * max_local_vocab * std::mem::size_of::<f32>();
+        let new_h_final_bytes = DSPARK_MAX_DP_PROB_BATCH_STREAMS
+            * k
+            * ds41::HIDDEN_SIZE
+            * std::mem::size_of::<u16>();
+        let new_logits_scratch_bytes = DSPARK_DP_PROB_LOGITS_CHUNK_STREAMS
+            * k
+            * max_local_vocab
+            * std::mem::size_of::<f32>();
+        let new_total_bytes = new_h_final_bytes + new_logits_scratch_bytes;
+
+        assert_eq!(new_h_final_bytes, 73_400_320, "1024 * 7 * 5120 BF16 = 70.00 MiB");
+        assert_eq!(new_logits_scratch_bytes, 116_064_256, "128 * 7 * 32384 F32 = 110.69 MiB");
+        assert_eq!(legacy_256_bytes, 232_128_512, "legacy 256 * 7 * 32384 F32 = 221.38 MiB");
+        assert!(
+            legacy_256_bytes - new_total_bytes >= 40 * 1024 * 1024,
+            "Wave 57B must still save >= 40 MiB/GPU vs legacy 256-stream while raising stochastic concurrency 4x (saved {} bytes)",
+            legacy_256_bytes - new_total_bytes
+        );
+        // Single-stream C=1 with max K=11 fits inside both the 128-stream logits scratch and h_final.
+        assert!(
+            DSPARK_DP_PROB_LOGITS_CHUNK_STREAMS * k >= crate::dspark_control::DSPARK_MAX_K,
+            "128 * 7 = 896 rows comfortably holds C=1 K=11"
+        );
+    }
+
+    #[test]
+    fn wave57b_high_c_dspark_turbo_chunking_and_mxfp8_coverage() {
+        assert_eq!(PROGRESSIVE_LM_HEAD_MAX_M, 1024);
+        assert_eq!(DSPARK_DP_PROB_LOGITS_CHUNK_STREAMS, 128);
+        assert_eq!(DSPARK_DP_CHUNK_MAX_STREAMS, 256);
+
+        let dp_local_logits_rows = 1024usize;
+        let draft_logits_cap_rows =
+            DSPARK_DP_PROB_LOGITS_CHUNK_STREAMS * crate::dspark_control::DSPARK_MAX_DP_BATCH_K;
+        assert_eq!(draft_logits_cap_rows, 896);
+
+        // Drafting at block=5 reuses dp.local_logits (1024 rows) -> 204 streams/chunk, 1020 rows <= MXFP8 cap.
+        let draft_chunk_b5 = (dp_local_logits_rows / ds41::DSPARK_BLOCK_SIZE)
+            .clamp(1, DSPARK_DP_CHUNK_MAX_STREAMS);
+        assert_eq!(draft_chunk_b5, 204);
+        assert!(draft_chunk_b5 * ds41::DSPARK_BLOCK_SIZE <= PROGRESSIVE_LM_HEAD_MAX_M);
+
+        // Verify recompute at K=3 (stride_t=4, draft_k_stride=3): 256 streams/chunk -> 4 chunks for C=1024!
+        let p2p_verify_chunk_max = 512usize;
+        let p2p_verify_max_rows = 4096usize;
+        let k3_max_recompute = DSPARK_DP_CHUNK_MAX_STREAMS
+            .min(p2p_verify_chunk_max)
+            .min(p2p_verify_max_rows / 4)
+            .min(draft_logits_cap_rows / 3);
+        let k3_chunk = (dp_local_logits_rows / 4).clamp(1, k3_max_recompute);
+        assert_eq!(k3_chunk, 256);
+        assert_eq!(1024usize.div_ceil(k3_chunk), 4);
+        assert!(k3_chunk * 3 <= draft_logits_cap_rows);
+        assert!(k3_chunk * 3 <= PROGRESSIVE_LM_HEAD_MAX_M);
+
+        // Direct zero-recompute fast path covers C=1..=128 even at K=7 (896 rows <= 1024 MXFP8 cap).
+        assert!(draft_logits_cap_rows <= PROGRESSIVE_LM_HEAD_MAX_M);
     }

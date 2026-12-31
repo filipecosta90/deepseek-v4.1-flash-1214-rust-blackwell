@@ -6034,16 +6034,26 @@ __global__ void __launch_bounds__(256, 4) indexer_fill_all_window_and_comp_topk_
     int ring_cap,
     int index_topk,
     int compress_ratio,
-    int max_comp_len) {
+    int max_comp_len,
+    const int32_t* __restrict__ seq_slots = nullptr,
+    const int32_t* __restrict__ slot_min_win_pos = nullptr) {
     const int tok = blockIdx.x;
     const int tid = threadIdx.x;
     ds_pdl_wait();
     const int pos = pos_ids[tok];
+    int eff_min_p = 0;
+    if (slot_min_win_pos != nullptr && seq_slots != nullptr) {
+        int slot = seq_slots[tok];
+        if (slot >= 0) {
+            int mp = __ldg(slot_min_win_pos + slot);
+            if (mp > 0) eff_min_p = mp;
+        }
+    }
     const int row_stride = window_size + index_topk;
     int32_t* out_row = topk_idxs + static_cast<size_t>(tok) * row_stride;
 
     for (int t = tid; t < window_size; t += 256) {
-        out_row[t] = (t <= pos) ? ((pos - t) % ring_cap) : -1;
+        out_row[t] = (pos - t >= eff_min_p) ? ((pos - t) % ring_cap) : -1;
     }
     const int compress_len = (pos >= 0) ? min((pos + 1) / compress_ratio, max_comp_len) : 0;
     for (int t = tid; t < index_topk; t += 256) {
@@ -6064,7 +6074,9 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_v2_kernel(
     int compress_ratio,
     int max_comp_len,
     int score_stride,
-    int cand_topk_blocks) {
+    int cand_topk_blocks,
+    const int32_t* __restrict__ seq_slots = nullptr,
+    const int32_t* __restrict__ slot_min_win_pos = nullptr) {
     __shared__ IdxRadix12Smem sm;
 
     const int tok = blockIdx.x;
@@ -6073,11 +6085,19 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_v2_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int pos = pos_ids[tok];
+    int eff_min_p = 0;
+    if (slot_min_win_pos != nullptr && seq_slots != nullptr) {
+        int slot = seq_slots[tok];
+        if (slot >= 0) {
+            int mp = __ldg(slot_min_win_pos + slot);
+            if (mp > 0) eff_min_p = mp;
+        }
+    }
     const int row_stride = window_size + index_topk;
     int32_t* out_row = topk_idxs + static_cast<size_t>(tok) * row_stride;
 
-    if (tid < window_size) {
-        out_row[tid] = (tid <= pos) ? ((pos - tid) % ring_cap) : -1;
+    for (int t = tid; t < window_size; t += 256) {
+        out_row[t] = (pos - t >= eff_min_p) ? ((pos - t) % ring_cap) : -1;
     }
 
     const int compress_len = min((pos + 1) / compress_ratio, max_comp_len);
@@ -6085,6 +6105,7 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_v2_kernel(
         for (int t = tid; t < index_topk; t += 256) {
             out_row[window_size + t] = (t < compress_len) ? (ring_cap + t) : -1;
         }
+        ds_pdl_trigger();
         return;
     }
 
@@ -6108,6 +6129,7 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_v2_kernel(
                 out_row[window_size + t] = -1;
             }
         }
+        ds_pdl_trigger();
         return;
     }
 
@@ -6121,6 +6143,190 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_v2_kernel(
         h4[i * 256 + tid] = z4;
     }
     __syncthreads();
+
+    // Wave 56B: 1-Pass Register-Cached Fast Path (`!HAS_CANDS && scan_len <= 2048`):
+    // Reads `score_scratch` ONCE via `2 x float4` into `k_reg[8]` instead of 3x global passes,
+    // preserving 100% bit-exact cutoff refinement & ascending-index tie-breaking!
+    if constexpr (!HAS_CANDS) {
+        if (scan_len <= 2048) {
+            uint32_t k_reg[8];
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const int i0 = g * 1024 + tid * 4;
+                if (aligned4 && i0 + 4 <= scan_len) {
+                    float4 v = __ldg(reinterpret_cast<const float4*>(scores + i0));
+                    uint32_t k0 = indexer_score_to_key(v.x);
+                    uint32_t k1 = indexer_score_to_key(v.y);
+                    uint32_t k2 = indexer_score_to_key(v.z);
+                    uint32_t k3 = indexer_score_to_key(v.w);
+                    k_reg[g * 4 + 0] = k0;
+                    k_reg[g * 4 + 1] = k1;
+                    k_reg[g * 4 + 2] = k2;
+                    k_reg[g * 4 + 3] = k3;
+                    atomicAdd(&sm.hist[k0 >> 20], 1u);
+                    atomicAdd(&sm.hist[k1 >> 20], 1u);
+                    atomicAdd(&sm.hist[k2 >> 20], 1u);
+                    atomicAdd(&sm.hist[k3 >> 20], 1u);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        int idx = i0 + j;
+                        if (idx < scan_len) {
+                            uint32_t k = indexer_score_to_key(__ldg(scores + idx));
+                            k_reg[g * 4 + j] = k;
+                            atomicAdd(&sm.hist[k >> 20], 1u);
+                        } else {
+                            k_reg[g * 4 + j] = 0u;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            uint32_t loc_sum = 0u;
+            const int rev_base = 4095 - tid * 16;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                loc_sum += sm.hist[rev_base - j];
+            }
+            uint32_t w_inc = loc_sum;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                uint32_t n = __shfl_up_sync(0xFFFFFFFFu, w_inc, off);
+                if (lane >= off) w_inc += n;
+            }
+            if (lane == 31) sm.warp_tot[warp] = w_inc;
+            __syncthreads();
+            if (warp == 0) {
+                uint32_t wt = (lane < 8) ? sm.warp_tot[lane] : 0u;
+#pragma unroll
+                for (int off = 1; off < 8; off <<= 1) {
+                    uint32_t n = __shfl_up_sync(0xFFFFFFFFu, wt, off);
+                    if (lane >= off) wt += n;
+                }
+                if (lane < 8) sm.warp_tot[lane] = wt;
+            }
+            __syncthreads();
+
+            const uint32_t blk_pre = (warp > 0) ? sm.warp_tot[warp - 1] : 0u;
+            const uint32_t grp_inc = blk_pre + w_inc;
+            const uint32_t grp_exc = grp_inc - loc_sum;
+            if (grp_exc < static_cast<uint32_t>(index_topk) && grp_inc >= static_cast<uint32_t>(index_topk)) {
+                uint32_t acc = grp_exc;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    uint32_t c = sm.hist[rev_base - j];
+                    if (acc + c >= static_cast<uint32_t>(index_topk)) {
+                        sm.best_b = static_cast<uint32_t>(rev_base - j);
+                        sm.gt_cnt = acc;
+                        sm.tie_cnt = c;
+                        break;
+                    }
+                    acc += c;
+                }
+            }
+            __syncthreads();
+
+            uint32_t prefix = sm.best_b << 20;
+            uint32_t pmask = 0xFFF00000u;
+            int rem = index_topk - static_cast<int>(sm.gt_cnt);
+            const int bucket_size = static_cast<int>(sm.tie_cnt);
+            if (bucket_size > rem) {
+                const int shifts[3] = {12, 4, 0};
+                for (int pass = 0; pass < 3; ++pass) {
+                    int sh = shifts[pass];
+                    uint32_t bm = (pass == 2) ? 0xFu : 0xFFu;
+                    sm.hist[tid] = 0u;
+                    __syncthreads();
+#pragma unroll
+                    for (int g = 0; g < 2; ++g) {
+                        const int i0 = g * 1024 + tid * 4;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            if (i0 + j < scan_len) {
+                                uint32_t k = k_reg[g * 4 + j];
+                                if ((k & pmask) == prefix) atomicAdd(&sm.hist[(k >> sh) & bm], 1u);
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    uint32_t cnt = sm.hist[255 - tid];
+                    uint32_t wi = cnt;
+#pragma unroll
+                    for (int off = 1; off < 32; off <<= 1) {
+                        uint32_t n = __shfl_up_sync(0xFFFFFFFFu, wi, off);
+                        if (lane >= off) wi += n;
+                    }
+                    if (lane == 31) sm.warp_tot[warp] = wi;
+                    __syncthreads();
+                    if (warp == 0) {
+                        uint32_t wt = (lane < 8) ? sm.warp_tot[lane] : 0u;
+#pragma unroll
+                        for (int off = 1; off < 8; off <<= 1) {
+                            uint32_t n = __shfl_up_sync(0xFFFFFFFFu, wt, off);
+                            if (lane >= off) wt += n;
+                        }
+                        if (lane < 8) sm.warp_tot[lane] = wt;
+                    }
+                    __syncthreads();
+                    uint32_t bp = (warp > 0) ? sm.warp_tot[warp - 1] : 0u;
+                    uint32_t inc = bp + wi;
+                    uint32_t exc = inc - cnt;
+                    if (exc < static_cast<uint32_t>(rem) && inc >= static_cast<uint32_t>(rem)) {
+                        sm.best_b = static_cast<uint32_t>(255 - tid);
+                        sm.gt_cnt = exc;
+                    }
+                    __syncthreads();
+                    prefix |= (sm.best_b << sh);
+                    pmask |= (bm << sh);
+                    rem -= static_cast<int>(sm.gt_cnt);
+                }
+            }
+
+            int written = 0;
+            for (int g = 0; g < 2 && written < index_topk; ++g) {
+                const int base = g * 1024;
+                if (base >= scan_len) break;
+                const int t = base + tid * 4;
+                uint32_t gt = 0u, eq = 0u;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (t + j < scan_len) {
+                        uint32_t km = k_reg[g * 4 + j] & pmask;
+                        gt |= static_cast<uint32_t>(km > prefix) << j;
+                        eq |= static_cast<uint32_t>(km == prefix) << j;
+                    }
+                }
+                uint32_t cnt = __popc(gt) | (__popc(eq) << 16);
+                uint32_t inc = cnt;
+#pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    uint32_t v = __shfl_up_sync(0xffffffffu, inc, off);
+                    if (lane >= off) inc += v;
+                }
+                if (lane == 31) sm.warp_tot[warp] = inc;
+                __syncthreads();
+                uint32_t part = lane < 8 ? sm.warp_tot[lane] : 0u;
+                uint32_t before = inc - cnt + __reduce_add_sync(0xffffffffu, lane < warp ? part : 0u);
+                uint32_t all = __reduce_add_sync(0xffffffffu, part);
+                int tied_before = static_cast<int>(before >> 16);
+                int dest = written + static_cast<int>(before & 0xffffu) + min(rem, tied_before);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if ((gt & (1u << j)) || ((eq & (1u << j)) && tied_before++ < rem)) {
+                        int orig = t + j;
+                        out_row[window_size + dest++] = orig < compress_len ? ring_cap + orig : -1;
+                    }
+                }
+                int taken = min(rem, static_cast<int>(all >> 16));
+                written += static_cast<int>(all & 0xffffu) + taken;
+                rem -= taken;
+                __syncthreads();
+            }
+            ds_pdl_trigger();
+            return;
+        }
+    }
 
     // PASS 0: Vectorized float4 12-bit histogram
     if constexpr (FULL_SCORE_STRIDE && HAS_CANDS) {
@@ -6878,7 +7084,9 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_stream_merge_kernel(
     int compress_ratio,
     int max_comp_len,
     int score_stride,
-    int k_splits) {
+    int k_splits,
+    const int32_t* __restrict__ seq_slots = nullptr,
+    const int32_t* __restrict__ slot_min_win_pos = nullptr) {
     __shared__ IdxStreamMergeSmem sm;
     constexpr int K_TOP = 512;
 
@@ -6888,11 +7096,19 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_stream_merge_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int pos = pos_ids[tok];
+    int eff_min_p = 0;
+    if (slot_min_win_pos != nullptr && seq_slots != nullptr) {
+        int slot = seq_slots[tok];
+        if (slot >= 0) {
+            int mp = __ldg(slot_min_win_pos + slot);
+            if (mp > 0) eff_min_p = mp;
+        }
+    }
     const int row_stride = window_size + K_TOP;
     int32_t* out_row = topk_idxs + static_cast<size_t>(tok) * row_stride;
 
-    if (tid < window_size) {
-        out_row[tid] = (tid <= pos) ? ((pos - tid) % ring_cap) : -1;
+    for (int t = tid; t < window_size; t += 256) {
+        out_row[t] = (pos - t >= eff_min_p) ? ((pos - t) % ring_cap) : -1;
     }
 
     const int compress_len = min((pos + 1) / compress_ratio, max_comp_len);
@@ -8125,17 +8341,23 @@ __global__ void indexer_score_topk_bf16_kernel(
     int compress_ratio,
     int max_comp_len,
     int index_n_heads,
-    int index_head_dim) {
+    int index_head_dim,
+    const int32_t* __restrict__ slot_min_win_pos = nullptr) {
     int tok = blockIdx.x;
     int tid = threadIdx.x;
     int pos = pos_ids[tok];
     int seq_slot = seq_slots[tok];
+    int eff_min_p = 0;
+    if (slot_min_win_pos != nullptr && seq_slot >= 0) {
+        int mp = __ldg(slot_min_win_pos + seq_slot);
+        if (mp > 0) eff_min_p = mp;
+    }
     int row_stride = window_size + index_topk;
     int32_t* out_row = topk_idxs + static_cast<size_t>(tok) * row_stride;
 
     // 1. Always populate sliding window slots [0..window_size)
     if (tid < window_size) {
-        out_row[tid] = (tid <= pos) ? ((pos - tid) % window_size) : -1;
+        out_row[tid] = (pos - tid >= eff_min_p) ? ((pos - tid) % window_size) : -1;
     }
 
     int compress_len = min((pos + 1) / compress_ratio, max_comp_len);
@@ -8375,9 +8597,10 @@ static inline int compute_indexer_qtiled_splits(
     const int max_k_tiles = CANDIDATES_MODE
         ? max(cand_topk_blocks, (score_stride + 31) / 32)
         : max(1, (score_stride + 31) / 32);
+    const int cap_splits = max(1, max_k_tiles / 4);
     auto calc = [&](int qt, int target_ctas) -> int {
         const int q_tiles = (n_tokens + qt - 1) / qt;
-        return max(1, min(max_k_tiles, target_ctas / q_tiles));
+        return max(1, min(cap_splits, target_ctas / q_tiles));
     };
     if constexpr (INDEX_FP4) {
         // Wave 47D: Restrict Q_TILE=16 (512t, 1 CTA/SM) to `n_tokens >= 32` so `n_tokens == 16`
@@ -8421,7 +8644,9 @@ static inline int launch_indexer_score_qtiled(
 
     auto launch_qt = [&]<int QT, int TARGET_CTAS>() -> int {
         const int q_tiles = (n_tokens + QT - 1) / QT;
-        int cap_splits = max_k_tiles;
+        // Wave 56B: Ensure >= 4 K-tiles/CTA so short-ctx `c1`/`c8` run 8..64 CTAs (<= 188 SMs)
+        // with 4x fewer redundant `Q_idx` loads instead of 1-tile/CTA splits!
+        int cap_splits = max(1, max_k_tiles / 4);
         if constexpr (INDEX_FP4 && !STREAM_TOPK && !CANDIDATES_MODE && QT == 16 && TARGET_CTAS >= 188 * 4) {
             cap_splits = max(1, max_k_tiles / 8);
         }
@@ -8497,7 +8722,8 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
     int index_head_dim,
     ds_stream_t stream,
     const int32_t* page_table = nullptr,
-    int max_pages = 0) {
+    int max_pages = 0,
+    const int32_t* slot_min_win_pos = nullptr) {
     if (n_tokens <= 0) return 0;
     if (score_stride <= 0) score_stride = max_comp_len;
     if (cand_block_stride <= 0) cand_block_stride = max_cand_blocks;
@@ -8512,7 +8738,8 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
             || score_stride <= cand_topk_blocks * cand_block_size)) {
         ds_launch_pdl(
             indexer_fill_all_window_and_comp_topk_kernel, n_tokens, 256, 0, st,
-            pos_ids, topk_idxs, window_size, ring_cap, index_topk, compress_ratio, max_comp_len);
+            pos_ids, topk_idxs, window_size, ring_cap, index_topk, compress_ratio, max_comp_len,
+            seq_slots, slot_min_win_pos);
         return static_cast<int>(cudaGetLastError());
     }
     if (cand_mode == 0 || cand_block_size != 8 || cand_topk_blocks <= 0 ||
@@ -8557,7 +8784,8 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
                         ds_launch_pdl(
                             indexer_topk_stream_merge_kernel<false>, n_tokens, 256, 0, st,
                             pos_ids, score_scratch, topk_idxs, window_size, ring_cap,
-                            compress_ratio, max_comp_len, score_stride, k_splits);
+                            compress_ratio, max_comp_len, score_stride, k_splits,
+                            seq_slots, slot_min_win_pos);
                         return static_cast<int>(cudaGetLastError());
                     }
                 }
@@ -8581,19 +8809,22 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
                     ds_launch_pdl(
                         indexer_topk_stream_merge_kernel<true>, n_tokens, 256, 0, st,
                         pos_ids, reinterpret_cast<const float*>(split_cands), topk_idxs,
-                        window_size, ring_cap, compress_ratio, max_comp_len, n_splits * 1024, n_splits);
+                        window_size, ring_cap, compress_ratio, max_comp_len, n_splits * 1024, n_splits,
+                        seq_slots, slot_min_win_pos);
                     return static_cast<int>(cudaGetLastError());
                 }
             }
             ds_launch_pdl(
                 indexer_topk_radix12_v2_kernel<false, false>, n_tokens, 256, 0, st,
                 pos_ids, score_scratch, nullptr, topk_idxs, window_size, ring_cap, index_topk,
-                compress_ratio, max_comp_len, score_stride, 0);
+                compress_ratio, max_comp_len, score_stride, 0,
+                seq_slots, slot_min_win_pos);
             return static_cast<int>(cudaGetLastError());
         }
         indexer_score_topk_bf16_kernel<INDEX_FP4><<<n_tokens, 256, 0, st>>>(
             q_idx_bf16, w_idx_f32, index_k_cache, page_table, max_pages, pos_ids, seq_slots, score_scratch, topk_idxs,
-            window_size, index_topk, compress_ratio, max_comp_len, index_n_heads, index_head_dim);
+            window_size, index_topk, compress_ratio, max_comp_len, index_n_heads, index_head_dim,
+            slot_min_win_pos);
         return static_cast<int>(cudaGetLastError());
     }
     if (cand_mode == 1) {
@@ -8640,14 +8871,16 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
                 ds_launch_pdl(
                     indexer_topk_stream_merge_kernel<true>, n_tokens, 256, 0, st,
                     pos_ids, reinterpret_cast<const float*>(split_cands), topk_idxs,
-                    window_size, ring_cap, compress_ratio, max_comp_len, n_splits * 1024, n_splits);
+                    window_size, ring_cap, compress_ratio, max_comp_len, n_splits * 1024, n_splits,
+                    seq_slots, slot_min_win_pos);
                 return static_cast<int>(cudaGetLastError());
             }
         }
         ds_launch_pdl(
             indexer_topk_radix12_v2_kernel<false, false>, n_tokens, 256, 0, st,
             pos_ids, score_scratch, nullptr, topk_idxs, window_size, ring_cap, index_topk,
-            compress_ratio, max_comp_len, score_stride, 0);
+            compress_ratio, max_comp_len, score_stride, 0,
+            seq_slots, slot_min_win_pos);
     } else {
         bool can_shared_tc5 = (n_tokens >= 32)
             && ((cand_block_stride <= cand_topk_blocks) || (score_stride > cand_topk_blocks * 8));
@@ -8661,7 +8894,8 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
             ds_launch_pdl(
                 indexer_topk_radix12_v2_kernel<true, true>, n_tokens, 256, 0, st,
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
-                window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
+                window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks,
+                seq_slots, slot_min_win_pos);
         } else if (n_tokens == 1 || (!INDEX_FP4 && n_tokens <= 12)) {
             int k_splits = max(1, 188 / n_tokens);
             dim3 grid_s(k_splits, n_tokens);
@@ -8672,7 +8906,8 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
             ds_launch_pdl(
                 indexer_topk_radix12_v2_kernel<false, true>, n_tokens, 256, 0, st,
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
-                window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
+                window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks,
+                seq_slots, slot_min_win_pos);
 #ifdef DS_ENABLE_TCGEN05
         } else if (can_shared_tc5) {
             ensure_idx_tc5_smem_attr();
@@ -8685,7 +8920,8 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
             ds_launch_pdl(
                 indexer_topk_radix12_v2_kernel<true, true>, n_tokens, 256, 0, st,
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
-                window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
+                window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks,
+                seq_slots, slot_min_win_pos);
 #endif
         } else {
             launch_indexer_score_qtiled<true, false, INDEX_FP4>(
@@ -8695,7 +8931,8 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
             ds_launch_pdl(
                 indexer_topk_radix12_v2_kernel<false, true>, n_tokens, 256, 0, st,
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
-                window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
+                window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks,
+                seq_slots, slot_min_win_pos);
         }
     }
     return static_cast<int>(cudaGetLastError());
@@ -9773,6 +10010,42 @@ int ds_indexer_score_topk_candidates_ring_fp4(
         cand_blocks, topk_idxs, n_tokens, window_size, ring_cap, index_topk, compress_ratio,
         max_comp_len, max_comp_len, max_cand_blocks, max_cand_blocks, cand_topk_blocks,
         cand_block_size, cand_mode, index_n_heads, index_head_dim, stream);
+}
+
+int ds_indexer_score_topk_candidates_ring_strided_fp4_paged_masked(
+    const uint16_t* q_idx_bf16,
+    const float* w_idx_f32,
+    const uint8_t* index_k_pool,
+    const int32_t* page_table,
+    int max_pages,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    const int32_t* slot_min_win_pos,
+    float* score_scratch,
+    float* cand_block_scores,
+    int32_t* cand_blocks,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int window_size,
+    int ring_cap,
+    int index_topk,
+    int compress_ratio,
+    int max_comp_len,
+    int score_stride,
+    int max_cand_blocks,
+    int cand_block_stride,
+    int cand_topk_blocks,
+    int cand_block_size,
+    int cand_mode,
+    int index_n_heads,
+    int index_head_dim,
+    ds_stream_t stream) {
+    return indexer_score_topk_candidates_ring_strided_impl<true>(
+        q_idx_bf16, w_idx_f32, index_k_pool, pos_ids, seq_slots, score_scratch, cand_block_scores,
+        cand_blocks, topk_idxs, n_tokens, window_size, ring_cap, index_topk, compress_ratio,
+        max_comp_len, score_stride, max_cand_blocks, cand_block_stride, cand_topk_blocks,
+        cand_block_size, cand_mode, index_n_heads, index_head_dim, stream, page_table, max_pages,
+        slot_min_win_pos);
 }
 
 int ds_indexer_score_topk_candidates_ring_strided_fp4_paged(

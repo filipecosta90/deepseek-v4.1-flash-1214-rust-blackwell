@@ -422,6 +422,16 @@ pub mod ffi {
             topk: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 56B: Vectorized 2-pass BF16 1-CTA-per-row radix Top-K extractor (`[n_rows, row_stride]` -> `[n_rows, topk]` packed `(f32_bits << 32) | local_v`).
+        pub fn ds_p2p_dspark_markov_extract_topk_bf16(
+            local_logits_bf16: *const u16,
+            out_topk_pairs: *mut u64,
+            n_rows: i32,
+            row_stride: i32,
+            local_vocab: i32,
+            topk: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Wave 32C: 1-CTA-per-stream fused Markov score + BAR1 P2P reduce over pre-filtered `topk` local candidates.
         pub fn ds_p2p_dspark_markov_step_topk_argmax_f32(
             rank: i32,
@@ -1367,6 +1377,36 @@ pub mod ffi {
             index_head_dim: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 56B: Paged two-level strided Lightning Indexer scoring over MXFP4 `index_k` with fused per-slot window masking.
+        pub fn ds_indexer_score_topk_candidates_ring_strided_fp4_paged_masked(
+            q_idx_bf16: *const u16,
+            w_idx_f32: *const f32,
+            index_k_pool: *const u8,
+            page_table: *const i32,
+            max_pages: i32,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            slot_min_win_pos: *const i32,
+            score_scratch: *mut f32,
+            cand_block_scores: *mut f32,
+            cand_blocks: *mut i32,
+            topk_idxs: *mut i32,
+            n_tokens: i32,
+            window_size: i32,
+            ring_cap: i32,
+            index_topk: i32,
+            compress_ratio: i32,
+            max_comp_len: i32,
+            score_stride: i32,
+            max_cand_blocks: i32,
+            cand_block_stride: i32,
+            cand_topk_blocks: i32,
+            cand_block_size: i32,
+            cand_mode: i32,
+            index_n_heads: i32,
+            index_head_dim: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Paged two-level strided Lightning Indexer scoring over MXFP4 `index_k` (`256` entries/page).
         pub fn ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
             q_idx_bf16: *const u16,
@@ -1749,6 +1789,46 @@ pub mod ffi {
             max_comp_len: i32,
             topk: i32,
             softmax_scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 56B: Build cross-layer GroupQ presched table ONCE per indexer layer (`L2,8,14,20,24,28,32,36`).
+        pub fn ds_mla_groupq_build_presched(
+            seq_slots: *const i32,
+            pos_ids: *const i32,
+            topk_idxs: *const i32,
+            comp_page_table: *const i32,
+            m: i32,
+            window_size: i32,
+            topk: i32,
+            q_grp: i32,
+            comp_max_pages: i32,
+            group_offset: i32,
+            fast_contig: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 56B: Extended paged dual-source Sparse MLA attention supporting cross-layer cached GroupQ presched.
+        pub fn ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged_ex(
+            q_bf16: *const u16,
+            win_kv_base: *const u8,
+            comp_kv_pool: *const u8,
+            comp_page_table: *const i32,
+            comp_max_pages: i32,
+            seq_slots: *const i32,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            o_groups: i32,
+            window_size: i32,
+            max_comp_len: i32,
+            topk: i32,
+            softmax_scale: f32,
+            use_cached_presched: i32,
+            presched_group_off: i32,
             stream: DsStream,
         ) -> i32;
         /// Paged dual-source Sparse MLA attention reading MXFP8 window + paged FP4-E4M3 main KV into prequant MXFP8 output.
@@ -11670,6 +11750,236 @@ mod tests {
                         }
                     }
                 }
+            }
+
+            // 5b. Wave 57A: Test 1-Hop Direct Copy-Engine All-Gather (>= 1.5 MB) and
+            //     4-Slice 1-Hop Direct Copy-Engine Q8 Reduce-Scatter (cur_tok = 512..1024, zero_src_f32=1),
+            //     including Ring -> Direct transition, zero-token rank, and CUDA Graph capture/replay!
+            let ce_patterns: Vec<Vec<i32>> = {
+                let mut asym = vec![0i32; n_gpus];
+                if n_gpus == 2 {
+                    asym[1] = 512;
+                } else if n_gpus == 3 {
+                    asym[1] = 320;
+                    asym[2] = 192;
+                } else {
+                    asym[1] = 320;
+                    asym[2] = 192;
+                    asym[3] = 128;
+                    for slot in asym.iter_mut().skip(4) {
+                        *slot = 64;
+                    }
+                }
+                let bal_per_rank = if n_gpus <= 4 { 256 } else { 128 };
+                vec![asym, vec![bal_per_rank; n_gpus]]
+            };
+            for pat in &ce_patterns {
+                let b_global: usize = pat.iter().map(|&c| usize::try_from(c).unwrap()).sum();
+                let hdim = 5120usize;
+                let row_bytes = hdim * std::mem::size_of::<u16>();
+                let n_slices = 4usize;
+                let col_len = hdim / n_slices;
+                let mut offsets = vec![0usize; n_gpus];
+                let mut cur = 0usize;
+                for r in 0..n_gpus {
+                    offsets[r] = cur;
+                    cur += usize::try_from(pat[r]).unwrap();
+                }
+                let mut d_local_src = Vec::with_capacity(n_gpus);
+                let mut d_global_dst = Vec::with_capacity(n_gpus);
+                let mut d_work_bf16 = Vec::with_capacity(n_gpus);
+                let mut d_src_f32 = Vec::with_capacity(n_gpus);
+                let mut d_rs_dst = Vec::with_capacity(n_gpus);
+                let mut st_ce = Vec::with_capacity(n_gpus);
+                for r in 0..n_gpus {
+                    mesh_big.set_rank_device(r).unwrap();
+                    let st = CudaStream::new_with_priority(StreamPriority::High).unwrap();
+                    let lb = usize::try_from(pat[r]).unwrap();
+                    let loc: Vec<u16> = (0..lb.max(1) * hdim)
+                        .map(|i| bf16::from_f32(((r + 1) as f32) * 0.5 + ((i % 23) as f32) * 0.0625).to_bits())
+                        .collect();
+                    let work: Vec<u16> = (0..b_global * hdim)
+                        .map(|i| bf16::from_f32(((r + 1) as f32) * 0.125 + ((i % 7) as f32) * 0.0625).to_bits())
+                        .collect();
+                    let f32v: Vec<f32> = (0..b_global * hdim)
+                        .map(|i| ((r + 2) as f32) * 0.25 + ((i % 11) as f32) * 0.03125)
+                        .collect();
+                    d_local_src.push(DeviceBuf::from_slice(&loc, &st).unwrap());
+                    d_global_dst.push(DeviceBuf::<u16>::alloc(b_global * hdim).unwrap());
+                    d_work_bf16.push(DeviceBuf::from_slice(&work, &st).unwrap());
+                    d_src_f32.push(DeviceBuf::from_slice(&f32v, &st).unwrap());
+                    d_rs_dst.push(DeviceBuf::<u16>::alloc(lb.max(1) * hdim).unwrap());
+                    st.sync().unwrap();
+                    st_ce.push(st);
+                }
+                std::thread::scope(|sc| {
+                    for r in 0..n_gpus {
+                        let ls = &d_local_src[r];
+                        let gd = &d_global_dst[r];
+                        let wb = &d_work_bf16[r];
+                        let sf = &d_src_f32[r];
+                        let rd = &d_rs_dst[r];
+                        let st = &st_ce[r];
+                        let dev_id = mesh_big.gpu_ids[r];
+                        sc.spawn(move || {
+                            check_cuda(unsafe { ffi::ds_cuda_set_device(dev_id) }, "set_dev").unwrap();
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_p2p_allgather_var_bytes(
+                                        i32::try_from(r).unwrap(),
+                                        ls.as_ptr().cast::<u8>(),
+                                        gd.as_ptr().cast_mut().cast::<u8>(),
+                                        pat.as_ptr(),
+                                        i32::try_from(row_bytes).unwrap(),
+                                        st.raw(),
+                                    )
+                                },
+                                "p2p_direct_ce_ag",
+                            )
+                            .unwrap();
+                            for sl in 0..n_slices {
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_p2p_reducescatter_var_colslice_add_f32_to_bf16_zero_f32(
+                                            i32::try_from(r).unwrap(),
+                                            wb.as_ptr().cast_mut(),
+                                            sf.as_ptr().cast_mut(),
+                                            rd.as_ptr().cast_mut(),
+                                            pat.as_ptr(),
+                                            i32::try_from(hdim).unwrap(),
+                                            i32::try_from(sl * col_len).unwrap(),
+                                            i32::try_from(col_len).unwrap(),
+                                            1,
+                                            st.raw(),
+                                        )
+                                    },
+                                    "p2p_ce_rs_colslice",
+                                )
+                                .unwrap();
+                            }
+                            st.sync().unwrap();
+                        });
+                    }
+                });
+                for r in 0..n_gpus {
+                    mesh_big.set_rank_device(r).unwrap();
+                    let mut got_ag = vec![0u16; b_global * hdim];
+                    d_global_dst[r].copy_to_host(&mut got_ag, &st_ce[r]).unwrap();
+                    let mut got_f32_zeroed = vec![1.0f32; b_global * hdim];
+                    d_src_f32[r].copy_to_host(&mut got_f32_zeroed, &st_ce[r]).unwrap();
+                    st_ce[r].sync().unwrap();
+                    assert!(
+                        got_f32_zeroed.iter().all(|&v| v == 0.0),
+                        "N={n_gpus} pat={pat:?} CE-RS rank={r} did not zero src_f32 completely"
+                    );
+                    for owner in 0..n_gpus {
+                        let lb = usize::try_from(pat[owner]).unwrap();
+                        if lb == 0 {
+                            continue;
+                        }
+                        for row_off in [0, lb / 2, lb - 1] {
+                            for col in [0, 17, 1280, 2560, 3840, hdim - 1] {
+                                let gidx = (offsets[owner] + row_off) * hdim + col;
+                                let lidx = row_off * hdim + col;
+                                let exp = bf16::from_f32(
+                                    ((owner + 1) as f32) * 0.5 + ((lidx % 23) as f32) * 0.0625,
+                                )
+                                .to_bits();
+                                assert_eq!(
+                                    got_ag[gidx], exp,
+                                    "N={n_gpus} pat={pat:?} Direct CE-AG rank={r} owner={owner} row={row_off} col={col}"
+                                );
+                            }
+                        }
+                    }
+                    let my_lb = usize::try_from(pat[r]).unwrap();
+                    if my_lb > 0 {
+                        let mut got_rs = vec![0u16; my_lb * hdim];
+                        d_rs_dst[r].copy_to_host(&mut got_rs, &st_ce[r]).unwrap();
+                        st_ce[r].sync().unwrap();
+                        for row_off in [0, my_lb / 2, my_lb - 1] {
+                            for col in [0, 31, 1279, 1280, 2559, 2560, 3839, 3840, hdim - 1] {
+                                let gidx = (offsets[r] + row_off) * hdim + col;
+                                let mut exp = 0.0f32;
+                                for p in 0..n_gpus {
+                                    let wv = bf16::from_f32(
+                                        ((p + 1) as f32) * 0.125 + ((gidx % 7) as f32) * 0.0625,
+                                    )
+                                    .to_f32();
+                                    let fv = ((p + 2) as f32) * 0.25 + ((gidx % 11) as f32) * 0.03125;
+                                    exp += wv + fv;
+                                }
+                                let g = bf16::from_bits(got_rs[row_off * hdim + col]).to_f32();
+                                assert!(
+                                    (g - exp).abs() <= 0.125,
+                                    "N={n_gpus} pat={pat:?} CE-RS rank={r} row={row_off} col={col} got={g} exp={exp}"
+                                );
+                            }
+                        }
+                    }
+                }
+                // Verify CUDA Graph capture + replay for Direct CE-AG + 4-slice Direct CE-RS.
+                let mut g_ce = Vec::with_capacity(n_gpus);
+                for r in 0..n_gpus {
+                    mesh_big.set_rank_device(r).unwrap();
+                    let ls_ptr = d_local_src[r].as_ptr().cast::<u8>();
+                    let gd_ptr = d_global_dst[r].as_ptr().cast_mut().cast::<u8>();
+                    let wb_ptr = d_work_bf16[r].as_ptr().cast_mut();
+                    let sf_ptr = d_src_f32[r].as_ptr().cast_mut();
+                    let rd_ptr = d_rs_dst[r].as_ptr().cast_mut();
+                    g_ce.push(
+                        CudaGraphExec::capture(&st_ce[r], |st| {
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_p2p_allgather_var_bytes(
+                                        i32::try_from(r).unwrap(),
+                                        ls_ptr,
+                                        gd_ptr,
+                                        pat.as_ptr(),
+                                        i32::try_from(row_bytes).unwrap(),
+                                        st.raw(),
+                                    )
+                                },
+                                "p2p_direct_ce_ag_graph",
+                            )?;
+                            for sl in 0..n_slices {
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_p2p_reducescatter_var_colslice_add_f32_to_bf16_zero_f32(
+                                            i32::try_from(r).unwrap(),
+                                            wb_ptr,
+                                            sf_ptr,
+                                            rd_ptr,
+                                            pat.as_ptr(),
+                                            i32::try_from(hdim).unwrap(),
+                                            i32::try_from(sl * col_len).unwrap(),
+                                            i32::try_from(col_len).unwrap(),
+                                            1,
+                                            st.raw(),
+                                        )
+                                    },
+                                    "p2p_ce_rs_colslice_graph",
+                                )?;
+                            }
+                            Ok(())
+                        })
+                        .unwrap(),
+                    );
+                }
+                std::thread::scope(|sc| {
+                    for r in 0..n_gpus {
+                        let gr = &g_ce[r];
+                        let st = &st_ce[r];
+                        let dev_id = mesh_big.gpu_ids[r];
+                        sc.spawn(move || {
+                            check_cuda(unsafe { ffi::ds_cuda_set_device(dev_id) }, "set_dev").unwrap();
+                            for _ in 0..4 {
+                                gr.launch(st).unwrap();
+                            }
+                            st.sync().unwrap();
+                        });
+                    }
+                });
             }
 
             // 6. Test Arbitrary-N 8-byte/row Sharded Greedy Argmax (M=64, local_vocab=4096)!

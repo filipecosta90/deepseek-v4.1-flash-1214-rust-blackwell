@@ -451,6 +451,15 @@ static inline bool sm120_mxfp8_m64_enabled() {
     return enabled;
 }
 
+static inline bool sm120_wob_sk2_enabled() {
+    static bool enabled = []() {
+        const char* v = getenv("SAGE_WOB_SK2");
+        if (!v || !*v) return false; // Opt-in: live A/B on 4x RTX PRO 6000 showed wo_a_wo_b 0.90 ms (off) vs 0.98 ms (on)
+        return strcmp(v, "1") == 0 || strcmp(v, "true") == 0;
+    }();
+    return enabled;
+}
+
 static inline int sm120_mxfp8_m_tiles(int m) {
     if (m <= 16) return 1;
     if (m <= 64 && sm120_mxfp8_m64_enabled()) return 1;
@@ -1529,8 +1538,14 @@ static inline cudaError_t launch_sm120_mxfp8_smallm_swizzled(
     }
 
     // 2) NW2_KW2 (NT=16, 2x less s_a traffic & 2x fewer barriers than NW1_KW4) without Split-K:
-    //    Covers Narrow-TP4 wq_b [8192, 1280] (512 CTAs) and wo_b_tp [5120, 2048] (320..640 CTAs)!
-    if ((n & 15) == 0 && k >= 1024 && (n >> 4) * m_tiles >= 300) {
+    //    Covers Narrow-TP4 wq_b [8192, 1280] (512 CTAs) and wo_b_tp [5120, 2048] (when m > 16 or SK2 off).
+    const bool wob_prefer_sk2 = sm120_wob_sk2_enabled()
+        && m <= 16
+        && splitk_ws != nullptr
+        && (k & 127) == 0
+        && (k >> 7) >= 16
+        && (n >> 4) * m_tiles < 2 * sm_count;
+    if (!wob_prefer_sk2 && (n & 15) == 0 && k >= 1024 && (n >> 4) * m_tiles >= 300) {
         return dispatch_sm120_mxfp8_smallm_mtile<2, 2, false>(
             a_fp8, a_sf_sw, b_fp8, b_sf_sw, c_bf16, nullptr, nullptr,
             m, n, k, pad_k, k, 0, pad_k, out_ld, 1, st);
@@ -1661,11 +1676,11 @@ __device__ __forceinline__ void sm120_mma_m16n8k32_e4m3_e2m1_bid_lt(
           "r"(sfb), "h"(bid), "h"(z));
 }
 
-// Wave 32C: Native Blackwell SM120 5th-Gen Block-Scaled Tensor Core MXFP8 x MXFP4 small-M GEMM
-// outputting FP32 logits [m, n] (m <= 16, n % 32 == 0, k % 128 == 0).
-// Clones sm120_mxfp8_smallm_swizzled_sk_kernel<4, 1, 4> reading HALF the weight bytes per K-tile
-// (64 B packed MXFP4 per row per K=128 tile -> ~65 us on 32,384 x 5120 draft lm_head!).
-template <int NWARPS, int KWARPS, int STAGES = 4>
+// Wave 32C + Wave 55C: Native Blackwell SM120 5th-Gen Block-Scaled Tensor Core MXFP8 x MXFP4 GEMM
+// outputting FP32 logits [m, n] (m <= 64, n % 32 == 0, k % 128 == 0) with M_TILE in {8, 16, 32, 64},
+// 2-tile pre-PDL static weight preload, and 3-stage cp.async lookahead!
+// Reads 83 MiB MXFP4 ONCE at c1 (m=5/7) and c8 (m=56) vs 331.6 MiB BF16 (4.0x less HBM traffic!).
+template <int NWARPS, int KWARPS, int STAGES = 4, int M_TILE = 16>
 __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp4_smallm_swizzled_f32_kernel(
     const uint8_t* __restrict__ a_fp8,
     const uint8_t* __restrict__ a_sf_sw,
@@ -1675,6 +1690,10 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp4_smallm_swizz
     int m, int n, int k, int pad_k) {
     constexpr int NT = NWARPS * 8;
     constexpr int THREADS = NWARPS * KWARPS * 32;
+    constexpr int A_ROWS = M_TILE;
+    constexpr int A_SF_ROWS = (M_TILE > 32) ? 32 : M_TILE;
+    constexpr int M_ITERS = (M_TILE > 16) ? (M_TILE / 16) : 1;
+    constexpr bool M_LE_8 = (M_TILE == 8);
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -1684,33 +1703,30 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp4_smallm_swizz
     const int kg = lane & 3;
     const int cta_n0 = blockIdx.x * NT;
     const int n0 = cta_n0 + nw * 8;
-    const int m0 = blockIdx.y * 16;
+    const int m0 = blockIdx.y * M_TILE;
     if (cta_n0 >= n) return;
 
-    __shared__ alignas(128) uint8_t s_b[STAGES][NT][80];
-    __shared__ alignas(128) uint8_t s_a[STAGES][16][144];
+    struct PipeSmem {
+        uint8_t b[STAGES][NT][80];
+        uint8_t a[STAGES][A_ROWS][144];
+        uint32_t bsf[STAGES][NT][4];
+        uint32_t asf[STAGES][A_SF_ROWS][4];
+    };
+    __shared__ alignas(128) PipeSmem smem;
 
     const int k_tiles = k >> 7;
     const int k_half = k >> 1;
-    const int r_lo = m0 + g;
-    const int r_hi = m0 + g + 8;
-    const int r_sf = m0 + g + ((lane & 1) << 3);
-    const int bn = n0 + g;
-
-    const size_t b_sf_base = static_cast<size_t>(bn >> 7) * (pad_k >> 2) * 512
-                           + static_cast<size_t>(bn & 31) * 16
-                           + static_cast<size_t>((bn & 127) >> 5) * 4;
-    const size_t a_sf_base = (r_sf < m)
-        ? (static_cast<size_t>(r_sf >> 7) * (pad_k >> 2) * 512
-           + static_cast<size_t>(r_sf & 31) * 16
-           + static_cast<size_t>((r_sf & 127) >> 5) * 4)
-        : 0;
+    const size_t b_sf_cta_base = static_cast<size_t>(cta_n0 >> 7) * (pad_k >> 2) * 512
+                               + static_cast<size_t>(cta_n0 & 31) * 16;
+    const int b_sf_r4 = (cta_n0 & 127) >> 5;
+    const size_t a_sf_cta_base = static_cast<size_t>(m0 >> 7) * (pad_k >> 2) * 512
+                               + static_cast<size_t>(m0 & 31) * 16;
+    const int a_sf_r4 = (m0 & 127) >> 5;
 
     const uint64_t policy_ef = sm120_lt_l2_evict_first();
     const uint64_t policy_el = sm120_lt_l2_evict_last();
 
-    auto issue_tile = [&](int kt, int stg) {
-        const int k_off_a = kt << 7;
+    auto issue_b_tile = [&](int kt, int stg) {
         const int k_off_b = kt << 6;
 #pragma unroll
         for (int idx = tid; idx < NT * 4; idx += THREADS) {
@@ -1718,101 +1734,165 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp4_smallm_swizz
             int col16 = idx & 3;
             if (cta_n0 + row < n) {
                 sm120_cp_async_16_cg_ef(
-                    &s_b[stg][row][col16 << 4],
+                    &smem.b[stg][row][col16 << 4],
                     b_fp4 + static_cast<size_t>(cta_n0 + row) * k_half + k_off_b + (col16 << 4),
                     policy_ef);
             }
         }
+        if (tid < NT && cta_n0 + tid < n) {
+            sm120_cp_async_16_cg_ef(
+                &smem.bsf[stg][tid][0],
+                b_sf_sw + b_sf_cta_base + (static_cast<size_t>(kt) << 9) + (static_cast<size_t>(tid) << 4),
+                policy_ef);
+        }
+    };
+
+    auto issue_a_tile = [&](int kt, int stg) {
+        const int k_off_a = kt << 7;
 #pragma unroll
-        for (int idx = tid; idx < 16 * 8; idx += THREADS) {
+        for (int idx = tid; idx < A_ROWS * 8; idx += THREADS) {
             int row = idx >> 3;
             int col16 = idx & 7;
             if (m0 + row < m) {
                 sm120_cp_async_16_ca_el(
-                    &s_a[stg][row][col16 << 4],
+                    &smem.a[stg][row][col16 << 4],
                     a_fp8 + static_cast<size_t>(m0 + row) * k + k_off_a + (col16 << 4),
                     policy_el);
             } else {
-                *reinterpret_cast<uint4*>(&s_a[stg][row][col16 << 4]) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&smem.a[stg][row][col16 << 4]) = make_uint4(0u, 0u, 0u, 0u);
             }
         }
-        sm120_cp_async_commit();
+        const int a_sf_row = tid - (THREADS - 32);
+        if (a_sf_row >= 0 && a_sf_row < A_SF_ROWS) {
+            if (m0 + a_sf_row < m) {
+                sm120_cp_async_16_ca_el(
+                    &smem.asf[stg][a_sf_row][0],
+                    a_sf_sw + a_sf_cta_base + (static_cast<size_t>(kt) << 9) + (static_cast<size_t>(a_sf_row) << 4),
+                    policy_el);
+            } else {
+                smem.asf[stg][a_sf_row][a_sf_r4] = 0x7F7F7F7Fu;
+                if constexpr (M_TILE > 32) {
+                    smem.asf[stg][a_sf_row][a_sf_r4 + 1] = 0x7F7F7F7Fu;
+                }
+            }
+        }
     };
 
+    if (k_tiles > 0) issue_b_tile(0, 0);
+    if (k_tiles > 1) issue_b_tile(1, 1);
     ds_pdl_wait();
-#pragma unroll
-    for (int s = 0; s < STAGES - 1; ++s) {
-        if (s < k_tiles) issue_tile(s, s);
+    if (k_tiles > 0) {
+        issue_a_tile(0, 0);
+        sm120_cp_async_commit();
+    }
+    if (k_tiles > 1) {
+        issue_a_tile(1, 1);
+        sm120_cp_async_commit();
+    }
+    if constexpr (STAGES == 4) {
+        if (k_tiles > 2) {
+            issue_b_tile(2, 2);
+            issue_a_tile(2, 2);
+            sm120_cp_async_commit();
+        }
     }
 
-    float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+    float d0[M_ITERS], d1[M_ITERS], d2[M_ITERS], d3[M_ITERS];
+#pragma unroll
+    for (int mi = 0; mi < M_ITERS; ++mi) {
+        d0[mi] = 0.f; d1[mi] = 0.f; d2[mi] = 0.f; d3[mi] = 0.f;
+    }
     constexpr int KB_PER_W = 4 / KWARPS;
     const int kb_w0 = kw * KB_PER_W;
 
     for (int kt = 0; kt < k_tiles; ++kt) {
-        int next_kt = kt + (STAGES - 1);
-        if (next_kt < k_tiles) {
-            issue_tile(next_kt, next_kt % STAGES);
-            sm120_cp_async_wait<STAGES - 2>();
+        if constexpr (STAGES == 4) {
+            const int next_kt = kt + 3;
+            if (next_kt < k_tiles) {
+                if (kt > 0) __syncthreads();
+                issue_b_tile(next_kt, next_kt & 3);
+                issue_a_tile(next_kt, next_kt & 3);
+                sm120_cp_async_commit();
+                sm120_cp_async_wait<3>();
+            } else if (kt + 2 < k_tiles) {
+                sm120_cp_async_wait<2>();
+            } else if (kt + 1 < k_tiles) {
+                sm120_cp_async_wait<1>();
+            } else {
+                sm120_cp_async_wait<0>();
+            }
         } else {
-            sm120_cp_async_wait<0>();
+            const int next_kt = kt + 2;
+            if (next_kt < k_tiles) {
+                if (kt > 0) __syncthreads();
+                const int next_stg = next_kt % STAGES;
+                issue_b_tile(next_kt, next_stg);
+                issue_a_tile(next_kt, next_stg);
+                sm120_cp_async_commit();
+                sm120_cp_async_wait<2>();
+            } else if (kt + 1 < k_tiles) {
+                sm120_cp_async_wait<1>();
+            } else {
+                sm120_cp_async_wait<0>();
+            }
         }
         __syncthreads();
 
-        int stg = kt % STAGES;
-        uint32_t b_sf4 = (bn < n)
-            ? sm120_ld_u32_ef(
-                reinterpret_cast<const uint32_t*>(b_sf_sw + b_sf_base + (static_cast<size_t>(kt) << 9)),
-                policy_ef)
-            : 0x7F7F7F7Fu;
-        uint32_t a_sf4 = (r_sf < m)
-            ? __ldg(reinterpret_cast<const uint32_t*>(a_sf_sw + a_sf_base + (static_cast<size_t>(kt) << 9)))
-            : 0x7F7F7F7Fu;
+        const int stg = (STAGES == 4) ? (kt & 3) : (kt % STAGES);
+        const uint32_t b_sf4 = (n0 + g < n) ? smem.bsf[stg][nw * 8 + g][b_sf_r4] : 0x7F7F7F7Fu;
+        uint32_t a_sf4[M_ITERS];
+#pragma unroll
+        for (int mi = 0; mi < M_ITERS; ++mi) {
+            const int r_sf_local = mi * 16 + g + ((lane & 1) << 3);
+            const int r_sf_global = m0 + r_sf_local;
+            if constexpr (M_TILE > 32) {
+                a_sf4[mi] = (r_sf_global < m)
+                    ? smem.asf[stg][r_sf_local & 31][a_sf_r4 + (r_sf_local >> 5)]
+                    : 0x7F7F7F7Fu;
+            } else {
+                a_sf4[mi] = (r_sf_global < m)
+                    ? smem.asf[stg][M_LE_8 ? g : r_sf_local][a_sf_r4]
+                    : 0x7F7F7F7Fu;
+            }
+        }
 
 #pragma unroll
         for (int sub = 0; sub < KB_PER_W; ++sub) {
-            int kb_in = kb_w0 + sub;
-            int coff_a = (kb_in << 5) + (kg << 2);
-            int coff_b = (kb_in << 4) + (kg << 1);
-            uint16_t raw0 = *reinterpret_cast<const uint16_t*>(&s_b[stg][nw * 8 + g][coff_b]);
-            uint16_t raw1 = *reinterpret_cast<const uint16_t*>(&s_b[stg][nw * 8 + g][coff_b + 8]);
-            uint32_t b0 = sm120_unpack_4x_fp4_to_b8_lt(raw0);
-            uint32_t b1 = sm120_unpack_4x_fp4_to_b8_lt(raw1);
-            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_a[stg][g][coff_a]);
-            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_a[stg][g][coff_a + 16]);
-            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_a[stg][g + 8][coff_a]);
-            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_a[stg][g + 8][coff_a + 16]);
-            sm120_mma_m16n8k32_e4m3_e2m1_bid_lt(
-                d0, d1, d2, d3, a0, a1, a2, a3, b0, b1,
-                a_sf4, b_sf4, static_cast<uint16_t>(kb_in));
+            const int kb_in = kb_w0 + sub;
+            const int coff_a = (kb_in << 5) + (kg << 2);
+            const int coff_b = (kb_in << 4) + (kg << 1);
+            const uint16_t raw0 = *reinterpret_cast<const uint16_t*>(&smem.b[stg][nw * 8 + g][coff_b]);
+            const uint16_t raw1 = *reinterpret_cast<const uint16_t*>(&smem.b[stg][nw * 8 + g][coff_b + 8]);
+            const uint32_t b0 = sm120_unpack_4x_fp4_to_b8_lt(raw0);
+            const uint32_t b1 = sm120_unpack_4x_fp4_to_b8_lt(raw1);
+#pragma unroll
+            for (int mi = 0; mi < M_ITERS; ++mi) {
+                const int a_row0 = mi * 16 + g;
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smem.a[stg][a_row0][coff_a]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smem.a[stg][a_row0][coff_a + 16]);
+                const uint32_t a1 = M_LE_8 ? 0u : *reinterpret_cast<const uint32_t*>(&smem.a[stg][a_row0 + 8][coff_a]);
+                const uint32_t a3 = M_LE_8 ? 0u : *reinterpret_cast<const uint32_t*>(&smem.a[stg][a_row0 + 8][coff_a + 16]);
+                sm120_mma_m16n8k32_e4m3_e2m1_bid_lt(
+                    d0[mi], d1[mi], d2[mi], d3[mi], a0, a1, a2, a3, b0, b1,
+                    a_sf4[mi], b_sf4, static_cast<uint16_t>(kb_in));
+            }
         }
-        __syncthreads();
     }
     sm120_cp_async_wait<0>();
 
-    if constexpr (KWARPS > 1) {
-        __shared__ float4 s_red[NWARPS][KWARPS][32];
-        s_red[nw][kw][lane] = make_float4(d0, d1, d2, d3);
-        __syncthreads();
-        if (kw == 0) {
-#pragma unroll
-            for (int w = 1; w < KWARPS; ++w) {
-                float4 v = s_red[nw][w][lane];
-                d0 += v.x; d1 += v.y; d2 += v.z; d3 += v.w;
-            }
-        } else {
-            return;
-        }
-    }
-
     if (n0 < n) {
-        if (r_lo < m) {
-            *reinterpret_cast<float2*>(c_f32 + static_cast<size_t>(r_lo) * n + n0 + (kg << 1)) =
-                make_float2(d0, d1);
-        }
-        if (r_hi < m) {
-            *reinterpret_cast<float2*>(c_f32 + static_cast<size_t>(r_hi) * n + n0 + (kg << 1)) =
-                make_float2(d2, d3);
+#pragma unroll
+        for (int mi = 0; mi < M_ITERS; ++mi) {
+            const int r_lo = m0 + mi * 16 + g;
+            const int r_hi = r_lo + 8;
+            if (r_lo < m) {
+                *reinterpret_cast<float2*>(c_f32 + static_cast<size_t>(r_lo) * n + n0 + (kg << 1)) =
+                    make_float2(d0[mi], d1[mi]);
+            }
+            if (!M_LE_8 && r_hi < m) {
+                *reinterpret_cast<float2*>(c_f32 + static_cast<size_t>(r_hi) * n + n0 + (kg << 1)) =
+                    make_float2(d2[mi], d3[mi]);
+            }
         }
     }
     ds_pdl_trigger();
@@ -4314,7 +4394,7 @@ int ds_sm120_mxfp4_smallm_gemm_f32(
     int k,
     ds_stream_t stream) {
     if (m <= 0 || n <= 0) return 0;
-    if (m > 16 || (n & 31) != 0 || k <= 0 || (k & 127) != 0) {
+    if (m > 64 || (n & 31) != 0 || k <= 0 || (k & 127) != 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     lt_ctx().ensure_init();
@@ -4324,16 +4404,34 @@ int ds_sm120_mxfp4_smallm_gemm_f32(
 
 #ifndef DS_ENABLE_TCGEN05
     if (a_bf16 != nullptr) {
-        int blks_per_cta = 8;
+        int blks_per_cta = (m >= 32) ? 32 : 8;
         dim3 qgrid((k_blks + blks_per_cta - 1) / blks_per_cta, m);
         cudaError_t qerr = ds_launch_pdl(
             act_quant_mxfp8_swizzled_kernel, qgrid, blks_per_cta * 4, 0, st,
             a_bf16, lt_ctx().act_fp8, lt_ctx().act_sf, m, k, pad_k);
         if (qerr != cudaSuccess) return static_cast<int>(qerr);
     }
-    dim3 grid(n >> 5, (m + 15) >> 4);
+    if (m <= 8) {
+        dim3 grid(n >> 5, 1);
+        return static_cast<int>(ds_launch_pdl(
+            sm120_mxfp4_smallm_swizzled_f32_kernel<4, 1, 4, 8>, grid, 128, 0, st,
+            lt_ctx().act_fp8, lt_ctx().act_sf, b_mxfp4, b_scale_swizzled, c_f32, m, n, k, pad_k));
+    }
+    if (m <= 16) {
+        dim3 grid(n >> 5, 1);
+        return static_cast<int>(ds_launch_pdl(
+            sm120_mxfp4_smallm_swizzled_f32_kernel<4, 1, 4, 16>, grid, 128, 0, st,
+            lt_ctx().act_fp8, lt_ctx().act_sf, b_mxfp4, b_scale_swizzled, c_f32, m, n, k, pad_k));
+    }
+    if (m <= 32) {
+        dim3 grid(n >> 5, 1);
+        return static_cast<int>(ds_launch_pdl(
+            sm120_mxfp4_smallm_swizzled_f32_kernel<4, 1, 4, 32>, grid, 128, 0, st,
+            lt_ctx().act_fp8, lt_ctx().act_sf, b_mxfp4, b_scale_swizzled, c_f32, m, n, k, pad_k));
+    }
+    dim3 grid(n >> 5, 1);
     return static_cast<int>(ds_launch_pdl(
-        sm120_mxfp4_smallm_swizzled_f32_kernel<4, 1, 4>, grid, 128, 0, st,
+        sm120_mxfp4_smallm_swizzled_f32_kernel<4, 1, 3, 64>, grid, 128, 0, st,
         lt_ctx().act_fp8, lt_ctx().act_sf, b_mxfp4, b_scale_swizzled, c_f32, m, n, k, pad_k));
 #else
     if (a_bf16 == nullptr) return static_cast<int>(cudaErrorInvalidValue);
