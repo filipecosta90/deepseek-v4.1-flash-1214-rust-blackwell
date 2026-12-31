@@ -241,12 +241,15 @@ impl KvPageTableCore {
             self.max_pages
         );
         let row = &page_table[slot * self.max_pages..slot * self.max_pages + n_pages];
-        let mut out = Vec::with_capacity(n_pages);
-        for (lp, &phys_i) in row.iter().enumerate() {
-            ensure!(
-                phys_i >= 0,
+        // A failed save returns no page list for the caller to release. Check the
+        // entire span before acquiring the first reference or updating statistics.
+        if let Some(lp) = row.iter().position(|&phys| phys < 0) {
+            anyhow::bail!(
                 "save_snapshot_pages: slot {slot} logical page {lp} is unmapped (comp_len={comp_len})"
             );
+        }
+        let mut out = Vec::with_capacity(n_pages);
+        for &phys_i in row {
             let phys = u32::try_from(phys_i).expect("checked non-negative");
             self.retain_page(phys);
             self.total_zero_copy_shares = self.total_zero_copy_shares.saturating_add(1);
@@ -785,6 +788,33 @@ mod tests {
         }
         assert_eq!(core.used_pages(), active);
         assert_eq!(core.free_pages() + active, core.num_phys_pages);
+    }
+
+    #[test]
+    fn failed_snapshot_save_leaves_no_partial_references() {
+        for hole in 0..4 {
+            let mut core = KvPageTableCore::new(2, 4, 4, 4).unwrap();
+            let mut table = [-1; 8];
+            for lp in 0..4 {
+                if lp != hole {
+                    core.ensure_writable_page(&mut table, 1, lp);
+                }
+            }
+            let len = 3 * KV_PAGE_SIZE + 1;
+            let before = table;
+            assert!(core.save_snapshot_pages(&table, 1, len).is_err());
+            assert_eq!(table, before);
+            assert_conservation(&core, &table, &[]);
+            assert_eq!(core.total_zero_copy_shares, 0);
+
+            core.ensure_writable_page(&mut table, 1, hole);
+            let pages = core.save_snapshot_pages(&table, 1, len).unwrap();
+            assert_eq!(pages.len(), 4);
+            core.release_slot(&mut table, 1);
+            assert_conservation(&core, &table, std::slice::from_ref(&pages));
+            core.release_snapshot_pages(&pages);
+            assert_eq!(core.free_pages(), 4);
+        }
     }
 
     #[test]
