@@ -6185,7 +6185,7 @@ impl Gb300ModelRunner {
                             // touch unmapped pages or any real sequence's KV cache.
                             let dummy_slot = max_batch - 1;
                             for src in &mut scratch.paged_kv {
-                                let ok = src.ensure_writable_page(dummy_slot, 0, 0, &stream);
+                                let ok = src.ensure_writable_page(dummy_slot, 0, 0, &stream)?;
                                 ensure!(
                                     ok,
                                     "failed to reserve dummy KV page 0 for slot {dummy_slot}"

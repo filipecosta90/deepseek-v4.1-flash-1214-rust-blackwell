@@ -8513,7 +8513,8 @@ impl Gb300ModelRunner {
                     continue;
                 }
                 for lp in 0..n_pages {
-                    while !self.scratch.paged_kv[src].ensure_writable_page(ms, lp, 0, &self.stream)
+                    while !self.scratch.paged_kv[src]
+                        .ensure_writable_page(ms, lp, 0, &self.stream)?
                     {
                         if !self.evict_one_prefix_snapshot() {
                             anyhow::bail!(
@@ -8986,10 +8987,13 @@ impl Gb300ModelRunner {
                 seq_slots: std::mem::take(&mut per_rank_slots[wi + 1]),
             });
         }
-        self.ensure_local_kv_pages_writable_batch(pos_ids, &per_rank_slots[0])?;
+        let mut result =
+            self.ensure_local_kv_pages_writable_batch(pos_ids, &per_rank_slots[0]);
+        // Join every dispatched worker even if Rank 0 failed so EpChannel never desyncs.
         if let Some(ref pool) = self.ep_pool {
-            pool.wait_all()?;
+            result = result.and(pool.wait_all());
         }
+        result?;
         for (&pos_i, &slot_i) in pos_ids.iter().zip(seq_slots.iter()) {
             if pos_i < 0 || slot_i < 0 {
                 continue;

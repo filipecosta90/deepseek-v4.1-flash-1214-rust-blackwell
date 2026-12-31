@@ -1062,15 +1062,17 @@ impl Gb300ModelRunner {
                     }
                 }
             }
-            self.ensure_local_kv_pages_writable_batch(&per_rank_pos[0], &per_rank_slots[0])?;
+            let mut result =
+                self.ensure_local_kv_pages_writable_batch(&per_rank_pos[0], &per_rank_slots[0]);
+            // Join every dispatched worker even if a local or earlier worker copy failed.
             if let Some(ref pool) = self.ep_pool {
                 for r in 1..ep_n {
                     if dispatched[r] {
-                        pool.wait_one(r - 1)?;
+                        result = result.and(pool.wait_one(r - 1));
                     }
                 }
             }
-            return Ok(());
+            return result;
         }
         self.ensure_local_kv_pages_writable_batch(pos_ids, seq_slots)?;
         if let Some(ref mut pool) = self.ep_pool {
@@ -1115,7 +1117,7 @@ impl Gb300ModelRunner {
                 } else {
                     KV_PAGE_SIZE
                 };
-                while !self.scratch.paged_kv[src].ensure_writable_page(slot, lp, copy_entries, &self.stream) {
+                while !self.scratch.paged_kv[src].ensure_writable_page(slot, lp, copy_entries, &self.stream)? {
                     if !self.evict_one_prefix_snapshot() {
                         anyhow::bail!(
                             "paged KV pool exhausted for src={src} slot={slot} logical_page={lp}"
@@ -1171,7 +1173,7 @@ impl Gb300ModelRunner {
                     } else {
                         0
                     };
-                    while !self.scratch.paged_kv[src].ensure_writable_page(seq_slot, lp, copy_entries, &self.stream) {
+                    while !self.scratch.paged_kv[src].ensure_writable_page(seq_slot, lp, copy_entries, &self.stream)? {
                         if !self.evict_one_prefix_snapshot() {
                             anyhow::bail!(
                                 "paged KV pool exhausted for src={src} slot={seq_slot} logical_page={lp}"
@@ -1201,7 +1203,7 @@ impl Gb300ModelRunner {
                 } else {
                     0
                 };
-                while !self.scratch.paged_kv[src].ensure_writable_page(seq_slot, lp, copy_entries, &self.stream) {
+                while !self.scratch.paged_kv[src].ensure_writable_page(seq_slot, lp, copy_entries, &self.stream)? {
                     if !self.evict_one_prefix_snapshot() {
                         anyhow::bail!(
                             "paged KV pool exhausted for src={src} slot={seq_slot} logical_page={lp}"
@@ -3103,7 +3105,7 @@ impl Gb300ModelRunner {
                     lp,
                     copy_entries,
                     &self.stream,
-                ) {
+                )? {
                     if !self.evict_one_prefix_snapshot() {
                         return Ok(false);
                     }

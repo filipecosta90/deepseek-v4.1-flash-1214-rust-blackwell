@@ -277,7 +277,7 @@ impl Gb300ModelRunner {
                 for src in 0..self.scratch.paged_kv.len() {
                     self.scratch.paged_kv[src].release_slot(tp_slot);
                     while !self.scratch.paged_kv[src]
-                        .ensure_writable_page(tp_slot, 0, 0, &self.stream)
+                        .ensure_writable_page(tp_slot, 0, 0, &self.stream)?
                     {
                         if !self.evict_one_prefix_snapshot() {
                             bail!(
@@ -323,7 +323,7 @@ impl Gb300ModelRunner {
                     lp,
                     copy_entries,
                     &self.stream,
-                ) {
+                )? {
                     if !self.evict_one_prefix_snapshot() {
                         bail!(
                             "tp_prefill paged KV pool exhausted on rank={} src={src} slot={kv_slot} logical_page={lp}",
