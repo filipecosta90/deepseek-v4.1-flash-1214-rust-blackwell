@@ -1122,6 +1122,20 @@ int ds_cublaslt_grouped_wo_a_mxfp8_prequant(
     int group_in_dim,
     ds_stream_t stream);
 
+int ds_cublaslt_grouped_wo_a_wo_b_mxfp8_prequant(
+    const uint8_t* wo_a_fp8,
+    const uint8_t* wo_a_scale_swizzled,
+    const uint8_t* wo_b_fp8,
+    const uint8_t* wo_b_scale_swizzled,
+    uint16_t* o_lora_scratch_bf16,
+    uint16_t* out_bf16,
+    int m,
+    int o_groups,
+    int o_lora_rank,
+    int group_in_dim,
+    int out_dim,
+    ds_stream_t stream);
+
 int ds_cublaslt_grouped_wo_a_mxfp8_prequant_slice(
     const uint8_t* wo_a_fp8,
     const uint8_t* wo_a_scale_swizzled,

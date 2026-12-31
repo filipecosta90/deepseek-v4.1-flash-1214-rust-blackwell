@@ -7233,7 +7233,7 @@ impl Gb300ModelRunner {
         } else {
             Vec::new()
         };
-        let mut dp_accepted_batch: Vec<usize> = if dp_chosen_k.is_some_and(|k| k > 0) {
+        let mut dp_accepted_batch: Vec<(usize, usize)> = if dp_chosen_k.is_some_and(|k| k > 0) {
             Vec::with_capacity(nb)
         } else {
             Vec::new()
@@ -7302,10 +7302,8 @@ impl Gb300ModelRunner {
                 if used_pld || dk_s == 0 {
                     let ng = it.pld_match.map_or(3, |m| m.ngram_len);
                     pld_outcomes.push((ng, k_s.min(MAX_K), n_accepted.min(MAX_K)));
-                } else if let Some(chosen_k) = dp_chosen_k {
-                    if dk_s >= chosen_k || n_accepted < dk_s {
-                        dp_accepted_batch.push(n_accepted.min(dk_s));
-                    }
+                } else if dp_chosen_k.is_some() {
+                    dp_accepted_batch.push((dk_s, n_accepted.min(dk_s)));
                 } else {
                     self.dspark_controller.observe_batch_stream_mode(
                         dk_s,
@@ -7325,8 +7323,7 @@ impl Gb300ModelRunner {
         let verify_us = total_u64(t1.elapsed().as_micros());
         if let Some(chosen_k) = dp_chosen_k {
             if chosen_k > 0 && !dp_accepted_batch.is_empty() {
-                self.dspark_controller.observe_dp_batch_acceptance(
-                    chosen_k,
+                self.dspark_controller.observe_dp_batch_acceptance_varlen(
                     &dp_accepted_batch,
                     is_stochastic,
                 );

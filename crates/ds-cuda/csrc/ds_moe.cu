@@ -8,7 +8,7 @@ __device__ __forceinline__ float sqrt_softplus(float x) {
 }
 
 // Specialized zero-stack-frame 100%-register warp-parallel Top-6 over 384 experts!
-// Hoisted parallel loads + branchless sqrt_softplus (~1.5us vs 8.5us)!
+// Wave 43C-1: 3x coalesced float4 loads/lane (512B contiguous per warp load) + PDL chaining!
 __global__ void moe_gate_topk_384_6_kernel(
     const float* __restrict__ logits_f32,
     const float* __restrict__ bias_f32,
@@ -17,15 +17,25 @@ __global__ void moe_gate_topk_384_6_kernel(
     float route_scale) {
     int tok = blockIdx.x;
     int lane = threadIdx.x;
-    const float* row = logits_f32 + static_cast<size_t>(tok) * 384;
+    const float4* row4 = reinterpret_cast<const float4*>(logits_f32 + static_cast<size_t>(tok) * 384);
+    const float4* bias4 = reinterpret_cast<const float4*>(bias_f32);
 
+    ds_pdl_wait();
     float reg_x[12];
     float reg_b[12];
 #pragma unroll
-    for (int i = 0; i < 12; ++i) {
-        int e = lane + i * 32;
-        reg_x[i] = __ldg(row + e);
-        reg_b[i] = __ldg(bias_f32 + e);
+    for (int i = 0; i < 3; ++i) {
+        int idx4 = lane + i * 32;
+        float4 xv = __ldg(row4 + idx4);
+        float4 bv = __ldg(bias4 + idx4);
+        reg_x[i * 4 + 0] = xv.x;
+        reg_x[i * 4 + 1] = xv.y;
+        reg_x[i * 4 + 2] = xv.z;
+        reg_x[i * 4 + 3] = xv.w;
+        reg_b[i * 4 + 0] = bv.x;
+        reg_b[i * 4 + 1] = bv.y;
+        reg_b[i * 4 + 2] = bv.z;
+        reg_b[i * 4 + 3] = bv.w;
     }
 
     float reg_sc[12];
@@ -46,10 +56,15 @@ __global__ void moe_gate_topk_384_6_kernel(
         float best_v = -1e30f;
         int best_e = 0;
 #pragma unroll
-        for (int i = 0; i < 12; ++i) {
-            if (reg_bi[i] > best_v) {
-                best_v = reg_bi[i];
-                best_e = lane + i * 32;
+        for (int i = 0; i < 3; ++i) {
+            int e_base = (lane + i * 32) << 2;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float v = reg_bi[i * 4 + j];
+                if (v > best_v) {
+                    best_v = v;
+                    best_e = e_base + j;
+                }
             }
         }
 #pragma unroll
@@ -63,13 +78,17 @@ __global__ void moe_gate_topk_384_6_kernel(
         }
         float w_val = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 12; ++i) {
-            if ((lane + i * 32) == best_e) {
-                w_val = reg_sc[i];
-                reg_bi[i] = -1e30f;
+        for (int i = 0; i < 3; ++i) {
+            int e_base = (lane + i * 32) << 2;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if ((e_base + j) == best_e) {
+                    w_val = reg_sc[i * 4 + j];
+                    reg_bi[i * 4 + j] = -1e30f;
+                }
             }
         }
-        w_val = __shfl_sync(0xFFFFFFFFu, w_val, best_e & 31);
+        w_val = __shfl_sync(0xFFFFFFFFu, w_val, (best_e >> 2) & 31);
         if (lane == 0) {
             s_idx[k] = best_e;
             s_w[k] = w_val;
@@ -82,6 +101,7 @@ __global__ void moe_gate_topk_384_6_kernel(
         out_indices[static_cast<size_t>(tok) * 6 + lane] = s_idx[lane];
         out_weights[static_cast<size_t>(tok) * 6 + lane] = s_w[lane] * inv;
     }
+    ds_pdl_trigger();
 }
 
 // 32-lane warp-parallel register Top-K (generic fallback for unit tests)
@@ -328,15 +348,25 @@ __global__ void moe_gate_topk_and_group_384_6_kernel(
     }
     __syncthreads();
 
+    ds_pdl_wait();
     if (tok < m) {
-        const float* row = logits_f32 + static_cast<size_t>(tok) * 384;
+        const float4* row4 = reinterpret_cast<const float4*>(logits_f32 + static_cast<size_t>(tok) * 384);
+        const float4* bias4 = reinterpret_cast<const float4*>(bias_f32);
         float reg_x[12];
         float reg_b[12];
 #pragma unroll
-        for (int i = 0; i < 12; ++i) {
-            int e = lane + i * 32;
-            reg_x[i] = __ldg(row + e);
-            reg_b[i] = __ldg(bias_f32 + e);
+        for (int i = 0; i < 3; ++i) {
+            int idx4 = lane + i * 32;
+            float4 xv = __ldg(row4 + idx4);
+            float4 bv = __ldg(bias4 + idx4);
+            reg_x[i * 4 + 0] = xv.x;
+            reg_x[i * 4 + 1] = xv.y;
+            reg_x[i * 4 + 2] = xv.z;
+            reg_x[i * 4 + 3] = xv.w;
+            reg_b[i * 4 + 0] = bv.x;
+            reg_b[i * 4 + 1] = bv.y;
+            reg_b[i * 4 + 2] = bv.z;
+            reg_b[i * 4 + 3] = bv.w;
         }
         float reg_sc[12];
         float reg_bi[12];
@@ -352,10 +382,15 @@ __global__ void moe_gate_topk_and_group_384_6_kernel(
             float best_v = -1e30f;
             int best_e = 0;
 #pragma unroll
-            for (int i = 0; i < 12; ++i) {
-                if (reg_bi[i] > best_v) {
-                    best_v = reg_bi[i];
-                    best_e = lane + i * 32;
+            for (int i = 0; i < 3; ++i) {
+                int e_base = (lane + i * 32) << 2;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float v = reg_bi[i * 4 + j];
+                    if (v > best_v) {
+                        best_v = v;
+                        best_e = e_base + j;
+                    }
                 }
             }
 #pragma unroll
@@ -369,13 +404,17 @@ __global__ void moe_gate_topk_and_group_384_6_kernel(
             }
             float w_val = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 12; ++i) {
-                if ((lane + i * 32) == best_e) {
-                    w_val = reg_sc[i];
-                    reg_bi[i] = -1e30f;
+            for (int i = 0; i < 3; ++i) {
+                int e_base = (lane + i * 32) << 2;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if ((e_base + j) == best_e) {
+                        w_val = reg_sc[i * 4 + j];
+                        reg_bi[i * 4 + j] = -1e30f;
+                    }
                 }
             }
-            w_val = __shfl_sync(0xFFFFFFFFu, w_val, best_e & 31);
+            w_val = __shfl_sync(0xFFFFFFFFu, w_val, (best_e >> 2) & 31);
             if (lane == 0) {
                 s_tok_idx[tok][k] = best_e;
                 s_tok_w[tok][k] = w_val;
@@ -470,6 +509,7 @@ __global__ void moe_gate_topk_and_group_384_6_kernel(
                 ++p;
             }
         }
+        ds_pdl_trigger();
         return;
     }
 
@@ -538,6 +578,7 @@ __global__ void moe_gate_topk_and_group_384_6_kernel(
         u_cnt[g] = c;
         for (int p = 0; p < c; ++p) u_pairs[g * 16 + p] = s_pairs[src][p];
     }
+    ds_pdl_trigger();
 }
 
 // Fused 1-block warp-parallel Top-K + SMEM expert grouping + parallel is_hbm UVA-first partition!
@@ -675,6 +716,7 @@ __global__ void moe_gate_topk_and_group_kernel(
         u_cnt[g] = c;
         for (int p = 0; p < c; ++p) u_pairs[g * 16 + p] = s_pairs[src][p];
     }
+    ds_pdl_trigger();
 }
 
 __global__ void argmax_f32_kernel(
@@ -740,9 +782,10 @@ int ds_moe_gate_topk_and_group(
     if (m <= 0) return 0;
     int threads = m * 32;
     if (n_experts == 384 && topk == 6 && m <= 16) {
-        moe_gate_topk_and_group_384_6_kernel<<<1, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        return static_cast<int>(ds_launch_pdl(
+            moe_gate_topk_and_group_384_6_kernel, 1, threads, 0, static_cast<cudaStream_t>(stream),
             logits_f32, bias_f32, static_cast<const DsMxfp4ExpertPtrs*>(experts_ptr), hbm_mask, uva_miss_out,
-            out_weights, out_indices, group_ws, m, n_loaded_experts, route_scale);
+            out_weights, out_indices, group_ws, m, n_loaded_experts, route_scale));
     } else {
         moe_gate_topk_and_group_kernel<<<1, threads, 0, static_cast<cudaStream_t>(stream)>>>(
             logits_f32, bias_f32, static_cast<const DsMxfp4ExpertPtrs*>(experts_ptr),
@@ -763,8 +806,9 @@ int ds_moe_gate_topk(
     ds_stream_t stream) {
     if (m <= 0) return 0;
     if (n_experts == 384 && topk == 6) {
-        moe_gate_topk_384_6_kernel<<<m, 32, 0, static_cast<cudaStream_t>(stream)>>>(
-            logits_f32, bias_f32, out_weights, out_indices, route_scale);
+        return static_cast<int>(ds_launch_pdl(
+            moe_gate_topk_384_6_kernel, m, 32, 0, static_cast<cudaStream_t>(stream),
+            logits_f32, bias_f32, out_weights, out_indices, route_scale));
     } else {
         moe_gate_topk_kernel<<<m, 32, 0, static_cast<cudaStream_t>(stream)>>>(
             logits_f32, bias_f32, out_weights, out_indices, n_experts, topk, route_scale);

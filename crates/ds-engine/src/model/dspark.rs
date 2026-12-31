@@ -54,6 +54,72 @@ fn dspark_use_topk_markov() -> bool {
     })
 }
 
+/// Whether Wave 43B-2 TP-sharded single-owner DSpark attention (`wq_b` + `wo_a` + `wo_b` across all
+/// `ep_size` GPUs with replicated `h_hc` / `h_norm` and zero AG/RS) is enabled
+/// (`SAGE_C1_TP_DSPARK`, default ON).
+#[inline]
+fn dspark_tp_attn_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_C1_TP_DSPARK")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// Whether Wave 43B-2 MXFP8 DSpark draft `lm_head` (reusing `self.progressive_lm_head` for
+/// `rows <= 16` to halve HBM weight reads from 331 MB to 165 MB/GPU) is enabled
+/// (`SAGE_DSPARK_MXFP8_HEAD`, default ON).
+#[inline]
+fn dspark_use_mxfp8_lm_head() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_DSPARK_MXFP8_HEAD")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// Whether fused P2P `AllReduce` + Masked `TopK`-Sum + HC-Post + `RMSNorm` is enabled for `DSpark` `MoE`
+/// (`SAGE_FUSED_AR_NORM=1|true|both|2|moe`, default OFF — proven faster on `c1`/`ctx128k` draft_ms).
+#[inline]
+fn dspark_fused_ar_norm_moe_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("SAGE_FUSED_AR_NORM").ok().as_deref(),
+            Some(v)
+                if v == "1"
+                    || v == "2"
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("both")
+                    || v.eq_ignore_ascii_case("moe")
+        )
+    })
+}
+
+/// Device/UVA buffer pointers shared by `record_dspark_single_owner_tp_layers` across both
+/// `record_dspark_draft_inner` (single-stream `scratch`) and `record_dspark_draft_batch_dp`
+/// (`nb_global == 1` `batch_scratch`).
+#[derive(Debug)]
+struct DsparkTpBufs {
+    h_a: *mut u16,
+    h_b: *mut u16,
+    pm_a: *mut f32,
+    pm_b: *mut f32,
+    init_pre: *const f32,
+    h_norm: *mut u16,
+    qr: *mut u16,
+    q: *mut u16,
+    o_lora: *mut u16,
+    sub_out: *mut u16,
+    post_mix: *mut f32,
+    comb_mix: *mut f32,
+    draft_tids: *const u32,
+    draft_pos: *const i32,
+    draft_slots: *const i32,
+    start_pos: *const i32,
+    is_batch_topk: bool,
+}
+
 /// Which Markov sampling kernel the recorded DSpark-5 draft graph launches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DsparkDraftMath {
@@ -170,6 +236,902 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
+    /// Whether single-owner TP-sharded DSpark attention is eligible for `b` draft tokens.
+    #[inline]
+    fn can_use_dspark_single_owner_tp(&self, b: usize) -> bool {
+        dspark_tp_attn_enabled()
+            && self.ep_size > 1
+            && self.ep_size <= 16
+            && b > 0
+            && b <= 16
+            && b <= self.scratch.max_batch
+            && ds41::HIDDEN_SIZE == 5120
+            && ds41::O_GROUPS == 8
+            && ds41::O_LORA_RANK == 1024
+            && ds41::NUM_ATTENTION_HEADS == 64
+            && ds41::HEAD_DIM == 512
+    }
+
+    /// Launches the DSpark draft `lm_head` GEMM (`[rows, HIDDEN_SIZE] -> [rows, n_vocab]` FP32),
+    /// preferring:
+    /// 1. Opt-in greedy MXFP4 (`SAGE_DSPARK_MXFP4_HEAD=1`, `rows <= 16`),
+    /// 2. Wave 43B-2 MXFP8 (`SAGE_DSPARK_MXFP8_HEAD`, default ON, reusing `self.progressive_lm_head`
+    ///    for `rows <= 16` via `ds_cublaslt_mxfp8_gemm_bf16` + `ds_bf16_to_f32`),
+    /// 3. Exact BF16 -> FP32 `cuBLASLt` GEMM fallback.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the exact GEMM operands (input, weight, output, shape, stochastic flag, stream)"
+    )]
+    fn record_dspark_lm_head_gemm(
+        &self,
+        in_bf16: *const u16,
+        head_bf16: *const u16,
+        dst_f32: *mut f32,
+        rows: usize,
+        n_vocab: usize,
+        is_prob: bool,
+        tag_prefix: &str,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let s = stream.raw();
+        let dsp = self.dspark();
+        if !is_prob
+            && rows <= 16
+            && n_vocab.is_multiple_of(32)
+            && ds41::HIDDEN_SIZE.is_multiple_of(128)
+            && let (Some(w_mxfp4), Some(w_sf)) =
+                (&dsp.dspark_lm_head_mxfp4, &dsp.dspark_lm_head_sf)
+        {
+            check_cuda(
+                // SAFETY: greedy-only MXFP4 draft `lm_head` (`rows <= 16, n_vocab % 32 == 0, k % 128 == 0`);
+                // backbone verification guarantees 100% lossless exactness.
+                unsafe {
+                    ffi::ds_sm120_mxfp4_smallm_gemm_f32(
+                        in_bf16,
+                        w_mxfp4.as_ptr(),
+                        w_sf.as_ptr(),
+                        dst_f32,
+                        count_i32(rows),
+                        count_i32(n_vocab),
+                        d,
+                        s,
+                    )
+                },
+                tag_prefix,
+            )
+        } else if dspark_use_mxfp8_lm_head()
+            && rows <= super::PROGRESSIVE_LM_HEAD_MAX_M
+            && n_vocab.is_multiple_of(8)
+            && let Some(ref prog) = self.progressive_lm_head
+            && prog.ws_coarse_bf16.len() >= rows * n_vocab
+            && prog.w_mxfp8.len() >= n_vocab * ds41::HIDDEN_SIZE
+        {
+            check_cuda(
+                // SAFETY: `prog.w_mxfp8` and `prog.w_scale_swizzled` are packed in exact SM120/cuBLASLt
+                // MXFP8 layout for `[n_vocab, HIDDEN_SIZE]`, and `prog.ws_coarse_bf16` holds `>= rows * n_vocab`.
+                unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                        in_bf16,
+                        prog.w_mxfp8.as_ptr(),
+                        prog.w_scale_swizzled.as_ptr(),
+                        prog.ws_coarse_bf16.as_ptr().cast_mut(),
+                        count_i32(rows),
+                        count_i32(n_vocab),
+                        d,
+                        s,
+                    )
+                },
+                tag_prefix,
+            )?;
+            check_cuda(
+                // SAFETY: casts `[rows, n_vocab]` BF16 coarse logits in `ws_coarse_bf16` to FP32 `dst_f32`.
+                unsafe {
+                    ffi::ds_bf16_to_f32(
+                        prog.ws_coarse_bf16.as_ptr(),
+                        dst_f32,
+                        count_i32(rows * n_vocab),
+                        s,
+                    )
+                },
+                tag_prefix,
+            )
+        } else {
+            check_cuda(
+                // SAFETY: exact BF16 -> FP32 `lm_head` GEMM over live buffers sized for `[rows, n_vocab]`.
+                unsafe {
+                    ffi::ds_cublaslt_bf16_gemm_f32(
+                        in_bf16,
+                        head_bf16,
+                        dst_f32,
+                        count_i32(rows),
+                        count_i32(n_vocab),
+                        d,
+                        s,
+                    )
+                },
+                tag_prefix,
+            )
+        }
+    }
+
+    /// Wave 43B-2: Single-owner TP-sharded 3-layer DSpark MTP execution (`C = 1`, `b <= 16`).
+    ///
+    /// Keeps `dsp.window_kv` strictly owner-only (100% coherent with every DP KV seed/restore path),
+    /// while ALL `ep_size` GPUs execute `wq_b` (`64 / N` heads), `wo_a` (`8 / N` groups), `wo_b`
+    /// (`8192 / N` K-slice), shared expert, and routed MoE in parallel with replicated `(h_a, pm_a, h_norm)` —
+    /// eliminating all 3 `ag_h_norm`, all 3 `rs_ffn`, `ag_final_norm`, and owner confidence P2P gathers!
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one linear stream-ordered 3-layer TP-sharded DSpark MTP forward matching cross-rank P2P lockstep"
+    )]
+    fn record_dspark_single_owner_tp_layers(
+        &self,
+        owner_rank: usize,
+        b: usize,
+        bufs: &DsparkTpBufs,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let Some(ref dsp) = self.dspark else {
+            return Ok(());
+        };
+        let dp = self
+            .dp_scratch
+            .as_ref()
+            .context("dp_scratch for tp dspark")?;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let hc = count_i32(ds41::HC_MULT);
+        let s = stream.raw();
+        let aux = self.aux_stream.raw();
+        let is_owner = self.ep_rank == owner_rank;
+        let tp_wqb = super::dp_attn::dp_use_single_owner_tp_wqb();
+        let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
+        let rope_ptr = self.rope_cos_sin_sw.as_ptr();
+        let group_in_dim = ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS;
+
+        // Precompute rotated balanced partitions so `owner_rank` ALWAYS maps to offset 0 (zero local copy!).
+        let mut g_starts = [0i32; 16];
+        let mut g_counts = [0i32; 16];
+        let mut h_starts = [0i32; 16];
+        let mut h_counts = [0i32; 16];
+        for r in 0..self.ep_size.min(16) {
+            let (gs, gc) =
+                super::dp_attn::dp_rotated_slice(ds41::O_GROUPS, self.ep_size, r, owner_rank);
+            let (hs, hc_n) = super::dp_attn::dp_rotated_slice(
+                ds41::NUM_ATTENTION_HEADS,
+                self.ep_size,
+                r,
+                owner_rank,
+            );
+            g_starts[r] = count_i32(gs);
+            g_counts[r] = count_i32(gc);
+            h_starts[r] = count_i32(hs);
+            h_counts[r] = count_i32(hc_n);
+        }
+        let (my_g_start, my_g_count) = super::dp_attn::dp_rotated_slice(
+            ds41::O_GROUPS,
+            self.ep_size,
+            self.ep_rank,
+            owner_rank,
+        );
+        let (my_h_start, my_h_count) = super::dp_attn::dp_rotated_slice(
+            ds41::NUM_ATTENTION_HEADS,
+            self.ep_size,
+            self.ep_rank,
+            owner_rank,
+        );
+
+        // 0. Replicated embed + init pre_mix on ALL ranks (`draft_tids` & `embed_weight` are identical).
+        check_cuda(
+            // SAFETY: live device buffers sized for `b <= 16`.
+            unsafe {
+                ffi::ds_cuda_memcpy_d2d(
+                    bufs.pm_a.cast(),
+                    bufs.init_pre.cast(),
+                    b * ds41::HC_MULT * 4,
+                    s,
+                )
+            },
+            "tp_dspark_init_pre_mix",
+        )?;
+        if let Some(ref embed) = self.embed_weight {
+            check_cuda(
+                // SAFETY: `draft_tids` holds all `b` replicated draft token IDs on every rank.
+                unsafe {
+                    ffi::ds_embed_expand_hc_bf16(
+                        bufs.draft_tids,
+                        embed.as_ptr(),
+                        bufs.h_a,
+                        count_i32(b),
+                        d,
+                        hc,
+                        s,
+                    )
+                },
+                "tp_dspark_embed_expand",
+            )?;
+        }
+        if is_owner {
+            if bufs.is_batch_topk {
+                check_cuda(
+                    // SAFETY: owner builds sliding-window + self top-k indices for `nb = 1, block = b`.
+                    unsafe {
+                        ffi::ds_build_dspark_topk_idxs_batch(
+                            bufs.start_pos,
+                            dsp.d_topk_idxs.as_ptr().cast_mut(),
+                            count_i32(ds41::SLIDING_WINDOW),
+                            count_i32(WINDOW_RING_CAP),
+                            count_i32(b),
+                            1,
+                            s,
+                        )
+                    },
+                    "tp_dspark_topk_idxs_batch",
+                )?;
+            } else {
+                check_cuda(
+                    // SAFETY: owner builds sliding-window + self top-k indices for `b` draft positions.
+                    unsafe {
+                        ffi::ds_build_dspark_topk_idxs(
+                            bufs.start_pos,
+                            dsp.d_topk_idxs.as_ptr().cast_mut(),
+                            count_i32(ds41::SLIDING_WINDOW),
+                            count_i32(WINDOW_RING_CAP),
+                            count_i32(b),
+                            s,
+                        )
+                    },
+                    "tp_dspark_topk_idxs",
+                )?;
+            }
+        }
+        if is_owner || tp_wqb {
+            check_cuda(
+                // SAFETY: writes `h_norm` + prequant `act_fp8/act_sf` for `mtp.0` `wq_a_kv`/`wq_a`.
+                unsafe {
+                    ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
+                        bufs.h_a,
+                        bufs.pm_a,
+                        dsp.layers[0].attn_norm.as_ptr(),
+                        bufs.h_norm,
+                        count_i32(b),
+                        d,
+                        hc,
+                        ds41::RMS_NORM_EPS,
+                        s,
+                    )
+                },
+                "tp_dspark_l0_pre_attn_norm",
+            )?;
+        }
+
+        for (m_lid, layer) in dsp.layers.iter().enumerate() {
+            let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * WIN_KV_BYTES;
+            let mega_lid = count_i32(ds41::NUM_HIDDEN_LAYERS + m_lid);
+
+            if is_owner {
+                check_cuda(
+                    // SAFETY: owner computes full `[b, 1792]` (`wq_a + wkv`) from prequant `act_fp8/sf`.
+                    unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                            layer.wq_a_kv.weight.as_ptr(),
+                            layer.wq_a_kv.scale_swizzled.as_ptr(),
+                            bufs.qr,
+                            count_i32(b),
+                            count_i32(layer.wq_a_kv.n),
+                            count_i32(layer.wq_a_kv.k),
+                            s,
+                        )
+                    },
+                    "tp_dspark_owner_wq_a_kv",
+                )?;
+                self.ev_fork_attn.record(stream)?;
+                self.ev_fork_attn.wait_on(&self.aux_stream)?;
+                // SAFETY: `qr` holds `[b, Q_LORA_RANK + HEAD_DIM]` rows, so `+ Q_LORA_RANK` stays in bounds.
+                let qr_kv_ptr = unsafe { bufs.qr.add(ds41::Q_LORA_RANK) };
+                check_cuda(
+                    // SAFETY: owner populates `dsp.self_kv` (`[b, 288]`) on `aux_stream`.
+                    unsafe {
+                        ffi::ds_kv_norm_rope_write_strided_fp4(
+                            qr_kv_ptr,
+                            qr_kv_stride,
+                            layer.kv_norm.as_ptr(),
+                            rope_ptr,
+                            bufs.draft_pos,
+                            dsp.self_kv.as_ptr().cast_mut(),
+                            count_i32(b),
+                            count_i32(ds41::HEAD_DIM),
+                            count_i32(ds41::QK_ROPE_HEAD_DIM),
+                            ds41::RMS_NORM_EPS,
+                            aux,
+                        )
+                    },
+                    "tp_dspark_owner_self_kv_aux",
+                )?;
+                self.ev_join_kv.record(&self.aux_stream)?;
+
+                if tp_wqb {
+                    let my_n_len = my_h_count * ds41::HEAD_DIM;
+                    check_cuda(
+                        // SAFETY: owner maps to `my_h_start == 0` -> writes directly into `q` with `c_ld = 32768`.
+                        unsafe {
+                            ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided_out(
+                                bufs.qr,
+                                qr_kv_stride,
+                                layer.q_norm.as_ptr(),
+                                layer.wq_b.weight.as_ptr(),
+                                layer.wq_b.scale_swizzled.as_ptr(),
+                                bufs.q,
+                                count_i32(b),
+                                count_i32(my_n_len),
+                                count_i32(layer.wq_b.k),
+                                count_i32(layer.wq_b.n),
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        },
+                        "tp_dspark_owner_q_norm_wq_b_slice",
+                    )?;
+                } else {
+                    check_cuda(
+                        // SAFETY: full `[b, 32768]` `q_norm + wq_b` on owner when `SAGE_C1_TP_WQB=0`.
+                        unsafe {
+                            ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                bufs.qr,
+                                qr_kv_stride,
+                                layer.q_norm.as_ptr(),
+                                layer.wq_b.weight.as_ptr(),
+                                layer.wq_b.scale_swizzled.as_ptr(),
+                                bufs.q,
+                                count_i32(b),
+                                count_i32(layer.wq_b.n),
+                                count_i32(layer.wq_b.k),
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        },
+                        "tp_dspark_owner_q_norm_wq_b",
+                    )?;
+                }
+                self.ev_join_kv.wait_on(stream)?;
+                if tp_wqb {
+                    check_cuda(
+                        // SAFETY: owner unpacks peer ranks' TP-sliced `wq_b` outputs into `bufs.q`.
+                        unsafe {
+                            ffi::ds_p2p_gather_q_bf16(
+                                count_i32(self.ep_rank),
+                                count_i32(owner_rank),
+                                std::ptr::null(),
+                                bufs.q,
+                                h_starts.as_ptr(),
+                                h_counts.as_ptr(),
+                                count_i32(b),
+                                count_i32(ds41::NUM_ATTENTION_HEADS),
+                                count_i32(ds41::HEAD_DIM),
+                                s,
+                            )
+                        },
+                        "tp_dspark_owner_gather_q_bf16",
+                    )?;
+                }
+                self.ev_fork_shared.record(stream)?;
+                self.ev_fork_shared.wait_on(&self.aux_stream)?;
+                // SAFETY: `win_off` selects MTP layer `m_lid` inside `dsp.window_kv`.
+                let window_kv_ptr = unsafe { dsp.window_kv.as_ptr().add(win_off) };
+                check_cuda(
+                    // SAFETY: owner runs 64-head MLA over owner's coherent `dsp.window_kv` + `dsp.self_kv`,
+                    // writing MXFP8 output directly into `act_fp8/act_sf`.
+                    unsafe {
+                        ffi::ds_sparse_mla_attn_rope_dual_qkv_mxfp8(
+                            bufs.q,
+                            window_kv_ptr,
+                            dsp.self_kv.as_ptr(),
+                            bufs.draft_slots,
+                            layer.attn_sink.as_ptr(),
+                            dsp.d_topk_idxs.as_ptr(),
+                            rope_ptr,
+                            bufs.draft_pos,
+                            count_i32(b),
+                            count_i32(ds41::NUM_ATTENTION_HEADS),
+                            count_i32(ds41::HEAD_DIM),
+                            count_i32(ds41::QK_ROPE_HEAD_DIM),
+                            count_i32(ds41::O_GROUPS),
+                            count_i32(WINDOW_RING_CAP),
+                            0,
+                            count_i32(ds41::SLIDING_WINDOW + b),
+                            size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                            s,
+                        )
+                    },
+                    "tp_dspark_owner_mla",
+                )?;
+                check_cuda(
+                    // SAFETY: live device buffers sized for `b <= 16`.
+                    unsafe {
+                        ffi::ds_hc_mixes_sinkhorn_fused_bf16(
+                            bufs.h_a,
+                            layer.hc_attn_fn.as_ptr(),
+                            layer.hc_attn_scale.as_ptr(),
+                            layer.hc_attn_base.as_ptr(),
+                            bufs.pm_b,
+                            bufs.post_mix,
+                            bufs.comb_mix,
+                            mega_lid,
+                            count_i32(b),
+                            ds41::RMS_NORM_EPS,
+                            ds41::HC_EPS,
+                            aux,
+                        )
+                    },
+                    "tp_dspark_owner_hc_attn_aux",
+                )?;
+                self.ev_join_attn.record(&self.aux_stream)?;
+            } else {
+                // Peer rank: overlap `hc_attn_mixes_aux` behind TP-sliced `wq_a + wq_b` + `gather_q`!
+                self.ev_fork_shared.record(stream)?;
+                self.ev_fork_shared.wait_on(&self.aux_stream)?;
+                check_cuda(
+                    // SAFETY: `h_a` is ready before `ev_fork_shared`; sized for `b <= 16`.
+                    unsafe {
+                        ffi::ds_hc_mixes_sinkhorn_fused_bf16(
+                            bufs.h_a,
+                            layer.hc_attn_fn.as_ptr(),
+                            layer.hc_attn_scale.as_ptr(),
+                            layer.hc_attn_base.as_ptr(),
+                            bufs.pm_b,
+                            bufs.post_mix,
+                            bufs.comb_mix,
+                            mega_lid,
+                            count_i32(b),
+                            ds41::RMS_NORM_EPS,
+                            ds41::HC_EPS,
+                            aux,
+                        )
+                    },
+                    "tp_dspark_peer_hc_attn_aux",
+                )?;
+                self.ev_join_attn.record(&self.aux_stream)?;
+
+                if tp_wqb {
+                    check_cuda(
+                        // SAFETY: `Q_LORA_RANK = 1280` is a multiple of 128 -> exact prefix of `wq_a_kv`.
+                        unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                                layer.wq_a_kv.weight.as_ptr(),
+                                layer.wq_a_kv.scale_swizzled.as_ptr(),
+                                bufs.qr,
+                                count_i32(b),
+                                count_i32(ds41::Q_LORA_RANK),
+                                count_i32(layer.wq_a_kv.k),
+                                s,
+                            )
+                        },
+                        "tp_dspark_peer_wq_a",
+                    )?;
+                    let n_start = my_h_start * ds41::HEAD_DIM;
+                    let n_len = my_h_count * ds41::HEAD_DIM;
+                    let pad_k_q = (ds41::Q_LORA_RANK >> 5).div_ceil(4) * 4;
+                    let sf_byte_off = (n_start >> 7) * (pad_k_q >> 2) * 512;
+                    // SAFETY: `n_start` and `n_len` are multiples of 512 (`4 * 128`), strictly within `wq_b`.
+                    let wq_b_w = unsafe { layer.wq_b.weight.as_ptr().add(n_start * ds41::Q_LORA_RANK) };
+                    // SAFETY: aligned 128-row swizzled scale slice offset inside `layer.wq_b.scale_swizzled`.
+                    let wq_b_sf = unsafe { layer.wq_b.scale_swizzled.as_ptr().add(sf_byte_off) };
+                    check_cuda(
+                        // SAFETY: peer computes compact `[b, n_len]` `wq_b` slice into `bufs.q`.
+                        unsafe {
+                            ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided_out(
+                                bufs.qr,
+                                count_i32(ds41::Q_LORA_RANK),
+                                layer.q_norm.as_ptr(),
+                                wq_b_w,
+                                wq_b_sf,
+                                bufs.q,
+                                count_i32(b),
+                                count_i32(n_len),
+                                count_i32(ds41::Q_LORA_RANK),
+                                count_i32(n_len),
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        },
+                        "tp_dspark_peer_q_norm_wq_b_slice",
+                    )?;
+                    check_cuda(
+                        // SAFETY: pushes compact `[b, n_len]` to `owner_rank` in daisy-chain order.
+                        unsafe {
+                            ffi::ds_p2p_gather_q_bf16(
+                                count_i32(self.ep_rank),
+                                count_i32(owner_rank),
+                                bufs.q,
+                                std::ptr::null_mut(),
+                                h_starts.as_ptr(),
+                                h_counts.as_ptr(),
+                                count_i32(b),
+                                count_i32(ds41::NUM_ATTENTION_HEADS),
+                                count_i32(ds41::HEAD_DIM),
+                                s,
+                            )
+                        },
+                        "tp_dspark_peer_gather_q_bf16",
+                    )?;
+                }
+            }
+
+            // 2. 1-hop PCIe Gen 5 scatter of MLA MXFP8 output from `owner_rank` to active peers.
+            check_cuda(
+                // SAFETY: all ranks participate with identical rotated `(g_starts, g_counts)`.
+                unsafe {
+                    ffi::ds_p2p_scatter_mla_mxfp8(
+                        count_i32(self.ep_rank),
+                        count_i32(owner_rank),
+                        g_starts.as_ptr(),
+                        g_counts.as_ptr(),
+                        count_i32(b),
+                        count_i32(group_in_dim),
+                        s,
+                    )
+                },
+                "tp_dspark_p2p_scatter_mla_mxfp8",
+            )?;
+
+            // 3. TP-sharded `wo_a` (`8 / N` groups) + K-sliced `wo_b` (`8192 / N` K-slice).
+            if my_g_count > 0 {
+                check_cuda(
+                    // SAFETY: `act_fp8/act_sf` holds compact `[0..my_g_count)` groups on every active rank.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant_slice(
+                            layer.wo_a.weight.as_ptr(),
+                            layer.wo_a.scale_swizzled.as_ptr(),
+                            bufs.o_lora,
+                            count_i32(b),
+                            count_i32(my_g_start),
+                            count_i32(my_g_count),
+                            count_i32(ds41::O_LORA_RANK),
+                            count_i32(group_in_dim),
+                            s,
+                        )
+                    },
+                    "tp_dspark_grouped_wo_a_slice",
+                )?;
+            }
+            check_cuda(
+                // SAFETY: `k_start` and `k_len` are multiples of 1024 (`8 * 128`); `k_len == 0` zeroes `bufs.sub_out`.
+                unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_kslice(
+                        bufs.o_lora,
+                        layer.wo_b.weight.as_ptr(),
+                        layer.wo_b.scale_swizzled.as_ptr(),
+                        bufs.sub_out,
+                        count_i32(b),
+                        count_i32(layer.wo_b.n),
+                        count_i32(layer.wo_b.k),
+                        count_i32(my_g_start * ds41::O_LORA_RANK),
+                        count_i32(my_g_count * ds41::O_LORA_RANK),
+                        s,
+                    )
+                },
+                "tp_dspark_wo_b_kslice",
+            )?;
+
+            // 4. Attention AllReduce + HC-Post + FFN RMSNorm (+ `out_extra=4` MXFP8 aux prequant for `shared_w13_aux`).
+            if super::dp_attn::fused_ar_norm_attn_enabled()
+                && self.ep_size >= 2
+                && self.ep_size.is_power_of_two()
+            {
+                self.ev_join_attn.wait_on(stream)?;
+                check_cuda(
+                    // SAFETY: fused P2P AR + HC-Post + FFN RMSNorm (`out_extra=4` writes MXFP8 `aux`).
+                    unsafe {
+                        ffi::ds_p2p_allreduce_hc_post_norm_5120_bf16(
+                            count_i32(self.ep_rank),
+                            bufs.sub_out,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            0,
+                            0,
+                            0,
+                            bufs.h_a,
+                            bufs.post_mix,
+                            bufs.comb_mix,
+                            bufs.h_b,
+                            bufs.pm_b,
+                            layer.ffn_norm.as_ptr(),
+                            bufs.h_norm,
+                            count_i32(b),
+                            4,
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    },
+                    "tp_dspark_attn_p2p_allreduce_hc_post_norm",
+                )?;
+            } else {
+                check_cuda(
+                    // SAFETY: in-place BF16 P2P AllReduce producing bit-identical `[b, 5120]` on every rank.
+                    unsafe {
+                        ffi::ds_p2p_allreduce_bf16(
+                            count_i32(self.ep_rank),
+                            bufs.sub_out,
+                            bufs.sub_out,
+                            count_i32(b * ds41::HIDDEN_SIZE),
+                            s,
+                        )
+                    },
+                    "tp_dspark_attn_p2p_allreduce",
+                )?;
+                self.ev_join_attn.wait_on(stream)?;
+                check_cuda(
+                    // SAFETY: live device buffers; `out_extra=4` writes prequant MXFP8 into `aux` buffers.
+                    unsafe {
+                        ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                            bufs.sub_out,
+                            std::ptr::null_mut(),
+                            bufs.h_a,
+                            bufs.post_mix,
+                            bufs.comb_mix,
+                            bufs.h_b,
+                            bufs.pm_b,
+                            layer.ffn_norm.as_ptr(),
+                            bufs.h_norm,
+                            count_i32(b),
+                            0,
+                            0,
+                            4,
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    },
+                    "tp_dspark_hc_post_attn_pre_ffn",
+                )?;
+            }
+
+            // 5. Zero-AG FFN: sliced shared expert + `hc_ffn_mixes_aux` || Swap-AB routed MoE on ALL ranks!
+            self.ev_fork_shared.record(stream)?;
+            self.ev_fork_shared.wait_on(&self.aux_stream)?;
+            check_cuda(
+                // SAFETY: `act_fp8_aux/sf_aux` was pre-quantized by `out_extra=4` above on all ranks.
+                unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                        layer.shared_w13.weight.as_ptr(),
+                        layer.shared_w13.scale_swizzled.as_ptr(),
+                        dp.ffn_gate.as_ptr().cast_mut(),
+                        count_i32(b),
+                        count_i32(layer.shared_w13.n),
+                        count_i32(layer.shared_w13.k),
+                        aux,
+                    )
+                },
+                "tp_dspark_shared_w13_aux",
+            )?;
+            check_cuda(
+                // SAFETY: live `dp.ffn_gate` on `aux_stream`.
+                unsafe {
+                    ffi::ds_swiglu_stacked_mxfp8_aux(
+                        dp.ffn_gate.as_ptr(),
+                        count_i32(b),
+                        count_i32(layer.shared_w2.k),
+                        ds41::SWIGLU_LIMIT,
+                        aux,
+                    )
+                },
+                "tp_dspark_shared_swiglu_aux",
+            )?;
+            check_cuda(
+                // SAFETY: sliced shared `w2` writes partial `[b, 5120]` BF16 into `dp.sub_out`.
+                unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                        layer.shared_w2.weight.as_ptr(),
+                        layer.shared_w2.scale_swizzled.as_ptr(),
+                        dp.sub_out.as_ptr().cast_mut(),
+                        count_i32(b),
+                        count_i32(layer.shared_w2.n),
+                        count_i32(layer.shared_w2.k),
+                        aux,
+                    )
+                },
+                "tp_dspark_shared_w2_aux",
+            )?;
+            check_cuda(
+                // SAFETY: `h_b` is ready on all ranks; computes FFN HC mixes into `pm_a, post_mix, comb_mix`.
+                unsafe {
+                    ffi::ds_hc_mixes_sinkhorn_fused_bf16(
+                        bufs.h_b,
+                        layer.hc_ffn_fn.as_ptr(),
+                        layer.hc_ffn_scale.as_ptr(),
+                        layer.hc_ffn_base.as_ptr(),
+                        bufs.pm_a,
+                        bufs.post_mix,
+                        bufs.comb_mix,
+                        mega_lid,
+                        count_i32(b),
+                        ds41::RMS_NORM_EPS,
+                        ds41::HC_EPS,
+                        aux,
+                    )
+                },
+                "tp_dspark_hc_ffn_aux",
+            )?;
+            self.ev_join_ffn.record(&self.aux_stream)?;
+
+            let use_router_mega = b == ds41::DSPARK_BLOCK_SIZE || b == 7;
+            if use_router_mega {
+                check_cuda(
+                    // SAFETY: Wave 45D fused PDL 128-expert top-3 router megakernel (`m in {5, 7}`);
+                    // 0-ULP bit-identical to `ds_bf16_gate_coop_f32` + `ds_moe_gate_topk`, writing
+                    // `dp.moe_indices` / `dp.moe_weights` directly for SM120 Swap-AB MoE.
+                    unsafe {
+                        ffi::ds_dspark_router_megakernel(
+                            bufs.h_norm,
+                            layer.gate_weight.as_ptr(),
+                            layer.gate_bias.as_ptr(),
+                            layer.expert_ptr_table.as_ptr(),
+                            dp.gate_logits.as_ptr().cast_mut(),
+                            dp.moe_weights.as_ptr().cast_mut(),
+                            dp.moe_indices.as_ptr().cast_mut(),
+                            self.scratch.moe_group_ws.as_ptr().cast_mut(),
+                            mega_lid,
+                            count_i32(b),
+                            ds41::ROUTED_SCALING_FACTOR,
+                            s,
+                        )
+                    },
+                    "tp_dspark_router_megakernel",
+                )?;
+            } else {
+                check_cuda(
+                    // SAFETY: `bufs.h_norm` is bit-identical across all ranks (`b <= 16`).
+                    unsafe {
+                        ffi::ds_bf16_gate_coop_f32(
+                            bufs.h_norm,
+                            layer.gate_weight.as_ptr(),
+                            dp.gate_logits.as_ptr().cast_mut(),
+                            count_i32(b),
+                            count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
+                            d,
+                            s,
+                        )
+                    },
+                    "tp_dspark_gate_proj",
+                )?;
+                check_cuda(
+                    // SAFETY: live gate/MoE routing scratch sized for `b <= 16`.
+                    unsafe {
+                        ffi::ds_moe_gate_topk(
+                            dp.gate_logits.as_ptr(),
+                            layer.gate_bias.as_ptr(),
+                            dp.moe_weights.as_ptr().cast_mut(),
+                            dp.moe_indices.as_ptr().cast_mut(),
+                            count_i32(b),
+                            count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
+                            count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
+                            ds41::ROUTED_SCALING_FACTOR,
+                            s,
+                        )
+                    },
+                    "tp_dspark_gate_topk",
+                )?;
+            }
+            let use_fused_ffn_ar = dspark_fused_ar_norm_moe_enabled()
+                && self.ep_size >= 2
+                && self.ep_size.is_power_of_two();
+            let sub_out_f32_ptr = if use_fused_ffn_ar {
+                std::ptr::null_mut()
+            } else {
+                dp.sub_out_f32.as_ptr().cast_mut()
+            };
+            check_cuda(
+                // SAFETY: Swap-AB SM120 routed MXFP4 MoE (`TILE_N=8` for `b<=8`, `TILE_N=16` for `b>=9`).
+                // Passing `sub_out_f32 = null` when `use_fused_ffn_ar` enables zero-atomic `direct_partials`
+                // into `self.scratch.moe_w2_partial_f32` (`[b * 3, 5120] <= [16 * 6, 5120]`), while keeping
+                // `dp.moe_indices` non-null so SM120 Swap-AB stays active.
+                unsafe {
+                    ffi::ds_moe_grouped_mxfp4_forward(
+                        bufs.h_norm,
+                        layer.expert_ptr_table.as_ptr(),
+                        dp.moe_indices.as_ptr(),
+                        dp.moe_weights.as_ptr(),
+                        dp.moe_act.as_ptr().cast_mut(),
+                        sub_out_f32_ptr,
+                        self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
+                        self.scratch.moe_group_ws.as_ptr().cast_mut(),
+                        std::ptr::null_mut(),
+                        count_i32(b),
+                        count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
+                        count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
+                        d,
+                        count_i32(self.expert_layout.local_inter),
+                        ds41::SWIGLU_LIMIT,
+                        s,
+                    )
+                },
+                "tp_dspark_moe_forward",
+            )?;
+            self.ev_join_ffn.wait_on(stream)?;
+
+            // 6. Fused masked TopK-Sum (`src_mode=2`) + P2P AllReduce + HC-Post + Next-Attn / Final RMSNorm
+            //    on ALL ranks (falls back to unfused AR + HC-Post when `SAGE_FUSED_AR_NORM_MOE=0` or non-pow2).
+            let is_last = m_lid + 1 == dsp.layers.len();
+            let norm_w = if is_last {
+                dsp.final_norm.as_ptr()
+            } else {
+                dsp.layers[m_lid + 1].attn_norm.as_ptr()
+            };
+            let out_extra = if is_last { 0 } else { 2 };
+            if use_fused_ffn_ar {
+                check_cuda(
+                    // SAFETY: Wave 45D fused masked TopK-Sum (`src_mode=2`, `topk=3`, `n_loaded=128`)
+                    // + 2-hop RHD register-resident P2P AR + HC-Post + RMSNorm (+ `out_extra=2` MXFP8
+                    // prequant for next MTP layer's `wq_a_kv`/`wq_a`), bit-identical across all ranks.
+                    unsafe {
+                        ffi::ds_p2p_allreduce_hc_post_norm_5120_bf16(
+                            count_i32(self.ep_rank),
+                            dp.sub_out.as_ptr(),
+                            self.scratch.moe_w2_partial_f32.as_ptr(),
+                            layer.expert_ptr_table.as_ptr(),
+                            dp.moe_indices.as_ptr(),
+                            count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
+                            count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
+                            2,
+                            bufs.h_b,
+                            bufs.post_mix,
+                            bufs.comb_mix,
+                            bufs.h_a,
+                            bufs.pm_a,
+                            norm_w,
+                            bufs.h_norm,
+                            count_i32(b),
+                            out_extra,
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    },
+                    "tp_dspark_ffn_p2p_allreduce_hc_post_norm",
+                )?;
+            } else {
+                check_cuda(
+                    // SAFETY: deterministic P2P AllReduce across all `ep_size` GPUs.
+                    unsafe {
+                        ffi::ds_p2p_allreduce_add_f32_to_bf16(
+                            count_i32(self.ep_rank),
+                            dp.sub_out.as_ptr(),
+                            dp.sub_out_f32.as_ptr(),
+                            bufs.sub_out,
+                            count_i32(b * ds41::HIDDEN_SIZE),
+                            s,
+                        )
+                    },
+                    "tp_dspark_ffn_p2p_allreduce",
+                )?;
+                check_cuda(
+                    // SAFETY: updates replicated `(h_a, pm_a, h_norm)` bit-identically on every rank;
+                    // `out_extra=2` pre-quantizes `h_norm` into `act_fp8/act_sf` for next layer's `wq_a_kv`/`wq_a`.
+                    unsafe {
+                        ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                            bufs.sub_out,
+                            std::ptr::null_mut(),
+                            bufs.h_b,
+                            bufs.post_mix,
+                            bufs.comb_mix,
+                            bufs.h_a,
+                            bufs.pm_a,
+                            norm_w,
+                            bufs.h_norm,
+                            count_i32(b),
+                            0,
+                            0,
+                            out_extra,
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    },
+                    "tp_dspark_hc_post_ffn_pre_next",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Record the complete B=draft_k (`5` or `7`) DSpark draft graph (3 MTP layers + LM head + `k_steps` Markov steps).
     #[expect(
         clippy::too_many_lines,
@@ -203,6 +1165,7 @@ impl Gb300ModelRunner {
         let b = draft_k.clamp(1, crate::dspark_control::DSPARK_MAX_K);
         let d = count_i32(ds41::HIDDEN_SIZE);
         let is_owner = dp_owner.is_none_or(|o| self.ep_rank == o);
+        let tp_dspark_attn = dp_owner.is_some() && self.can_use_dspark_single_owner_tp(b);
         let mut dp_rc = [0i32; 16];
         if let Some(o) = dp_owner {
             dp_rc[o] = count_i32(b);
@@ -216,6 +1179,30 @@ impl Gb300ModelRunner {
         let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
         let rope_ptr = self.rope_cos_sin_sw.as_ptr();
 
+        if let Some(owner_rank) = dp_owner
+            && tp_dspark_attn
+        {
+            let bufs = DsparkTpBufs {
+                h_a,
+                h_b,
+                pm_a,
+                pm_b,
+                init_pre: self.scratch.d_init_pre.as_ptr(),
+                h_norm: self.scratch.h_norm.as_ptr().cast_mut(),
+                qr: self.scratch.qr.as_ptr().cast_mut(),
+                q: self.scratch.q.as_ptr().cast_mut(),
+                o_lora: self.scratch.o_lora.as_ptr().cast_mut(),
+                sub_out: self.scratch.sub_out.as_ptr().cast_mut(),
+                post_mix: self.scratch.post_mix.as_ptr().cast_mut(),
+                comb_mix: self.scratch.comb_mix.as_ptr().cast_mut(),
+                draft_tids: dsp.d_draft_tids.as_ptr(),
+                draft_pos: dsp.d_draft_pos.as_ptr(),
+                draft_slots: dsp.d_draft_slots.as_ptr(),
+                start_pos: dsp.d_start_pos.as_ptr(),
+                is_batch_topk: false,
+            };
+            self.record_dspark_single_owner_tp_layers(owner_rank, b, &bufs, stream)?;
+        } else {
         if is_owner {
         check_cuda(
             // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
@@ -871,11 +1858,13 @@ impl Gb300ModelRunner {
             )?;
             }
         }
+        }
 
         if let Some(ref head) = self.head_weight {
-            let lm_in_ptr = if dp_owner.is_some() {
+            let lm_in_ptr = if dp_owner.is_some() && !tp_dspark_attn {
                 let dp = self.dp_scratch.as_ref().context("dp_scratch for dspark lm_head")?;
                 check_cuda(
+                    // SAFETY: gathers owner rank's `[b, 5120]` final norm to all ranks when TP DSpark is off.
                     unsafe {
                         ffi::ds_p2p_allgather_var_bf16(
                             count_i32(self.ep_rank),
@@ -901,47 +1890,16 @@ impl Gb300ModelRunner {
             if self.ep_size > 1
                 && let Some(ref local_logits) = self.head_local_logits
             {
-                if !math.samples()
-                    && b <= 16
-                    && self.head_local_vocab.is_multiple_of(32)
-                    && ds41::HIDDEN_SIZE.is_multiple_of(128)
-                    && let (Some(w_mxfp4), Some(w_sf)) =
-                        (&dsp.dspark_lm_head_mxfp4, &dsp.dspark_lm_head_sf)
-                {
-                    check_cuda(
-                        // SAFETY: greedy-only MXFP4 draft `lm_head` shard (`m <= 16, n % 32 == 0, k % 128 == 0`);
-                        // backbone verification guarantees 100% lossless exactness.
-                        unsafe {
-                            ffi::ds_sm120_mxfp4_smallm_gemm_f32(
-                                lm_in_ptr,
-                                w_mxfp4.as_ptr(),
-                                w_sf.as_ptr(),
-                                local_logits.as_ptr().cast_mut(),
-                                count_i32(b),
-                                count_i32(self.head_local_vocab),
-                                d,
-                                s,
-                            )
-                        },
-                        "dspark_lm_head_sharded_mxfp4",
-                    )?;
-                } else {
-                    check_cuda(
-                        // SAFETY: sharded DSpark LM head across all `ep_size` GPUs (BF16 exact for stochastic).
-                        unsafe {
-                            ffi::ds_cublaslt_bf16_gemm_f32(
-                                lm_in_ptr,
-                                head.as_ptr(),
-                                local_logits.as_ptr().cast_mut(),
-                                count_i32(b),
-                                count_i32(self.head_local_vocab),
-                                d,
-                                s,
-                            )
-                        },
-                        "dspark_lm_head_sharded",
-                    )?;
-                }
+                self.record_dspark_lm_head_gemm(
+                    lm_in_ptr,
+                    head.as_ptr(),
+                    local_logits.as_ptr().cast_mut(),
+                    b,
+                    self.head_local_vocab,
+                    math.samples(),
+                    "dspark_lm_head_sharded",
+                    stream,
+                )?;
                 if !math.samples() {
                     // Sharded Markov + 8-byte/step P2P argmax across ALL ranks in lockstep:
                     // Wave 32C Top-256 extracts the top-256 local logits ONCE across all `n_steps` rows,
@@ -1037,6 +1995,7 @@ impl Gb300ModelRunner {
                     if let Some(ref conf_w) = dsp.confidence_weight {
                         if let Some(owner) = dp_owner
                             && owner != 0
+                            && !tp_dspark_attn
                         {
                             // Owner rank holds valid `(h_a, pm_a)` and all ranks hold `d_out_ids`:
                             // score locally on `owner`, then gather `n_steps` floats (`<= 20 B`) to Rank 0.
@@ -1091,7 +2050,7 @@ impl Gb300ModelRunner {
                             )?;
                         } else if self.ep_rank == 0 {
                             check_cuda(
-                                // SAFETY: Rank 0 is the owner (`dp_owner` is `None` or `Some(0)`),
+                                // SAFETY: Rank 0 holds valid `(h_a, pm_a)` (either owner or replicated via TP DSpark),
                                 // so `(h_a, pm_a, d_out_ids, d_confidence)` are all live locally.
                                 unsafe {
                                     ffi::ds_dspark_confidence_hc_f32(
@@ -1133,46 +2092,16 @@ impl Gb300ModelRunner {
                     },
                     "dspark_lm_head_p2p_gather",
                 )?;
-            } else if !math.samples()
-                && b <= 16
-                && ds41::VOCAB_SIZE.is_multiple_of(32)
-                && ds41::HIDDEN_SIZE.is_multiple_of(128)
-                && let (Some(w_mxfp4), Some(w_sf)) =
-                    (&dsp.dspark_lm_head_mxfp4, &dsp.dspark_lm_head_sf)
-            {
-                check_cuda(
-                    // SAFETY: single-GPU greedy MXFP4 draft `lm_head` (`m <= 16, n % 32 == 0, k % 128 == 0`).
-                    unsafe {
-                        ffi::ds_sm120_mxfp4_smallm_gemm_f32(
-                            self.scratch.h_norm.as_ptr(),
-                            w_mxfp4.as_ptr(),
-                            w_sf.as_ptr(),
-                            logits_dst,
-                            count_i32(b),
-                            count_i32(ds41::VOCAB_SIZE),
-                            d,
-                            s,
-                        )
-                    },
-                    "dspark_lm_head_mxfp4",
-                )?;
             } else {
-                check_cuda(
-                    // SAFETY: `ds_cublaslt_bf16_gemm_f32` runs on the step stream over buffers whose
-                    // residency this runner holds for the whole step, so every pointer and shape is
-                    // live and no other writer races it.
-                    unsafe {
-                        ffi::ds_cublaslt_bf16_gemm_f32(
-                            self.scratch.h_norm.as_ptr(),
-                            head.as_ptr(),
-                            logits_dst,
-                            count_i32(b),
-                            count_i32(ds41::VOCAB_SIZE),
-                            d,
-                            s,
-                        )
-                    },
+                self.record_dspark_lm_head_gemm(
+                    self.scratch.h_norm.as_ptr(),
+                    head.as_ptr(),
+                    logits_dst,
+                    b,
+                    ds41::VOCAB_SIZE,
+                    math.samples(),
                     "dspark_lm_head",
+                    stream,
                 )?;
             }
             if self.ep_rank == 0 {
@@ -2202,46 +3131,16 @@ impl Gb300ModelRunner {
             if self.ep_size > 1
                 && let Some(ref local_logits) = self.head_local_logits
             {
-                if !math.samples()
-                    && b <= 16
-                    && self.head_local_vocab.is_multiple_of(32)
-                    && ds41::HIDDEN_SIZE.is_multiple_of(128)
-                    && let (Some(w_mxfp4), Some(w_sf)) =
-                        (&dsp.dspark_lm_head_mxfp4, &dsp.dspark_lm_head_sf)
-                {
-                    check_cuda(
-                        // SAFETY: greedy-only MXFP4 batched draft `lm_head` shard (`b <= 16`).
-                        unsafe {
-                            ffi::ds_sm120_mxfp4_smallm_gemm_f32(
-                                bs.h_norm.as_ptr(),
-                                w_mxfp4.as_ptr(),
-                                w_sf.as_ptr(),
-                                local_logits.as_ptr().cast_mut(),
-                                count_i32(b),
-                                count_i32(self.head_local_vocab),
-                                d,
-                                s,
-                            )
-                        },
-                        "dspark_batch_lm_head_sharded_mxfp4",
-                    )?;
-                } else {
-                    check_cuda(
-                        // SAFETY: sharded batched DSpark LM head across all `ep_size` GPUs.
-                        unsafe {
-                            ffi::ds_cublaslt_bf16_gemm_f32(
-                                bs.h_norm.as_ptr(),
-                                head.as_ptr(),
-                                local_logits.as_ptr().cast_mut(),
-                                count_i32(b),
-                                count_i32(self.head_local_vocab),
-                                d,
-                                s,
-                            )
-                        },
-                        "dspark_batch_lm_head_sharded",
-                    )?;
-                }
+                self.record_dspark_lm_head_gemm(
+                    bs.h_norm.as_ptr(),
+                    head.as_ptr(),
+                    local_logits.as_ptr().cast_mut(),
+                    b,
+                    self.head_local_vocab,
+                    math.samples(),
+                    "dspark_batch_lm_head_sharded",
+                    stream,
+                )?;
                 check_cuda(
                     // SAFETY: slot 2 is Rank 0's registered `dsp.draft_logits_batch`.
                     unsafe {
@@ -2258,45 +3157,16 @@ impl Gb300ModelRunner {
                     },
                     "dspark_batch_lm_head_p2p_gather",
                 )?;
-            } else if !math.samples()
-                && b <= 16
-                && vocab.is_multiple_of(32)
-                && ds41::HIDDEN_SIZE.is_multiple_of(128)
-                && let (Some(w_mxfp4), Some(w_sf)) =
-                    (&dsp.dspark_lm_head_mxfp4, &dsp.dspark_lm_head_sf)
-            {
-                check_cuda(
-                    // SAFETY: single-GPU greedy MXFP4 batched draft `lm_head` (`b <= 16`).
-                    unsafe {
-                        ffi::ds_sm120_mxfp4_smallm_gemm_f32(
-                            bs.h_norm.as_ptr(),
-                            w_mxfp4.as_ptr(),
-                            w_sf.as_ptr(),
-                            logits_dst,
-                            count_i32(b),
-                            count_i32(vocab),
-                            d,
-                            s,
-                        )
-                    },
-                    "dspark_batch_lm_head_mxfp4",
-                )?;
             } else {
-                check_cuda(
-                    // SAFETY: `bs.h_norm` (`[40, 5120]`), `head` (`[vocab, 5120]`), and
-                    // `dsp.draft_logits_batch` (`[40, vocab]`) are live buffers owned by this runner.
-                    unsafe {
-                        ffi::ds_cublaslt_bf16_gemm_f32(
-                            bs.h_norm.as_ptr(),
-                            head.as_ptr(),
-                            logits_dst,
-                            count_i32(b),
-                            count_i32(vocab),
-                            d,
-                            s,
-                        )
-                    },
+                self.record_dspark_lm_head_gemm(
+                    bs.h_norm.as_ptr(),
+                    head.as_ptr(),
+                    logits_dst,
+                    b,
+                    vocab,
+                    math.samples(),
                     "dspark_batch_lm_head",
+                    stream,
                 )?;
             }
             if self.ep_rank == 0 {
@@ -2827,7 +3697,34 @@ impl Gb300ModelRunner {
         let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
         let rope_ptr = self.rope_cos_sin_sw.as_ptr();
         let use_small_local = local_b <= 16;
+        let single_owner_tp = if nb_global == 1 && self.can_use_dspark_single_owner_tp(b_global) {
+            (0..self.ep_size.min(16)).find(|&r| rank_counts[r] > 0)
+        } else {
+            None
+        };
 
+        if let Some(owner_rank) = single_owner_tp {
+            let bufs = DsparkTpBufs {
+                h_a,
+                h_b,
+                pm_a,
+                pm_b,
+                init_pre: bs.d_init_pre.as_ptr(),
+                h_norm: bs.h_norm.as_ptr().cast_mut(),
+                qr: bs.qr.as_ptr().cast_mut(),
+                q: bs.q.as_ptr().cast_mut(),
+                o_lora: bs.o_lora.as_ptr().cast_mut(),
+                sub_out: bs.sub_out.as_ptr().cast_mut(),
+                post_mix: bs.post_mix.as_ptr().cast_mut(),
+                comb_mix: bs.comb_mix.as_ptr().cast_mut(),
+                draft_tids: dsp.d_batch_draft_tids.as_ptr(),
+                draft_pos: dsp.d_batch_draft_pos.as_ptr(),
+                draft_slots: dsp.d_batch_draft_slots.as_ptr(),
+                start_pos: dsp.d_batch_start_pos.as_ptr(),
+                is_batch_topk: true,
+            };
+            self.record_dspark_single_owner_tp_layers(owner_rank, b_global, &bufs, stream)?;
+        } else {
         if local_b > 0 {
             check_cuda(
                 unsafe {
@@ -3268,8 +4165,9 @@ impl Gb300ModelRunner {
                 }
                 self.ev_join_ffn.record(&self.aux_stream)?;
 
-                if b_global >= 128 && ds41::HIDDEN_SIZE == 5120 {
-                    // 2-slice column-split W2 + Q8-RS overlap on `swap_stream` (hides 75% of RS at C=64..128!)
+                if b_global >= 96 && ds41::HIDDEN_SIZE == 5120 {
+                    // Wave 45D: 2-slice column-split W2 + Q8-RS overlap on `swap_stream` starting at
+                    // `b_global >= 96` (covers `c16 K=7 = 112` as well as `c32..c128`!).
                     check_cuda(
                         unsafe {
                             ffi::ds_moe_prefill_mxfp4_w13_prequant(
@@ -3566,22 +4464,29 @@ impl Gb300ModelRunner {
                 )?;
             }
         }
+        }
 
         if let Some(ref head) = self.head_weight {
             let vocab = ds41::VOCAB_SIZE;
-            check_cuda(
-                unsafe {
-                    ffi::ds_p2p_allgather_var_bf16(
-                        count_i32(self.ep_rank),
-                        bs.h_norm.as_ptr(),
-                        dp.h_norm_global.as_ptr().cast_mut(),
-                        rank_counts.as_ptr(),
-                        d,
-                        s,
-                    )
-                },
-                "dp_dspark_batch_allgather_final_norm",
-            )?;
+            let h_norm_lm_base = if single_owner_tp.is_some() {
+                bs.h_norm.as_ptr()
+            } else {
+                check_cuda(
+                    // SAFETY: gathers local `[local_b, 5120]` final norm into `dp.h_norm_global`.
+                    unsafe {
+                        ffi::ds_p2p_allgather_var_bf16(
+                            count_i32(self.ep_rank),
+                            bs.h_norm.as_ptr(),
+                            dp.h_norm_global.as_ptr().cast_mut(),
+                            rank_counts.as_ptr(),
+                            d,
+                            s,
+                        )
+                    },
+                    "dp_dspark_batch_allgather_final_norm",
+                )?;
+                dp.h_norm_global.as_ptr()
+            };
 
             // Chunked sharded LM head + Markov + BAR1 P2P reduce across ALL ranks!
             // - Greedy (`!is_prob`): Top-256 fused Markov or TC GEMM + 8-byte/stream P2P argmax.
@@ -3608,9 +4513,9 @@ impl Gb300ModelRunner {
             while s_off < nb_global {
                 let cur_s = (nb_global - s_off).min(CHUNK_STREAMS);
                 let cur_rows = cur_s * block;
-                // SAFETY: `(s_off + cur_s) * block <= nb_global * block <= dp.max_global_b`.
+                // SAFETY: `(s_off + cur_s) * block <= nb_global * block <= dp.max_global_b` (or `<= block` for TP).
                 let h_chunk_ptr =
-                    unsafe { dp.h_norm_global.as_ptr().add(s_off * block * ds41::HIDDEN_SIZE) };
+                    unsafe { h_norm_lm_base.add(s_off * block * ds41::HIDDEN_SIZE) };
                 let chunk_logits_ptr = if let Some(prob_buf) = prob_draft_buf {
                     // SAFETY: `(draft_stream_off + s_off + cur_s) * block <= dp_prob_max_streams * block`.
                     unsafe {
@@ -3622,46 +4527,16 @@ impl Gb300ModelRunner {
                 } else {
                     dp.local_logits.as_ptr().cast_mut()
                 };
-                if !is_prob
-                    && cur_rows <= 16
-                    && self.head_local_vocab.is_multiple_of(32)
-                    && ds41::HIDDEN_SIZE.is_multiple_of(128)
-                    && let (Some(w_mxfp4), Some(w_sf)) =
-                        (&dsp.dspark_lm_head_mxfp4, &dsp.dspark_lm_head_sf)
-                {
-                    check_cuda(
-                        // SAFETY: greedy-only MXFP4 small-M draft `lm_head` shard (`cur_rows <= 16`).
-                        unsafe {
-                            ffi::ds_sm120_mxfp4_smallm_gemm_f32(
-                                h_chunk_ptr,
-                                w_mxfp4.as_ptr(),
-                                w_sf.as_ptr(),
-                                chunk_logits_ptr,
-                                count_i32(cur_rows),
-                                count_i32(self.head_local_vocab),
-                                d,
-                                s,
-                            )
-                        },
-                        "dp_dspark_batch_lm_head_sharded_mxfp4",
-                    )?;
-                } else {
-                    check_cuda(
-                        // SAFETY: exact BF16->FP32 sharded `lm_head` into `chunk_logits_ptr` (`cur_rows * head_local_vocab`).
-                        unsafe {
-                            ffi::ds_cublaslt_bf16_gemm_f32(
-                                h_chunk_ptr,
-                                head.as_ptr(),
-                                chunk_logits_ptr,
-                                count_i32(cur_rows),
-                                count_i32(self.head_local_vocab),
-                                d,
-                                s,
-                            )
-                        },
-                        "dp_dspark_batch_lm_head_sharded",
-                    )?;
-                }
+                self.record_dspark_lm_head_gemm(
+                    h_chunk_ptr,
+                    head.as_ptr(),
+                    chunk_logits_ptr,
+                    cur_rows,
+                    self.head_local_vocab,
+                    is_prob,
+                    "dp_dspark_batch_lm_head_sharded",
+                    stream,
+                )?;
                 let run_topk_chunk = use_topk_markov
                     && dsp
                         .dspark_markov_topk_pairs
@@ -3993,19 +4868,53 @@ impl Gb300ModelRunner {
             // no `ds_hc_pre_bf16` and no 6.55 MB BF16 Ring AG!), then gathers ONLY `4 B/token`
             // (`<= 640 B`/GPU at C=128 = 2,560x less PCIe traffic!) into Rank 0's `d_batch_confidence`.
             if let Some(ref conf_w) = dsp.confidence_weight {
+                if single_owner_tp.is_some() {
+                    // Single-owner TP DSpark replicated `(h_a, pm_a)` bit-identically on all ranks,
+                    // so Rank 0 scores directly into `dsp.d_batch_confidence` with ZERO P2P gather!
+                    if self.ep_rank == 0 {
+                        check_cuda(
+                            // SAFETY: Rank 0 holds live replicated `(h_a, pm_a)` and `d_batch_out_ids` for stream 0.
+                            unsafe {
+                                ffi::ds_dspark_confidence_hc_batch_f32(
+                                    h_a,
+                                    pm_a,
+                                    dsp.markov_embed.as_ptr(),
+                                    dsp.d_batch_out_ids.as_ptr(),
+                                    conf_w.as_ptr(),
+                                    dsp.d_batch_confidence.as_ptr().cast_mut(),
+                                    1,
+                                    count_i32(n_steps),
+                                    count_i32(block),
+                                    tok_stride,
+                                    d,
+                                    hc,
+                                    count_i32(ds41::DSPARK_MARKOV_RANK),
+                                    count_i32(vocab),
+                                    1.0,
+                                    s,
+                                )
+                            },
+                            "tp_dspark_batch_confidence_hc_r0",
+                        )?;
+                    }
+                } else {
                 let mut my_tok_off = 0usize;
                 for r in 0..self.ep_rank {
                     my_tok_off += crate::nums::idx_usize(rank_counts[r]);
                 }
                 let my_stream_off = my_tok_off / block;
                 if local_nb > 0 {
+                    // SAFETY: `my_stream_off * (block + 1)` stays inside `d_batch_out_ids`.
+                    let out_ids_my =
+                        unsafe { dsp.d_batch_out_ids.as_ptr().add(my_stream_off * (block + 1)) };
                     check_cuda(
+                        // SAFETY: scores this rank's `local_nb` streams into `dp.sub_out_f32`.
                         unsafe {
                             ffi::ds_dspark_confidence_hc_batch_f32(
                                 h_a,
                                 pm_a,
                                 dsp.markov_embed.as_ptr(),
-                                dsp.d_batch_out_ids.as_ptr().add(my_stream_off * (block + 1)),
+                                out_ids_my,
                                 conf_w.as_ptr(),
                                 dp.sub_out_f32.as_ptr().cast_mut(),
                                 count_i32(local_nb),
@@ -4029,6 +4938,7 @@ impl Gb300ModelRunner {
                     std::ptr::null_mut()
                 };
                 check_cuda(
+                    // SAFETY: all ranks call in lockstep to gather `rank_counts` floats to Rank 0.
                     unsafe {
                         ffi::ds_p2p_allgather_small_f32(
                             count_i32(self.ep_rank),
@@ -4040,6 +4950,7 @@ impl Gb300ModelRunner {
                     },
                     "dp_dspark_batch_allgather_conf_f32",
                 )?;
+                }
             }
         }
         Ok(())
@@ -4329,6 +5240,13 @@ impl Gb300ModelRunner {
                 }
                 start_pos[li] = sp;
             }
+            if nb == 1 && per_rank_streams[0].is_empty() {
+                // Single-owner TP DSpark (`owner != 0`): populate replicated `d_batch_draft_tids` on Rank 0!
+                tids[0] = items[packed_orig_stream[0]].tok_cur;
+                for tid in tids.iter_mut().take(block).skip(1) {
+                    *tid = ds41::DSPARK_NOISE_TOKEN_ID;
+                }
+            }
             for (packed_s, &orig_s) in packed_orig_stream.iter().enumerate() {
                 let tok = items[orig_s].tok_cur;
                 out_ids[packed_s * (block + 1)] = tok;
@@ -4438,6 +5356,27 @@ impl Gb300ModelRunner {
                             self.stream.raw(),
                         )
                     };
+                    if dspark_use_mxfp8_lm_head()
+                        && cur_rows <= super::PROGRESSIVE_LM_HEAD_MAX_M
+                        && self.head_local_vocab.is_multiple_of(8)
+                        && let Some(ref prog) = self.progressive_lm_head
+                        && prog.ws_coarse_bf16.len() >= cur_rows * self.head_local_vocab
+                        && prog.w_mxfp8.len() >= self.head_local_vocab * ds41::HIDDEN_SIZE
+                    {
+                        // SAFETY: pre-warms MXFP8 `lm_head` plan on idle GPU before `ep_barrier`.
+                        let _ = unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                dp.h_norm_global.as_ptr(),
+                                prog.w_mxfp8.as_ptr(),
+                                prog.w_scale_swizzled.as_ptr(),
+                                prog.ws_coarse_bf16.as_ptr().cast_mut(),
+                                count_i32(cur_rows),
+                                count_i32(self.head_local_vocab),
+                                count_i32(ds41::HIDDEN_SIZE),
+                                self.stream.raw(),
+                            )
+                        };
+                    }
                     if cur_s >= 8 {
                         let _ = unsafe {
                             ffi::ds_cublaslt_bf16_gemm_f32_strided_add(
@@ -4570,6 +5509,14 @@ impl Gb300ModelRunner {
                 .copy_from_slice(&cmd.slots[..local_b]);
             dsp.d_batch_start_pos.as_mut_slice()[..cmd.local_nb]
                 .copy_from_slice(&cmd.start_pos[..cmd.local_nb]);
+        } else if cmd.nb_global == 1 && !cmd.out_ids_init.is_empty() {
+            // Single-owner TP DSpark (`peer rank`): populate replicated `d_batch_draft_tids`!
+            let dsp = self.dspark_mut();
+            let tids = dsp.d_batch_draft_tids.as_mut_slice();
+            tids[0] = cmd.out_ids_init[0];
+            for tid in tids.iter_mut().take(block).skip(1) {
+                *tid = ds41::DSPARK_NOISE_TOKEN_ID;
+            }
         }
         {
             let dsp = self.dspark_mut();
@@ -4634,6 +5581,27 @@ impl Gb300ModelRunner {
                         self.stream.raw(),
                     )
                 };
+                if dspark_use_mxfp8_lm_head()
+                    && cur_rows <= super::PROGRESSIVE_LM_HEAD_MAX_M
+                    && self.head_local_vocab.is_multiple_of(8)
+                    && let Some(ref prog) = self.progressive_lm_head
+                    && prog.ws_coarse_bf16.len() >= cur_rows * self.head_local_vocab
+                    && prog.w_mxfp8.len() >= self.head_local_vocab * ds41::HIDDEN_SIZE
+                {
+                    // SAFETY: pre-warms MXFP8 `lm_head` plan on idle GPU before `ep_barrier`.
+                    let _ = unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                            dp.h_norm_global.as_ptr(),
+                            prog.w_mxfp8.as_ptr(),
+                            prog.w_scale_swizzled.as_ptr(),
+                            prog.ws_coarse_bf16.as_ptr().cast_mut(),
+                            count_i32(cur_rows),
+                            count_i32(self.head_local_vocab),
+                            count_i32(ds41::HIDDEN_SIZE),
+                            self.stream.raw(),
+                        )
+                    };
+                }
                 if cur_s >= 8 {
                     let _ = unsafe {
                         ffi::ds_cublaslt_bf16_gemm_f32_strided_add(

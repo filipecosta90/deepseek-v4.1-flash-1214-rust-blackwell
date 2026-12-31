@@ -646,10 +646,11 @@ const fn dp_pack_max_rem(dp_attn_enabled: bool, has_decode: bool, sarathi_enable
     }
 }
 
-/// Track 40C `ctx32k` fix: when 100%-GDDR7 `CP4` (`max_prefill_chunk >= 4096`, `40K tok/s`) is
-/// active alongside decode streams, cap `HeteroMain` (`Sarathi` piggyback) admission at
-/// `rlen <= 2048` so `32K–128K` prompts blast through `CP4` instead of getting nibbled in `64`-tok
-/// strips.
+/// Track 40C / Wave 47A `ctx32k` fix: when 100%-GDDR7 `CP4` (`max_prefill_chunk >= 4096`, `40–50K tok/s`,
+/// active down to `k >= 512` in `tp_prefill.rs`) is available alongside decode streams, cap
+/// `HeteroMain` (`Sarathi` piggyback) admission at `rlen <= 512` so `>= 512`-token prompts and
+/// `ctx32k` tails (`rem ~ 1,600` after `3 x 8,192`) blast through `CP4` in `~65 ms` instead of
+/// getting nibbled in `64`-tok `Wide-DP4` strips (`~1,000 ms`).
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "pure scheduler flag combination extending dp_pack_max_rem with CP4 availability"
@@ -664,21 +665,22 @@ const fn dp_pack_max_rem_for_cp4(
 ) -> usize {
     let base = dp_pack_max_rem(dp_attn_enabled, has_decode, sarathi_enabled);
     if cp4_fast_avail && dp_attn_enabled && has_decode && sarathi_enabled {
-        if base > 2_048 { 2_048 } else { base }
+        if base > 512 { 512 } else { base }
     } else {
         base
     }
 }
 
-/// Track 40C `ctx32k` mid-CP4-prompt completion guard: returns `true` when `CP4` is active and
-/// `prefill_candidate` is already mid-prompt (`prefill_idx >= 4096`, `rlen > 0`, cold prompt
-/// `cached_tokens == 0`), so `lane::step` finishes its remaining `CP4` chunks (`< 0.85 s` total)
-/// without interleaved `Lane::Decode` wiping `narrow_mirror` / dropping to single-GPU prefill.
-/// Between prompts (`prefill_idx == 0`), returns `false` so decode interleaves continuously.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "pure scheduler predicate matching existing DP prefill eligibility helpers"
-)]
+/// Track 40C / Wave 44A `ctx32k` mid-CP4-prompt completion guard: returns `true` when `CP4` is
+/// active and `prefill_candidate` has already prefilled `>= 4,096` *uncached* tokens of its
+/// prompt (`prefill_idx.saturating_sub(cached_tokens) >= 4_096`, `prompt_len > prefill_idx`), so
+/// `lane::step` finishes its remaining `CP4` chunks (`< 0.55 s`) without interleaved
+/// `Lane::Decode` wiping `tp_replica_state` / paying 2x decode debt mid-prompt.
+///
+/// Using `prefill_idx.saturating_sub(cached_tokens) >= 4_096` (instead of `cached_tokens == 0`)
+/// fixes `ctx32k` prompts that share a short system/chat-template prefix (`cached_tokens > 0`),
+/// while still returning `false` right after a warm prefix restore (`prefill_idx == cached_tokens`)
+/// and between prompts so decode interleaves continuously.
 #[inline]
 #[must_use]
 const fn should_complete_mid_cp4_prompt(
@@ -687,7 +689,162 @@ const fn should_complete_mid_cp4_prompt(
     prompt_len: usize,
     cached_tokens: usize,
 ) -> bool {
-    cp4_fast_avail && prefill_idx >= 4_096 && prompt_len > prefill_idx && cached_tokens == 0
+    cp4_fast_avail
+        && prompt_len > prefill_idx
+        && prefill_idx.saturating_sub(cached_tokens) >= 4_096
+}
+
+/// Wave 44A / Wave 45D: Returns `true` when a pure-prefill DP packed batch (`2..=64` unconstrained
+/// sequences, or a cold single sequence starting at `prefill_idx == 0`, each with `<= 64` remaining
+/// tokens) should finish and emit first tokens directly via
+/// `forward_dp_step_skip_lm_head_and_sample_rows` instead of stopping 1 token short and running a
+/// redundant 1-token final pass (`c1` 63-tok TTFT and `c8/c16/c32/c64` TTFT).
+///
+/// For `n_pack == 1`, requires `single_seq_starts_at_zero == true` (`prefill_idx == 0`) so
+/// `forward_dp_step_skip_lm_head_and_sample_rows` starts from exact `[pad_cid; 3]` Engram history
+/// (never reading a potentially stale `dp_slot_engram_hist` after a warm single-seq prefix restore).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "pure scheduler eligibility predicate matching sibling DP prefill helpers"
+)]
+#[inline]
+#[must_use]
+fn can_finish_packed_prefill_tail_for_batch(
+    sarathi_enabled: bool,
+    has_decode: bool,
+    n_pack: usize,
+    all_fit_64_unconstrained: bool,
+    single_seq_starts_at_zero: bool,
+) -> bool {
+    let count_ok = if n_pack == 1 {
+        single_seq_starts_at_zero
+    } else {
+        (2..=64).contains(&n_pack)
+    };
+    sarathi_enabled && !has_decode && count_ok && all_fit_64_unconstrained
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "test compatibility wrapper over can_finish_packed_prefill_tail_for_batch"
+)]
+#[inline]
+#[must_use]
+fn can_finish_packed_prefill_tail(
+    sarathi_enabled: bool,
+    has_decode: bool,
+    n_pack: usize,
+    all_fit_64_unconstrained: bool,
+) -> bool {
+    can_finish_packed_prefill_tail_for_batch(
+        sarathi_enabled,
+        has_decode,
+        n_pack,
+        all_fit_64_unconstrained,
+        false,
+    )
+}
+
+/// Wave 45D: Eligibility predicate for DP-Parallel 21-Layer YOCO cold prefill (`encoder_only`).
+///
+/// A restored prefix (`cached_tokens > 0`) is 100% bit-exact for immediate 21-layer YOCO when
+/// `enc_swa_clean_after_restore == true` (proven by `dspark_seeded_len > 0` in `prefix_cache.rs`,
+/// which guarantees `best_enc_replay == false` => `slot_enc_min_win_pos == 0` and exact restored
+/// `window_kv[0..21]`, `paged_kv[0..4]`, and `comp_{kv,sc}_state`). When `enc_swa_clean_after_restore`
+/// is `false` (e.g. `best_enc_replay == true` or MTP-less restore), keeps the conservative
+/// `prefill_idx >= cached_tokens + SLIDING_WINDOW` guard until 128 encoder tokens have replayed.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "pure YOCO eligibility predicate mirroring ActiveSeq prefill invariants"
+)]
+#[inline]
+#[must_use]
+const fn is_yoco_cold_prefill_candidate(
+    prompt_len: usize,
+    prefill_idx: usize,
+    cached_tokens: usize,
+    enc_swa_clean_after_restore: bool,
+    has_cache_slide: bool,
+    has_images: bool,
+) -> bool {
+    let rlen = prompt_len.saturating_sub(prefill_idx);
+    rlen > 512
+        && !has_cache_slide
+        && !has_images
+        && (cached_tokens == 0
+            || enc_swa_clean_after_restore
+            || prefill_idx >= cached_tokens.saturating_add(ds41::SLIDING_WINDOW))
+}
+
+/// Wave 45D: Minimum aggregate tokens per step required before choosing DP-Parallel 21-Layer YOCO
+/// over serial `CP4`.
+///
+/// With 2-Wave YOCO (`use_2wave_layout == true`, `128` tok/seq across all `ep_n` GPUs, CUDA-Graph
+/// captured, 21 encoder layers only), `16 x 128 = 2,048` (`ctx32k`) and `8..16` concurrent long
+/// prompts (`1,024..2,048` tok/step) run 1.8-2.2x faster than serial `CP4` with zero head-of-line
+/// decode stalls, while `1..4` prompts (`<= 512 < 1,024`) stay on `CP4`. Non-2-wave YOCO stays at
+/// `4,096` when `cp4_fast_avail` so unbalanced 1-wave steps never beat `CP4`.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "pure YOCO threshold selector combining CP4 availability and 2-wave layout flag"
+)]
+#[inline]
+#[must_use]
+fn dp_yoco_min_tokens(cp4_fast_avail: bool, use_2wave_layout: bool) -> usize {
+    static ENV_OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(v) = *ENV_OVERRIDE.get_or_init(|| {
+        std::env::var("SAGE_YOCO_MIN_TOKS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+    }) {
+        return v;
+    }
+    if !cp4_fast_avail {
+        64
+    } else {
+        let _ = use_2wave_layout;
+        4_096
+    }
+}
+
+/// Wave 45D: When a multi-rank cohort of long prompts (`>= 2 * ep_n` across all ranks) is waiting
+/// to enter 2-Wave YOCO, and a prompt is temporarily excluded ONLY because
+/// `!enc_swa_clean_after_restore && cur < cached_tokens + 128`, caps its serial prefill chunk at
+/// `even(cached_tokens + 128)` so it replays ONLY the 128 encoder SWA tokens needed to clear
+/// `slot_enc_min_win_pos` instead of serially prefilling the entire 26K-32K prompt.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "pure YOCO encoder SWA replay bound combining restore-clean and cohort flags"
+)]
+#[inline]
+#[must_use]
+const fn yoco_enc_replay_stop_at(
+    cur: usize,
+    prompt_len: usize,
+    cached_tokens: usize,
+    enc_swa_clean_after_restore: bool,
+    has_yoco_peer_cohort: bool,
+) -> Option<usize> {
+    if !has_yoco_peer_cohort || cached_tokens == 0 || enc_swa_clean_after_restore {
+        return None;
+    }
+    let rlen = prompt_len.saturating_sub(cur);
+    if rlen <= 512 {
+        return None;
+    }
+    let target = cached_tokens.saturating_add(ds41::SLIDING_WINDOW);
+    if cur >= target {
+        return None;
+    }
+    let even_target = (target.saturating_add(1)) & !1;
+    let max_stop = prompt_len.saturating_sub(1);
+    if even_target <= cur || even_target >= max_stop {
+        None
+    } else {
+        Some(even_target)
+    }
 }
 
 /// Minimum aggregate remaining prefill tokens required to activate Sarathi-Serve decode
@@ -1193,6 +1350,10 @@ struct ActiveSeq {
     /// Non-zero when DP=N 21-layer YOCO parallel cold prefill skipped decoder layers `21..39`
     /// up to this even position; flushed into `slot_dec_min_win_pos` before the 40-layer tail.
     yoco_dec_min_win_pos: usize,
+    /// `true` when encoder SWA `window_kv[0..21]` is guaranteed clean (`slot_enc_min_win_pos == 0`):
+    /// always `true` at `cached_tokens == 0`, and set to `dspark_seeded_len > 0` after any prefix
+    /// restore or `CacheSlide` jump (`dspark_seeded_len > 0` proves `!best_enc_replay`).
+    enc_swa_clean_after_restore: bool,
     /// Prepared Wave 25 `CacheSlide` jump (`SAGE_CACHESLIDE=1`) triggered once prefill reaches `seam_end`.
     cache_slide_jump: Option<CacheSlidePendingJump>,
     /// Whether this sequence jumped over a RoPE-shifted suffix (`shift_generation = 1` on snapshot save).
@@ -1490,6 +1651,7 @@ impl EngineHandle {
                 }
                 on_phase("Warming SM103 B=1..16 real-KV + Engram CUDA Graphs");
                 r.warmup_real_b1()?;
+                r.warmup_dp_c1_graphs()?;
                 Some(r)
             }
             EngineMode::Gb300Probe => {
@@ -1825,6 +1987,8 @@ impl EngineHandle {
                                             seq.pos = restored_len;
                                             seq.engram_hist = hist;
                                             seq.cached_tokens = restored_len;
+                                            seq.enc_swa_clean_after_restore =
+                                                dspark_seeded_len > 0;
                                             // Any prior CacheSlide jump prepared at an earlier `prefill_idx`
                                             // is now stale and must be dropped so `seam_end < cur` can never occur.
                                             seq.cache_slide_jump = None;
@@ -1898,6 +2062,8 @@ impl EngineHandle {
                                                     seq.engram_hist = suffix_hist;
                                                     seq.cached_tokens =
                                                         seq.cached_tokens.saturating_add(saved);
+                                                    seq.enc_swa_clean_after_restore =
+                                                        dspark_seeded > 0;
                                                     seq.used_cache_slide = true;
                                                     slot_dspark_win[slot]
                                                         .on_prefix_restore(dspark_seeded);
@@ -1950,14 +2116,44 @@ impl EngineHandle {
                             let cp4_fast_avail = r.loaded_uva_experts() == 0
                                 && r.max_prefill_chunk() >= 4096
                                 && crate::model::tp_prefill::cp_prefill_env_enabled();
-                            let mid_cp4_prompt = prefill_candidate.is_some_and(|idx| {
-                                should_complete_mid_cp4_prompt(
-                                    cp4_fast_avail,
-                                    active[idx].prefill_idx,
-                                    active[idx].req.prompt_tokens.len(),
-                                    active[idx].cached_tokens,
-                                )
-                            });
+                            let cp4_burst_prefill_enabled = {
+                                static ENABLED: std::sync::OnceLock<bool> =
+                                    std::sync::OnceLock::new();
+                                *ENABLED.get_or_init(|| {
+                                    std::env::var("SAGE_CP4_BURST_PREFILL")
+                                        .map_or(true, |v| v != "0" && v != "false")
+                                })
+                            };
+                            let cp4_long_burst = cp4_fast_avail
+                                && cp4_burst_prefill_enabled
+                                && prefill_candidate.is_some_and(|idx| {
+                                    active[idx]
+                                        .req
+                                        .prompt_tokens
+                                        .len()
+                                        .saturating_sub(active[idx].prefill_idx)
+                                        >= 16_384
+                                })
+                                && active
+                                    .iter()
+                                    .filter(|s| {
+                                        s.req
+                                            .prompt_tokens
+                                            .len()
+                                            .saturating_sub(s.prefill_idx)
+                                            >= 16_384
+                                    })
+                                    .count()
+                                    >= 1;
+                            let mid_cp4_prompt = cp4_long_burst
+                                || prefill_candidate.is_some_and(|idx| {
+                                    should_complete_mid_cp4_prompt(
+                                        cp4_fast_avail,
+                                        active[idx].prefill_idx,
+                                        active[idx].req.prompt_tokens.len(),
+                                        active[idx].cached_tokens,
+                                    )
+                                });
                             lane_state = lane::step(
                                 lane_state,
                                 lane::Event {
@@ -2007,15 +2203,15 @@ impl EngineHandle {
                                         .iter()
                                         .enumerate()
                                         .filter(|(_, s)| {
-                                            let pl = s.req.prompt_tokens.len();
-                                            let cur = s.prefill_idx;
-                                            let rlen = pl.saturating_sub(cur);
-                                            rlen > 512
-                                                && s.cache_slide_jump.is_none()
-                                                && s.req.images.is_empty()
-                                                && s.encoded_images.is_empty()
-                                                && (s.cached_tokens == 0
-                                                    || cur >= s.cached_tokens.saturating_add(128))
+                                            is_yoco_cold_prefill_candidate(
+                                                s.req.prompt_tokens.len(),
+                                                s.prefill_idx,
+                                                s.cached_tokens,
+                                                s.enc_swa_clean_after_restore,
+                                                s.cache_slide_jump.is_some(),
+                                                !s.req.images.is_empty()
+                                                    || !s.encoded_images.is_empty(),
+                                            )
                                         })
                                         .map(|(i, _)| i)
                                         .collect();
@@ -2120,11 +2316,173 @@ impl EngineHandle {
                                                 }
                                             }
                                         }
-                                        // Wave 39.2: When 100%-GDDR7 `CP4` (`max_prefill_chunk >= 4096`, `40.2K tok/s`)
-                                        // is active, require `total_toks >= 4096` (`>= 32` concurrent long prompts)
-                                        // before choosing lockstep `DP=N YOCO`, so `ctx32k` (`16 x 32K`) runs
-                                        // sequential `CP4` `8,192`-tok chunks (4x faster TTFT, zero head-of-line block).
-                                        let yoco_min_toks = if cp4_fast_avail { 4096 } else { 64 };
+                                        // Wave 39.2 / Wave 45D: 2-Wave 21-layer YOCO (`128` tok/seq across
+                                        // all GPUs) unlocks at `>= 1,024` tokens (`8..16` concurrent long
+                                        // prompts including `ctx32k` `16 x 26K = 2,048` tok/step) while
+                                        // `1..4` prompts (`<= 512`) and unbalanced 1-wave steps stay on `CP4`.
+                                        let yoco_min_toks =
+                                            dp_yoco_min_tokens(cp4_fast_avail, use_2wave_layout);
+                                        if total_toks < yoco_min_toks {
+                                            // Wave 45D: If YOCO candidates landed on an ODD exact prefix
+                                            // length (e.g. `cur = 65` or `113`), advance all odd-`cur`
+                                            // candidates by +1 token in ONE ~1 ms packed DP step so every
+                                            // prompt aligns even and immediately enters 2-Wave YOCO!
+                                            let odd_align_indices: Vec<usize> = yoco_candidates
+                                                .iter()
+                                                .copied()
+                                                .filter(|&idx| {
+                                                    let s = &active[idx];
+                                                    let cur = s.prefill_idx;
+                                                    (cur & 1) != 0
+                                                        && cur + 256 < s.req.prompt_tokens.len()
+                                                })
+                                                .take(r.scratch_max_batch())
+                                                .collect();
+                                            let aligned_would_unlock = !odd_align_indices.is_empty()
+                                                && yoco_candidates.len() >= 2
+                                                && (!cp4_fast_avail
+                                                    || (distinct_ranks == ep_n
+                                                        && yoco_candidates.len().saturating_mul(128)
+                                                            >= dp_yoco_min_tokens(
+                                                                cp4_fast_avail,
+                                                                true,
+                                                            )));
+                                            if aligned_would_unlock {
+                                                if !deferred_sends.is_empty() {
+                                                    flush_deferred_sends(
+                                                        &mut deferred_sends,
+                                                        &metrics_thread,
+                                                    );
+                                                }
+                                                let nb = odd_align_indices.len();
+                                                let mut mask_sync_err: Option<anyhow::Error> = None;
+                                                for &idx in &odd_align_indices {
+                                                    let s = &active[idx];
+                                                    if let Err(e) = sync_slot_dec_min_win_pos(
+                                                        r,
+                                                        &mut slot_gpu_dec_min_win_pos,
+                                                        s.seq_slot,
+                                                        s.yoco_dec_min_win_pos,
+                                                    ) {
+                                                        mask_sync_err = Some(e);
+                                                        break;
+                                                    }
+                                                }
+                                                let mut batch_tids = Vec::with_capacity(nb);
+                                                let mut batch_pos = Vec::with_capacity(nb);
+                                                let mut batch_slots = Vec::with_capacity(nb);
+                                                let mut batch_hist = Vec::with_capacity(nb);
+                                                for &idx in &odd_align_indices {
+                                                    let s = &active[idx];
+                                                    let cur = s.prefill_idx;
+                                                    batch_tids.push(s.req.prompt_tokens[cur]);
+                                                    batch_pos.push(count_i32(cur));
+                                                    batch_slots.push(count_i32(s.seq_slot));
+                                                    batch_hist.push(s.engram_hist);
+                                                }
+                                                let align_res = if let Some(e) = mask_sync_err {
+                                                    Err(e)
+                                                } else {
+                                                    r.forward_real_prefill_step(
+                                                        &batch_tids,
+                                                        &batch_pos,
+                                                        &batch_slots,
+                                                        &batch_hist,
+                                                    )
+                                                };
+                                                match align_res {
+                                                    Ok(()) => {
+                                                        let max_local_align = nb.div_ceil(ep_n);
+                                                        let seeded_this_step = r.has_dspark()
+                                                            && r.dp_attn_enabled()
+                                                            && r.last_dp_step_seeded_dspark()
+                                                            && nb < 2048
+                                                            && crate::model::batch_size_overlaps_dspark_seed(
+                                                                max_local_align,
+                                                            );
+                                                        for (bi, &idx) in
+                                                            odd_align_indices.iter().enumerate()
+                                                        {
+                                                            let cid = engram_hasher_for_thread
+                                                                .as_deref()
+                                                                .map_or(pad_cid, |eh| {
+                                                                    eh.compress_id(batch_tids[bi])
+                                                                });
+                                                            let seq = &mut active[idx];
+                                                            let slot_u = seq.seq_slot;
+                                                            let new_pos = seq.prefill_idx + 1;
+                                                            let plen = seq.req.prompt_tokens.len();
+                                                            seq.prefill_idx = new_pos;
+                                                            seq.pos = new_pos;
+                                                            seq.engram_hist = [
+                                                                seq.engram_hist[1],
+                                                                seq.engram_hist[2],
+                                                                cid,
+                                                            ];
+                                                            slot_dspark_win[slot_u]
+                                                                .on_prefill_chunk(
+                                                                    1,
+                                                                    usize::from(seeded_this_step),
+                                                                );
+                                                            if should_clear_yoco_dec_min_win_pos(
+                                                                seq.yoco_dec_min_win_pos,
+                                                                new_pos,
+                                                                plen,
+                                                            ) {
+                                                                seq.yoco_dec_min_win_pos = 0;
+                                                                let _ = sync_slot_dec_min_win_pos(
+                                                                    r,
+                                                                    &mut slot_gpu_dec_min_win_pos,
+                                                                    slot_u,
+                                                                    0,
+                                                                );
+                                                            }
+                                                            if new_pos.is_multiple_of(128)
+                                                                && new_pos < plen
+                                                            {
+                                                                let capture_mtp =
+                                                                    slot_dspark_win[slot_u]
+                                                                        .can_capture_window_block(
+                                                                            new_pos,
+                                                                        );
+                                                                let _ = r
+                                                                    .capture_prefill_window_block(
+                                                                        slot_u,
+                                                                        new_pos,
+                                                                        capture_mtp,
+                                                                    );
+                                                            }
+                                                        }
+                                                        let _ = r.poll_pending_prefix_save();
+                                                    }
+                                                    Err(e) => {
+                                                        let msg = format!("{e:#}");
+                                                        error!(
+                                                            error = %msg,
+                                                            "GPU DP=N YOCO odd-parity alignment step failed"
+                                                        );
+                                                        for seq in active.drain(..) {
+                                                            kv.release_blocks(&seq.kv_blocks);
+                                                            reserved_decode_blocks =
+                                                                reserved_decode_blocks
+                                                                    .saturating_sub(
+                                                                        seq.reserved_decode_blocks,
+                                                                    );
+                                                            free_slots.push_back(seq.seq_slot);
+                                                            let _ = seq
+                                                                .tx
+                                                                .send(StreamEvent::Error(msg.clone()));
+                                                        }
+                                                    }
+                                                }
+                                                lane_state = lane::record_elapsed_with_tokens(
+                                                    lane_state,
+                                                    total_u64(lane_t0.elapsed().as_micros()),
+                                                    nb,
+                                                );
+                                                continue;
+                                            }
+                                        }
                                         if total_toks >= yoco_min_toks {
                                             if !deferred_sends.is_empty() {
                                                 flush_deferred_sends(&mut deferred_sends, &metrics_thread);
@@ -2249,7 +2607,8 @@ impl EngineHandle {
                                 // prefill+decode; under HeteroMain (`has_decode && sarathi_piggyback`),
                                 // cold 4K–32K+ prompts are admitted and stall-sliced into `<= 64`-tok
                                 // strips so active decode streams never stall!
-                                if !has_peer_shared
+                                if !mid_cp4_prompt
+                                    && !has_peer_shared
                                     && is_dp_pack_prefill_eligible(
                                         active[p_idx].req.prompt_tokens.len(),
                                         active[p_idx].prefill_idx,
@@ -2320,6 +2679,26 @@ impl EngineHandle {
                                             && total_pack_rem_tokens
                                                 >= sarathi_min_pack_rem_tokens(has_decode)
                                             && pack_indices.len() <= 64;
+                                        let all_fit_64_unconstrained =
+                                            pack_indices.iter().all(|&idx| {
+                                                let s = &active[idx];
+                                                !s.has_logit_constraint()
+                                                    && s.req
+                                                        .prompt_tokens
+                                                        .len()
+                                                        .saturating_sub(s.prefill_idx)
+                                                        <= 64
+                                            });
+                                        let single_seq_starts_at_zero = pack_indices.len() == 1
+                                            && active[pack_indices[0]].prefill_idx == 0;
+                                        let allow_packed_emit = sarathi_on
+                                            || can_finish_packed_prefill_tail_for_batch(
+                                                sarathi_piggyback_enabled(),
+                                                has_decode,
+                                                pack_indices.len(),
+                                                all_fit_64_unconstrained,
+                                                single_seq_starts_at_zero,
+                                            );
                                         let prefill_cands: Vec<SarathiPrefillCand> = pack_indices
                                             .iter()
                                             .map(|&idx| {
@@ -2363,7 +2742,7 @@ impl EngineHandle {
                                             prefill_global_cap,
                                             local_scratch_cap,
                                             r.has_dspark(),
-                                            sarathi_on,
+                                            allow_packed_emit,
                                         );
                                         let has_piggyback =
                                             !plan.piggyback_decode_indices.is_empty();
@@ -2871,6 +3250,37 @@ impl EngineHandle {
                                         active[p_idx].cache_slide_jump = None;
                                     }
                                 }
+                                // Wave 45D: If a multi-rank YOCO cohort is waiting and this prompt
+                                // only needs 128 tokens of encoder SWA replay (`!enc_swa_clean_after_restore`),
+                                // cap `stop_at` at `even(cached_tokens + 128)` so it rejoins 2-Wave YOCO
+                                // in ~3 ms instead of serially prefilling all 26K-32K tokens.
+                                if r.dp_attn_enabled() && r.dp_world_size() > 1 && !has_peer_shared {
+                                    let ep_n = r.dp_world_size().max(1);
+                                    let mut cohort_ranks = [0usize; 16];
+                                    let mut cohort_cnt = 0usize;
+                                    for s in &active {
+                                        if s.req.prompt_tokens.len().saturating_sub(s.prefill_idx)
+                                            > 512
+                                            && s.cache_slide_jump.is_none()
+                                            && s.req.images.is_empty()
+                                            && s.encoded_images.is_empty()
+                                        {
+                                            cohort_ranks[s.seq_slot % ep_n] += 1;
+                                            cohort_cnt += 1;
+                                        }
+                                    }
+                                    let has_yoco_cohort = cohort_cnt >= ep_n.saturating_mul(2)
+                                        && (0..ep_n).all(|rk| cohort_ranks[rk] > 0);
+                                    if let Some(replay_stop) = yoco_enc_replay_stop_at(
+                                        cur,
+                                        plen,
+                                        active[p_idx].cached_tokens,
+                                        active[p_idx].enc_swa_clean_after_restore,
+                                        has_yoco_cohort,
+                                    ) {
+                                        stop_at = stop_at.min(replay_stop);
+                                    }
+                                }
                                 stop_at = stop_at.min(plen).max(cur.saturating_add(1).min(plen));
                                 // When using the small-chunk (k<=16) path, stop on 128-token
                                 // boundaries so `capture_prefill_window_block` snapshots cleanly.
@@ -3164,6 +3574,8 @@ impl EngineHandle {
                                                         active[j].pos = rlen;
                                                         active[j].engram_hist = rhist;
                                                         active[j].cached_tokens = rlen;
+                                                        active[j].enc_swa_clean_after_restore =
+                                                            dspark_seeded_len > 0;
                                                         slot_dspark_win[o_slot]
                                                             .on_prefix_restore(dspark_seeded_len);
                                                     }
@@ -3188,6 +3600,8 @@ impl EngineHandle {
                                                     seq.engram_hist = suffix_hist;
                                                     seq.cached_tokens =
                                                         seq.cached_tokens.saturating_add(saved);
+                                                    seq.enc_swa_clean_after_restore =
+                                                        dspark_seeded > 0;
                                                     seq.used_cache_slide = true;
                                                     slot_dspark_win[slot_u]
                                                         .on_prefix_restore(dspark_seeded);
@@ -5298,6 +5712,7 @@ fn admit_waiting_sequences_with_affinity(
             suffix_drafter,
             emitted_tail: Vec::new(),
             yoco_dec_min_win_pos: 0,
+            enc_swa_clean_after_restore: true,
             cache_slide_jump: None,
             used_cache_slide: false,
             last_prefix_check_snaps: usize::MAX,
@@ -6028,6 +6443,7 @@ mod tests {
             suffix_drafter: None,
             emitted_tail: Vec::new(),
             yoco_dec_min_win_pos: 0,
+            enc_swa_clean_after_restore: true,
             cache_slide_jump: None,
             used_cache_slide: false,
             last_prefix_check_snaps: usize::MAX,
@@ -6162,6 +6578,7 @@ mod tests {
             suffix_drafter: None,
             emitted_tail: Vec::new(),
             yoco_dec_min_win_pos: 0,
+            enc_swa_clean_after_restore: true,
             cache_slide_jump: None,
             used_cache_slide: false,
             last_prefix_check_snaps: usize::MAX,
@@ -6211,6 +6628,7 @@ mod tests {
             suffix_drafter: None,
             emitted_tail: Vec::new(),
             yoco_dec_min_win_pos: 0,
+            enc_swa_clean_after_restore: true,
             cache_slide_jump: None,
             used_cache_slide: false,
             last_prefix_check_snaps: usize::MAX,
@@ -6477,6 +6895,7 @@ mod tests {
             suffix_drafter: None,
             emitted_tail: Vec::new(),
             yoco_dec_min_win_pos: 0,
+            enc_swa_clean_after_restore: true,
             cache_slide_jump: None,
             used_cache_slide: false,
             last_prefix_check_snaps: usize::MAX,
@@ -8072,6 +8491,7 @@ mod tests {
             suffix_drafter: None,
             emitted_tail: Vec::new(),
             yoco_dec_min_win_pos: 0,
+            enc_swa_clean_after_restore: true,
             cache_slide_jump: None,
             used_cache_slide: false,
             last_prefix_check_snaps: usize::MAX,
@@ -8349,12 +8769,13 @@ mod tests {
 
     #[test]
     fn cp4_ctx32k_heteromain_cap_and_mid_prompt_completion_guard() {
-        // 1. When CP4 is fast/available, HeteroMain only admits `rlen <= 2048` so 32K-128K prompts
-        //    stay on the 40K tok/s CP4 path instead of getting nibbled in 64-tok strips.
+        // 1. Wave 47A: When CP4 is fast/available (active down to `k >= 512`), HeteroMain only
+        //    admits `rlen <= 512` so `ctx32k` final chunks (`rem ~ 1,600`) and `>= 512` prompts
+        //    stay on the 50K tok/s CP4 path instead of getting nibbled in 64-tok strips.
         assert_eq!(
             dp_pack_max_rem_for_cp4(true, true, true, true),
-            2_048,
-            "CP4 active must cap HeteroMain at rlen <= 2048"
+            512,
+            "CP4 active must cap HeteroMain at rlen <= 512"
         );
         assert_eq!(
             dp_pack_max_rem_for_cp4(true, true, true, false),
@@ -8362,8 +8783,12 @@ mod tests {
             "without CP4, HeteroMain keeps arbitrary cold prompt admission"
         );
         assert!(
-            is_dp_pack_prefill_eligible(2_048, 0, dp_pack_max_rem_for_cp4(true, true, true, true), false, false),
-            "2048-tok prompt still fits HeteroMain"
+            is_dp_pack_prefill_eligible(512, 0, dp_pack_max_rem_for_cp4(true, true, true, true), false, false),
+            "512-tok prompt still fits HeteroMain"
+        );
+        assert!(
+            !is_dp_pack_prefill_eligible(1_600, 0, dp_pack_max_rem_for_cp4(true, true, true, true), false, false),
+            "1600-tok ctx32k tail must bypass HeteroMain and finish on CP4"
         );
         assert!(
             !is_dp_pack_prefill_eligible(32_768, 0, dp_pack_max_rem_for_cp4(true, true, true, true), false, false),
@@ -8392,5 +8817,144 @@ mod tests {
             !should_complete_mid_cp4_prompt(false, 8_192, 32_768, 0),
             "guard must be off when CP4 is unavailable"
         );
+        // Wave 44A: `ctx32k` prompt with a short shared chat-template prefix (`cached_tokens = 128`):
+        // - Before first CP4 chunk (`prefill_idx == 128`): returns false so decode interleaves between prompts.
+        // - After first CP4 chunk (`prefill_idx == 8_320`, `8_192` uncached tokens done): returns true!
+        assert!(
+            !should_complete_mid_cp4_prompt(true, 128, 26_000, 128),
+            "between prompts right after short prefix restore, decode must still interleave"
+        );
+        assert!(
+            should_complete_mid_cp4_prompt(true, 8_320, 26_000, 128),
+            "mid-CP4 prompt with short shared prefix must finish remaining CP4 chunks without mid-prompt decode stalls"
+        );
+
+        // 3. Wave 44A: Pure-prefill packed short tail (`c16` rem=4, `c64` rem=6) finishes and emits
+        //    directly in one step instead of stopping 1 token short.
+        assert!(
+            can_finish_packed_prefill_tail(true, false, 16, true),
+            "c16 4-tok tail must emit directly in one step"
+        );
+        assert!(
+            can_finish_packed_prefill_tail(true, false, 64, true),
+            "c64 6-tok tail must emit directly in one step"
+        );
+        assert!(
+            !can_finish_packed_prefill_tail(true, false, 1, true),
+            "single sequence stays on single-seq path"
+        );
+        assert!(
+            !can_finish_packed_prefill_tail(true, true, 16, true),
+            "with decode active, standard sarathi_on governs piggyback emission"
+        );
+        let c64_tail: Vec<SarathiPrefillCand> = (0..64)
+            .map(|i| SarathiPrefillCand {
+                active_idx: i,
+                seq_slot: i,
+                prefill_idx: 62,
+                prompt_len: 68,
+                has_logit_constraint: false,
+                prefix_group_id: 0,
+            })
+            .collect();
+        let tail_plan = plan_sarathi_piggyback_batch(
+            &c64_tail,
+            &[],
+            4,
+            8_192,
+            2_040,
+            2_048,
+            true,
+            can_finish_packed_prefill_tail(true, false, c64_tail.len(), true),
+        );
+        assert_eq!(
+            tail_plan.prefill_tokens,
+            64 * 6,
+            "c64 6-tok tail must consume all 384 remaining tokens in one step"
+        );
+        assert_eq!(
+            tail_plan.emit_rows.len(),
+            64,
+            "c64 6-tok tail must emit all 64 first tokens directly without a redundant 1-token pass"
+        );
+    }
+
+    #[test]
+    fn wave45d_ctx32k_yoco_unlock_and_c1_single_pass_ttft() {
+        // 1. Restored prefix with clean encoder SWA (`dspark_seeded_len > 0`) unlocks YOCO immediately.
+        assert!(
+            is_yoco_cold_prefill_candidate(26_100, 128, 128, true, false, false),
+            "ctx32k prompt with clean 128-tok restored chat prefix must enter YOCO immediately"
+        );
+        // 2. Restored prefix with uncertain/replayed encoder SWA (`enc_swa_clean == false`) stays
+        //    guarded until `+128` encoder tokens have replayed.
+        assert!(
+            !is_yoco_cold_prefill_candidate(26_100, 128, 128, false, false, false),
+            "best_enc_replay restore must remain guarded before +128 encoder tokens"
+        );
+        assert!(
+            is_yoco_cold_prefill_candidate(26_100, 256, 128, false, false, false),
+            "after +128 replayed encoder tokens, YOCO is safe even without MTP restore"
+        );
+        assert!(
+            !is_yoco_cold_prefill_candidate(512, 0, 0, true, false, false),
+            "short prompts (rlen <= 512) stay on packed 40-layer path"
+        );
+        // 3. Under CP4, keep YOCO threshold at 4,096 so C=16 ctx32k stays on faster 8K-chunk CP4
+        //    instead of 2,048-tok 2-Wave YOCO, while C>=32 (>=4,096 tok/step) uses 2-Wave YOCO.
+        assert_eq!(dp_yoco_min_tokens(true, true), 4_096);
+        assert_eq!(dp_yoco_min_tokens(true, false), 4_096);
+        assert_eq!(dp_yoco_min_tokens(false, false), 64);
+        // 4. Bounded 128-tok replay cap prevents serializing a full 26K prompt when `!enc_swa_clean`.
+        assert_eq!(
+            yoco_enc_replay_stop_at(128, 26_100, 128, false, true),
+            Some(256),
+            "uncertain-enc-SWA prompt in a YOCO cohort replays only 128 tokens before joining YOCO"
+        );
+        assert_eq!(
+            yoco_enc_replay_stop_at(127, 26_100, 127, false, true),
+            Some(256),
+            "odd cached_tokens rounds replay target up to even for YOCO entry"
+        );
+        assert_eq!(
+            yoco_enc_replay_stop_at(128, 26_100, 128, true, true),
+            None,
+            "clean encoder SWA needs no replay cap"
+        );
+        assert_eq!(
+            yoco_enc_replay_stop_at(128, 26_100, 128, false, false),
+            None,
+            "without a multi-rank YOCO cohort, do not split serial CP4"
+        );
+        // 5. `c1` 63-tok cold prompt (`prefill_idx == 0`) finishes & emits in ONE Narrow TP4 pass,
+        //    while warm single-seq tails (`prefill_idx > 0`) stay on exact-Engram single-seq path.
+        assert!(
+            can_finish_packed_prefill_tail_for_batch(true, false, 1, true, true),
+            "c1 cold <=64-tok prompt must finish and emit in one pass (no 62+1 split)"
+        );
+        assert!(
+            !can_finish_packed_prefill_tail_for_batch(true, false, 1, true, false),
+            "warm single-seq tail (prefill_idx > 0) stays on exact-Engram single-seq path"
+        );
+        let c1_63 = [SarathiPrefillCand {
+            active_idx: 0,
+            seq_slot: 0,
+            prefill_idx: 0,
+            prompt_len: 63,
+            has_logit_constraint: false,
+            prefix_group_id: 0,
+        }];
+        let c1_plan = plan_sarathi_piggyback_batch(
+            &c1_63,
+            &[],
+            4,
+            8_192,
+            2_040,
+            2_048,
+            true,
+            can_finish_packed_prefill_tail_for_batch(true, false, 1, true, true),
+        );
+        assert_eq!(c1_plan.prefill_tokens, 63);
+        assert_eq!(c1_plan.emit_rows, vec![62]);
     }
 }

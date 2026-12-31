@@ -41,7 +41,20 @@ pub(super) const DP_MAX_GLOBAL_TOKENS: usize = 8192;
 const DP_LM_HEAD_CHUNK: usize = 1024;
 
 /// Maximum cached CUDA Graphs per rank for DP-Attention `(rank_counts, mode)` shapes.
-const DP_MAX_CACHED_GRAPHS: usize = 128;
+/// Minimum free GDDR7 headroom required before capturing and instantiating a new DP CUDA Graph
+/// so graph caching can never trigger `CUDA_ERROR_OUT_OF_MEMORY` on long-running servers.
+const DP_GRAPH_CAPTURE_MIN_FREE_BYTES: usize = 256 * 1024 * 1024;
+
+#[inline]
+fn has_dp_graph_vram_headroom() -> bool {
+    let mut free_b = 0usize;
+    let mut total_b = 0usize;
+    // SAFETY: valid out-pointers for `cudaMemGetInfo` on the current device.
+    let ok = unsafe { ffi::ds_cuda_mem_info(&raw mut free_b, &raw mut total_b) } == 0;
+    ok && free_b >= DP_GRAPH_CAPTURE_MIN_FREE_BYTES
+}
+
+const DP_MAX_CACHED_GRAPHS: usize = 256;
 
 /// Sentinel flag in `DpGatherVocabChunk.row_off`: compute only the large-strip sharded `lm_head`
 /// GEMM (`<= DP_LM_HEAD_CHUNK` rows) into `dp.local_logits` without gathering to Rank 0 yet.
@@ -335,22 +348,76 @@ pub(crate) struct DpWorkerStepCmd {
 
 #[inline]
 fn dp_ctx_bucket(max_pos: i32) -> u8 {
-    if max_pos < 8_192 {
+    if max_pos < 512 {
         0
-    } else if max_pos < 131_072 {
+    } else if max_pos < 1_024 {
         1
-    } else {
+    } else if max_pos < 2_048 {
         2
+    } else if max_pos < 8_192 {
+        3
+    } else if max_pos < 36_864 {
+        4
+    } else if max_pos < 135_168 {
+        5
+    } else {
+        6
     }
 }
 
 #[inline]
 fn dp_eff_max_ctx(ctx_bucket: u8, max_seq_len: usize) -> usize {
     match ctx_bucket {
-        0 => 8_192.min(max_seq_len),
-        1 => 131_072.min(max_seq_len),
+        0 => 512.min(max_seq_len),
+        1 => 1_024.min(max_seq_len),
+        2 => 2_048.min(max_seq_len),
+        3 => 8_192.min(max_seq_len),
+        4 => 36_864.min(max_seq_len),
+        5 => 135_168.min(max_seq_len),
         _ => max_seq_len,
     }
+}
+
+/// Packs `(base_mode_tag 0..=5, ctx_bucket 0..=7, use_narrow_tp, use_gc_dec)` losslessly into `u8`:
+/// - bits 0..=2: `base_mode_tag` (`0..=5`)
+/// - bits 3..=4: `ctx_bucket & 3`
+/// - bit 5: `use_narrow_tp`
+/// - bit 6: `(ctx_bucket >> 2) & 1`
+/// - bit 7: `use_gc_dec`
+#[inline]
+fn dp_pack_mode_tag(
+    base_mode_tag: u8,
+    ctx_bucket: u8,
+    use_narrow_tp: bool,
+    use_gc_dec: bool,
+) -> u8 {
+    base_mode_tag
+        | ((ctx_bucket & 3) << 3)
+        | (u8::from(use_narrow_tp) << 5)
+        | (((ctx_bucket >> 2) & 1) << 6)
+        | (u8::from(use_gc_dec) << 7)
+}
+
+/// Wave 43C-1: Fast SM80+/SM120 Tensor-Core Split-K BF16->F32 router gate GEMM (`ds_cublaslt_bf16_gemm_f32`)
+/// replacing scalar `ds_bf16_gate_coop_f32` for `b <= 8`. Default OFF; set `SAGE_BF16_GATE_FAST=1` to enable.
+#[inline]
+pub(super) fn bf16_gate_fast_env() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_BF16_GATE_FAST").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+/// Opt-in fused PDL 384-expert top-6 backbone router megakernel (`ds_ffn_router_hc_megakernel`,
+/// `SAGE_BACKBONE_ROUTER_MEGA`, default OFF; `=1` to enable). On SM120, `bf16_gate_coop_v2` +
+/// `ds_moe_gate_topk` (`0.45–0.49 ms`) beats `ds_ffn_router_hc_megakernel` (`0.65–1.24 ms`).
+#[inline]
+fn backbone_router_mega_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_BACKBONE_ROUTER_MEGA")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
 }
 
 #[inline]
@@ -399,17 +466,38 @@ pub(super) fn engram_use_raw_mxfp8(b_global: usize) -> bool {
     env_on && b_global >= 1
 }
 
-/// Opt-in (`SAGE_FUSED_AR_NORM=1`, default OFF) for `b <= 16` (`P2P_MODE == 1 || 2`)
-/// fused PCIe P2P AllReduce + optional Masked TopK-Sum (`direct_partials`) + HC-Post + RMSNorm.
-/// Unfused 15-CTA 4 KiB-aligned RHD overlapped with `aux_stream` `hc_attn_mixes` beats fused
-/// `K_SPLIT=4` on `b = 6` Narrow TP4 (`12–13.5 ms` vs `18–28 ms` on 4x RTX PRO 6000).
+/// Wave 43B-1 / Wave 48C: Fused `K_SPLIT=1` (`640`-thread, 1-hop Direct Block-Q8 for `b = 2..16`,
+/// 1-shot BF16 for `b = 1`) PCIe P2P AllReduce + Masked TopK-Sum + HC-Post + RMSNorm (`b <= 16`).
+///
+/// Controlled by `SAGE_FUSED_AR_NORM`:
+/// - `1` (`true`/`both`, **default** since Wave 48C): fused 1-hop Q8 on BOTH Attn AR and MoE AR
+///   (proven `-0.10..0.89 ms` faster across every `b = 1..16` shape on 4x RTX PRO 6000).
+/// - `2` (`moe`, opt-in): fused on MoE AR ONLY.
+/// - `0` (`false`/`off`, opt-out): disabled (unfused AR + HC-Post/RMSNorm).
 #[inline]
-pub(super) fn fused_ar_norm_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("SAGE_FUSED_AR_NORM")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+fn fused_ar_norm_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("SAGE_FUSED_AR_NORM").ok().as_deref() {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off") =>
+        {
+            0
+        }
+        Some(v) if v == "2" || v.eq_ignore_ascii_case("moe") => 2,
+        _ => 1,
     })
+}
+
+#[inline]
+pub(super) fn fused_ar_norm_attn_enabled() -> bool {
+    fused_ar_norm_mode() == 1
+}
+
+#[inline]
+pub(super) fn fused_ar_norm_moe_enabled() -> bool {
+    matches!(fused_ar_norm_mode(), 1 | 2)
 }
 
 /// Wave 37B: Opt-in (`SAGE_TILED_W2_RS=1`, default OFF) for tile-signaled single-batch
@@ -627,6 +715,48 @@ fn dp_graph_bucket_enabled() -> bool {
     })
 }
 
+/// Wave 44A: Returns `true` when symmetric Wide-DP4 & Narrow-TP4 multi-rank tail CUDA Graph
+/// padding is enabled (`SAGE_DP_SYM_PAD`, default ON; set `=0` to disable).
+#[inline]
+fn dp_sym_pad_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_DP_SYM_PAD")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// Wave 44A: Returns `true` when boot pre-warming of Narrow-TP4 `C=1` graphs (`b in {1, 6, 8}`
+/// across `ctx_bucket in {0, 1, 2}`) is enabled (`SAGE_DP_C1_WARMUP`, default ON; `=0` to disable).
+#[inline]
+fn dp_c1_warmup_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_DP_C1_WARMUP")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// Wave 44A: Pure predicate deciding whether Wide DP4 (`!use_narrow_tp`) should symmetrically
+/// pad all `ep_n` ranks to `[dp_pad_local_b(max_rank_count, real_local_cap); ep_n]`.
+///
+/// When `sym_pad_enabled` is true and `max_pad <= 128`, all ranks already synchronize at AG/RS
+/// so symmetric padding costs zero extra wall time while collapsing asymmetric tail shapes
+/// (`[8,8,8,6]`, `[6,6,0,0]`, `[2,2,1,0]`, ...) into ~10 reusable symmetric CUDA Graphs.
+#[inline]
+fn dp_wide_should_bucket_pad(
+    b_global: usize,
+    max_rank_count: usize,
+    real_local_cap: usize,
+    sym_pad_enabled: bool,
+) -> bool {
+    if max_rank_count == 0 {
+        return false;
+    }
+    let max_pad = dp_pad_local_b(max_rank_count, real_local_cap);
+    (sym_pad_enabled && max_pad <= 128) || b_global > 32 || max_rank_count > 8
+}
+
 /// Rounds per-rank local batch size `local_b` up to a coarse symmetric CUDA Graph bucket:
 /// - Exact `1..=8` (zero-waste latency for `C=1..32` and `B=6` DSpark).
 /// - Coarse ladder `[16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 640, 768, 896, 1024, ...]`
@@ -666,9 +796,9 @@ fn narrow_tp_pad_b(b: usize, cap: usize) -> usize {
     cap
 }
 
-/// Wave 39B: Maximum `b_global` eligible for Mirrored-KV Narrow `TP=2/4` decode.
-/// Default `32` (optimal crossover vs Wide DP on 4x RTX PRO 6000; overrideable via
-/// `SAGE_NARROW_TP_MAX_B`, clamped to `256` for Narrow TP kernel/bucket bounds).
+/// Wave 39B / Wave 43C-1: Maximum `b_global` eligible for Mirrored-KV Narrow `TP=2/4` decode.
+/// Default `64` (keeps `c1..c8` on Narrow TP4 and routes `c16+` to faster Wide DP4; overrideable
+/// via `SAGE_NARROW_TP_MAX_B`, clamped to `256` for Narrow TP kernel/bucket bounds).
 #[inline]
 fn narrow_tp_max_b_env() -> usize {
     static MAX_B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -676,12 +806,13 @@ fn narrow_tp_max_b_env() -> usize {
         std::env::var("SAGE_NARROW_TP_MAX_B")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(32, |v| v.min(256))
+            .map_or(64, |v| v.min(256))
     })
 }
 
-/// Wave 39B: Maximum concurrent unique sequence slots eligible for Mirrored-KV Narrow `TP=2/4`
-/// decode. Default `4` (overrideable via `SAGE_NARROW_TP_MAX_SLOTS`, clamped to `narrow_max_slots`).
+/// Wave 39B / Wave 43B-1: Maximum concurrent unique sequence slots eligible for Mirrored-KV
+/// Narrow `TP=2/4` decode. Default `32` (matching `NARROW_MAX_SLOTS = 32`; overrideable via
+/// `SAGE_NARROW_TP_MAX_SLOTS`, clamped to `narrow_max_slots`).
 #[inline]
 fn narrow_tp_max_slots_env() -> usize {
     static MAX_SLOTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -689,26 +820,29 @@ fn narrow_tp_max_slots_env() -> usize {
         std::env::var("SAGE_NARROW_TP_MAX_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(4)
+            .unwrap_or(32)
     })
 }
 
-/// Wave 39B: Computes bucket-padded `(exec_rank_counts, exec_rank_offsets, target_b)` for Narrow TP.
+/// Wave 39B / Wave 44A: Computes bucket-padded `(exec_rank_counts, exec_rank_offsets, target_b)` for Narrow TP.
 ///
-/// Always pads strictly to `target_b = narrow_tp_pad_b(b_global, narrow_cap)` (NEVER inflating by
-/// `max_rank_count * ep_n` on skewed/single-owner batches like `C=1 copy_draft` `b=17..32`!):
 /// - Single active rank `r_only`: places all `target_b - b_global` tail dummies on `r_only` so
-///   every `b` in a bucket shares ONE symmetric CUDA Graph (e.g. `17..=20 -> [20, 0, 0, 0]`).
+///   every `b` in a bucket shares ONE single-owner CUDA Graph (NEVER inflating `C=1 copy_draft`!).
 /// - Balanced multi-rank (`max_rank_count <= target_b / ep_n`): pads symmetrically across ranks.
-/// - Skewed multi-rank: appends `target_b - b_global` tail dummies onto rank `ep_n - 1`.
+/// - Skewed multi-rank (`n_active >= 2`): when `sym_pad` is enabled (`SAGE_DP_SYM_PAD=1`) and
+///   `sym_b = narrow_tp_pad_b(max_rank_count * ep_n, narrow_cap)` fits symmetrically across `ep_n`,
+///   pads symmetrically to `[sym_b / ep_n; ep_n]` so tail transitions (`[8,8,16,16]`, `[8,8,8,16]`,
+///   `[0,8,8,8]`) reuse the cached `[16;4]` / `[8;4]` graphs with zero tail captures; otherwise
+///   appends `target_b - b_global` tail dummies onto rank `ep_n - 1`.
 #[inline]
-fn narrow_tp_pad_rank_counts(
+fn narrow_tp_pad_rank_counts_with_sym(
     rank_counts: [i32; 16],
     rank_offsets: [usize; 16],
     b_global: usize,
     max_rank_count: usize,
     ep_n: usize,
     narrow_cap: usize,
+    sym_pad: bool,
 ) -> ([i32; 16], [usize; 16], usize) {
     let target_b = narrow_tp_pad_b(b_global, narrow_cap);
     let mut exec_rc = rank_counts;
@@ -729,17 +863,55 @@ fn narrow_tp_pad_rank_counts(
             exec_ro[r] = off;
             off += idx_usize(exec_rc[r]);
         }
+        (exec_rc, exec_ro, target_b)
     } else if target_b.is_multiple_of(ep_n) && max_rank_count <= target_b / ep_n {
         let padded_local = target_b / ep_n;
         for r in 0..ep_n {
             exec_rc[r] = count_i32(padded_local);
             exec_ro[r] = r * padded_local;
         }
+        (exec_rc, exec_ro, target_b)
+    } else if sym_pad && n_active >= 2 {
+        let sym_b = narrow_tp_pad_b(max_rank_count.saturating_mul(ep_n), narrow_cap);
+        if sym_b.is_multiple_of(ep_n) && max_rank_count <= sym_b / ep_n {
+            let padded_local = sym_b / ep_n;
+            for r in 0..ep_n {
+                exec_rc[r] = count_i32(padded_local);
+                exec_ro[r] = r * padded_local;
+            }
+            (exec_rc, exec_ro, sym_b)
+        } else {
+            let extra = target_b.saturating_sub(b_global);
+            exec_rc[ep_n - 1] += count_i32(extra);
+            (exec_rc, exec_ro, target_b)
+        }
     } else {
         let extra = target_b.saturating_sub(b_global);
         exec_rc[ep_n - 1] += count_i32(extra);
+        (exec_rc, exec_ro, target_b)
     }
-    (exec_rc, exec_ro, target_b)
+}
+
+/// Legacy Narrow-TP rank-count padding wrapper (`sym_pad = false`).
+#[cfg(test)]
+#[inline]
+fn narrow_tp_pad_rank_counts(
+    rank_counts: [i32; 16],
+    rank_offsets: [usize; 16],
+    b_global: usize,
+    max_rank_count: usize,
+    ep_n: usize,
+    narrow_cap: usize,
+) -> ([i32; 16], [usize; 16], usize) {
+    narrow_tp_pad_rank_counts_with_sym(
+        rank_counts,
+        rank_offsets,
+        b_global,
+        max_rank_count,
+        ep_n,
+        narrow_cap,
+        false,
+    )
 }
 
 /// Wave 38A: Maximum total P2P bytes copied during one `Wide -> Narrow` consolidation step (`150 MiB`).
@@ -1322,7 +1494,8 @@ impl Gb300ModelRunner {
                         }
                     }
                 }
-                if b_global <= super::PROGRESSIVE_LM_HEAD_MAX_M
+                if super::cert_lm_head_backbone_enabled()
+                    && b_global <= super::PROGRESSIVE_LM_HEAD_MAX_M
                     && let Some(ref prog) = self.progressive_lm_head
                 {
                     let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
@@ -1334,6 +1507,33 @@ impl Gb300ModelRunner {
                         d,
                         s,
                     );
+                }
+                if b_global == 1
+                    && self.dspark.is_some()
+                    && super::dspark_mxfp8_head_enabled()
+                    && self.head_local_vocab.is_multiple_of(8)
+                    && let Some(ref prog) = self.progressive_lm_head
+                    && prog.w_mxfp8.len() >= self.head_local_vocab * ds41::HIDDEN_SIZE
+                {
+                    // Pre-warm single-stream DSpark MXFP8 draft `lm_head` (`rows in {5, 7}`) on
+                    // an idle GPU before `ep_barrier` so P2P draft never stalls on cuBLASLt JIT.
+                    for rows in [ds41::DSPARK_BLOCK_SIZE, 7usize] {
+                        if rows <= dp.max_global_b
+                            && rows <= super::PROGRESSIVE_LM_HEAD_MAX_M
+                            && prog.ws_coarse_bf16.len() >= rows * self.head_local_vocab
+                        {
+                            let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                dp.h_norm_global.as_ptr(),
+                                prog.w_mxfp8.as_ptr(),
+                                prog.w_scale_swizzled.as_ptr(),
+                                prog.ws_coarse_bf16.as_ptr().cast_mut(),
+                                count_i32(rows),
+                                count_i32(self.head_local_vocab),
+                                d,
+                                s,
+                            );
+                        }
+                    }
                 }
                 if let Some(ref head) = self.head_weight {
                     let full_c = b_global.min(DP_LM_HEAD_CHUNK);
@@ -1558,7 +1758,7 @@ impl Gb300ModelRunner {
                     check_cuda(
                         // SAFETY: live device buffers sized for `local_b <= scratch.max_batch`.
                         unsafe {
-                            if local_b <= 8 {
+                            if local_b <= 8 && !bf16_gate_fast_env() {
                                 ffi::ds_bf16_gate_coop_f32(
                                     self.scratch.h_norm.as_ptr(),
                                     layer.gate_weight.as_ptr(),
@@ -1650,7 +1850,7 @@ impl Gb300ModelRunner {
                     static RS_NULL_WORK_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     let rs_null_work_env = *RS_NULL_WORK_ENV.get_or_init(|| {
                         std::env::var("SAGE_RS_NULL_WORK")
-                            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
                     });
                     let q8_rs_null_work_ok = rs_null_work_env
                         && self.ep_size > 1
@@ -2064,7 +2264,7 @@ impl Gb300ModelRunner {
                     std::sync::OnceLock::new();
                 let rs_null_work_slice = *RS_NULL_WORK_SLICE_ENV.get_or_init(|| {
                     std::env::var("SAGE_RS_NULL_WORK")
-                        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                        .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 });
                 let rs_work_ptr = if local_shared_overlap_ran && rs_null_work_slice {
                     std::ptr::null_mut()
@@ -2295,7 +2495,7 @@ impl Gb300ModelRunner {
             check_cuda(
                 // SAFETY: live device buffers on `stream`.
                 unsafe {
-                    if b_global <= 8 {
+                    if b_global <= 8 && !bf16_gate_fast_env() {
                         ffi::ds_bf16_gate_coop_f32(
                             dp.h_norm_global.as_ptr(),
                             layer.gate_weight.as_ptr(),
@@ -2390,7 +2590,7 @@ impl Gb300ModelRunner {
         static RS_NULL_WORK_FULL_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let rs_null_work_full = *RS_NULL_WORK_FULL_ENV.get_or_init(|| {
             std::env::var("SAGE_RS_NULL_WORK")
-                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
         });
         let full_rs_work_ptr = if local_shared_overlap_ran
             && rs_null_work_full
@@ -3070,7 +3270,7 @@ impl Gb300ModelRunner {
                         // SAFETY: `a_bf16_opt` holds `[b, 5120]` BF16, `next_layer.gate_weight` is `[384, 5120]`,
                         // and `la.d_lookahead_logits` is dedicated `[MAX_CPU_SPLIT_B, 384]` F32.
                         unsafe {
-                            if b <= 8 {
+                            if b <= 8 && !bf16_gate_fast_env() {
                                 ffi::ds_bf16_gate_coop_f32(
                                     a_bf16_opt,
                                     next_layer.gate_weight.as_ptr(),
@@ -3232,6 +3432,114 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
+    /// Wave 46A: Shared MoE router dispatch for replicated-activation Narrow-TP and Single-Owner-TP
+    /// decode. Uses the fused PDL 384-expert top-6 megakernel (`ds_ffn_router_hc_megakernel`,
+    /// `h_b_hc = null`, 384 CTAs) when `SAGE_BACKBONE_ROUTER_MEGA` is enabled (default ON) and
+    /// `1 <= b_global <= 16`, falling back to `gate_proj` + `ds_moe_gate_topk` otherwise.
+    fn record_tp_moe_router(
+        &self,
+        dp: &DpScratch,
+        lid: usize,
+        b_global: usize,
+        stream: &CudaStream,
+        tags: [&'static str; 3],
+    ) -> Result<()> {
+        let [mega_tag, gate_tag, topk_tag] = tags;
+        let layer = &self.layers[lid];
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let s = stream.raw();
+        let use_router_mega = backbone_router_mega_enabled()
+            && !bf16_gate_fast_env()
+            && (1..=16).contains(&b_global)
+            && layer.n_routed_experts == ds41::N_ROUTED_EXPERTS;
+        if use_router_mega {
+            return check_cuda(
+                // SAFETY: Wave 46A fused PDL 384-expert top-6 router megakernel (`1 <= b_global <= 16`,
+                // `h_b_hc = null` -> 384 CTAs router-only, `lid < 64`), writing `dp.gate_logits`,
+                // `dp.moe_weights`, and `dp.moe_indices` identically for `ds_moe_grouped_mxfp4_forward`.
+                unsafe {
+                    ffi::ds_ffn_router_hc_megakernel(
+                        self.scratch.h_norm.as_ptr(),
+                        layer.gate_weight.as_ptr(),
+                        layer.gate_bias.as_ptr(),
+                        layer.expert_ptr_table.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        dp.gate_logits.as_ptr().cast_mut(),
+                        dp.moe_weights.as_ptr().cast_mut(),
+                        dp.moe_indices.as_ptr().cast_mut(),
+                        self.scratch.moe_group_ws.as_ptr().cast_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        count_i32(lid),
+                        count_i32(b_global),
+                        ds41::ROUTED_SCALING_FACTOR,
+                        ds41::RMS_NORM_EPS,
+                        ds41::HC_EPS,
+                        s,
+                    )
+                },
+                mega_tag,
+            );
+        }
+        if b_global <= 8 && !bf16_gate_fast_env() {
+            check_cuda(
+                // SAFETY: `self.scratch.h_norm` is bit-identical across all ranks (`b_global <= 8`).
+                unsafe {
+                    ffi::ds_bf16_gate_coop_f32(
+                        self.scratch.h_norm.as_ptr(),
+                        layer.gate_weight.as_ptr(),
+                        dp.gate_logits.as_ptr().cast_mut(),
+                        count_i32(b_global),
+                        count_i32(ds41::N_ROUTED_EXPERTS),
+                        d,
+                        s,
+                    )
+                },
+                gate_tag,
+            )?;
+        } else {
+            check_cuda(
+                // SAFETY: `self.scratch.h_norm` is bit-identical across all ranks (`b_global <= dp.max_global_b`).
+                unsafe {
+                    ffi::ds_cublaslt_bf16_gemm_f32(
+                        self.scratch.h_norm.as_ptr(),
+                        layer.gate_weight.as_ptr(),
+                        dp.gate_logits.as_ptr().cast_mut(),
+                        count_i32(b_global),
+                        count_i32(ds41::N_ROUTED_EXPERTS),
+                        d,
+                        s,
+                    )
+                },
+                gate_tag,
+            )?;
+        }
+        check_cuda(
+            // SAFETY: live device buffers sized for `b_global <= dp.max_global_b`.
+            unsafe {
+                ffi::ds_moe_gate_topk(
+                    dp.gate_logits.as_ptr(),
+                    layer.gate_bias.as_ptr(),
+                    dp.moe_weights.as_ptr().cast_mut(),
+                    dp.moe_indices.as_ptr().cast_mut(),
+                    count_i32(b_global),
+                    count_i32(ds41::N_ROUTED_EXPERTS),
+                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                    ds41::ROUTED_SCALING_FACTOR,
+                    s,
+                )
+            },
+            topk_tag,
+        )
+    }
+
     /// Wave 23B: Zero-AG, 1-shot-AR MoE stage for single-owner `TP=N` mode (`1 <= b_global <= 8`).
     /// `self.scratch.h_norm` is already bit-identical on all ranks and `act_fp8_aux/act_sf_aux` is
     /// pre-quantized by `tp_hc_post_attn_pre_ffn_norm` (`out_extra=4`) when `b_global >= 2`!
@@ -3360,49 +3668,16 @@ impl Gb300ModelRunner {
         self.ev_join_ffn.record(aux_stream)?;
 
         // Main stream: router + Swap-AB PDL MoE reading local replicated `self.scratch.h_norm` directly!
-        check_cuda(
-            // SAFETY: `self.scratch.h_norm` is bit-identical across all ranks (`b_global <= 16`).
-            unsafe {
-                if b_global <= 8 {
-                    ffi::ds_bf16_gate_coop_f32(
-                        self.scratch.h_norm.as_ptr(),
-                        layer.gate_weight.as_ptr(),
-                        dp.gate_logits.as_ptr().cast_mut(),
-                        count_i32(b_global),
-                        count_i32(ds41::N_ROUTED_EXPERTS),
-                        d,
-                        s,
-                    )
-                } else {
-                    ffi::ds_cublaslt_bf16_gemm_f32(
-                        self.scratch.h_norm.as_ptr(),
-                        layer.gate_weight.as_ptr(),
-                        dp.gate_logits.as_ptr().cast_mut(),
-                        count_i32(b_global),
-                        count_i32(ds41::N_ROUTED_EXPERTS),
-                        d,
-                        s,
-                    )
-                }
-            },
-            "tp_moe_gate_proj",
-        )?;
-        check_cuda(
-            // SAFETY: live device buffers sized for `b_global <= 8`.
-            unsafe {
-                ffi::ds_moe_gate_topk(
-                    dp.gate_logits.as_ptr(),
-                    layer.gate_bias.as_ptr(),
-                    dp.moe_weights.as_ptr().cast_mut(),
-                    dp.moe_indices.as_ptr().cast_mut(),
-                    count_i32(b_global),
-                    count_i32(ds41::N_ROUTED_EXPERTS),
-                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                    ds41::ROUTED_SCALING_FACTOR,
-                    s,
-                )
-            },
-            "tp_moe_gate_topk",
+        self.record_tp_moe_router(
+            dp,
+            lid,
+            b_global,
+            stream,
+            [
+                "tp_moe_router_megakernel",
+                "tp_moe_gate_proj",
+                "tp_moe_gate_topk",
+            ],
         )?;
         let sub_out_f32_ptr = if fused_ar_norm {
             std::ptr::null_mut()
@@ -3623,49 +3898,16 @@ impl Gb300ModelRunner {
         self.ev_join_ffn.record(aux_stream)?;
 
         // 2. Main stream: router + TopK + Routed MXFP4 MoE on replicated `self.scratch.h_norm`!
-        check_cuda(
-            // SAFETY: `self.scratch.h_norm` is bit-identical across all ranks (`b_global <= 256`).
-            unsafe {
-                if b_global <= 8 {
-                    ffi::ds_bf16_gate_coop_f32(
-                        self.scratch.h_norm.as_ptr(),
-                        layer.gate_weight.as_ptr(),
-                        dp.gate_logits.as_ptr().cast_mut(),
-                        count_i32(b_global),
-                        count_i32(ds41::N_ROUTED_EXPERTS),
-                        d,
-                        s,
-                    )
-                } else {
-                    ffi::ds_cublaslt_bf16_gemm_f32(
-                        self.scratch.h_norm.as_ptr(),
-                        layer.gate_weight.as_ptr(),
-                        dp.gate_logits.as_ptr().cast_mut(),
-                        count_i32(b_global),
-                        count_i32(ds41::N_ROUTED_EXPERTS),
-                        d,
-                        s,
-                    )
-                }
-            },
-            "narrow_tp_moe_gate_proj",
-        )?;
-        check_cuda(
-            // SAFETY: live device buffers sized for `b_global <= 256`.
-            unsafe {
-                ffi::ds_moe_gate_topk(
-                    dp.gate_logits.as_ptr(),
-                    layer.gate_bias.as_ptr(),
-                    dp.moe_weights.as_ptr().cast_mut(),
-                    dp.moe_indices.as_ptr().cast_mut(),
-                    count_i32(b_global),
-                    count_i32(ds41::N_ROUTED_EXPERTS),
-                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                    ds41::ROUTED_SCALING_FACTOR,
-                    s,
-                )
-            },
-            "narrow_tp_moe_gate_topk",
+        self.record_tp_moe_router(
+            dp,
+            lid,
+            b_global,
+            stream,
+            [
+                "narrow_tp_moe_router_megakernel",
+                "narrow_tp_moe_gate_proj",
+                "narrow_tp_moe_gate_topk",
+            ],
         )?;
         if let Some(ev) = phase_evs {
             ev[0].record(stream)?;
@@ -3933,13 +4175,12 @@ impl Gb300ModelRunner {
         let allow_dspark_seed = skip_lm_head || (local_b <= 1024 && b_global <= 4096);
         let engram_raw_cap_rows = engram_use_raw_mxfp8(b_global).then_some(b_global);
         if narrow_tp {
-            // Wave 38A / Wave 39B: Mirrored-KV Narrow `TP=2/4` Decode (`C=1..4`, `B <= 32` default,
-            // `160 -> 80` PCIe collectives/step, 4x local 16-head MLA, boot-time `wo_b_tp` +
-            // TP-sliced shared expert, ZERO MoE AG, ZERO Final Norm AG, 100% CUDA-Graph safe!).
-            let use_fused_ar = fused_ar_norm_enabled()
-                && b_global <= 16
-                && self.ep_size >= 2
-                && self.ep_size.is_power_of_two();
+            // Wave 38A / Wave 39B / Wave 43B-1: Mirrored-KV Narrow `TP=2/4` Decode (`C=1..32`, `B <= 128`
+            // default / up to `256`, `160 -> 80` PCIe collectives/step with Q8 RHD/Ring AR for `b >= 16`,
+            // 4x local 16-head MLA, boot-time `wo_b_tp` + TP-sliced shared expert, ZERO MoE AG, ZERO Final Norm AG).
+            let fused_ar_ok = b_global <= 16 && self.ep_size >= 2 && self.ep_size.is_power_of_two();
+            let use_fused_attn = fused_ar_norm_attn_enabled() && fused_ar_ok;
+            let use_fused_moe = fused_ar_norm_moe_enabled() && fused_ar_ok;
             let tok_off = engram_row_off;
             for lid in 0..active_layers {
                 let is_last = lid + 1 == active_layers;
@@ -3950,7 +4191,7 @@ impl Gb300ModelRunner {
                     tok_off,
                     allow_dspark_seed,
                     eff_max_ctx,
-                    use_fused_ar,
+                    use_fused_attn,
                     stream,
                     aux_st,
                     engram_raw_cap_rows,
@@ -3963,17 +4204,17 @@ impl Gb300ModelRunner {
                     tok_off,
                     is_last,
                     allow_dspark_seed,
-                    use_fused_ar,
+                    use_fused_moe,
                     stream,
                     aux_st,
                     None,
                 )?;
             }
         } else if let Some(owner_rank) = single_owner_tp {
-            // Wave 23B / Wave 37B: `C=1` Single-Owner `TP=N` Replicated-Weight Attention + Replicated `h_hc`
-            // + Fused PCIe AR + Masked TopK-Sum + HC-Post + RMSNorm (ZERO MoE AG, ZERO Final Norm AG, 100% CUDA-Graph safe!).
+            // Wave 23B / Wave 37B / Wave 43B-1: `C=1` Single-Owner `TP=N` Replicated-Weight Attention + Replicated `h_hc`
+            // + Fused `K_SPLIT=1` PCIe MoE AR + Masked TopK-Sum + HC-Post + RMSNorm (ZERO MoE AG, ZERO Final Norm AG).
             let is_owner = self.ep_rank == owner_rank;
-            let use_fused_ar = fused_ar_norm_enabled()
+            let use_fused_moe = fused_ar_norm_moe_enabled()
                 && b_global <= 16
                 && self.ep_size >= 2
                 && self.ep_size.is_power_of_two();
@@ -3993,11 +4234,11 @@ impl Gb300ModelRunner {
                     lid,
                     b_global,
                     is_last,
-                    use_fused_ar,
+                    use_fused_moe,
                     stream,
                     aux_st,
                 )?;
-                if use_fused_ar {
+                if use_fused_moe {
                     if is_last && is_owner && allow_dspark_seed {
                         dspark_seed_inflight |=
                             self.record_dspark_seed_overlap_aux(b_global, 0, stream, aux_st)?;
@@ -4282,7 +4523,8 @@ impl Gb300ModelRunner {
         };
         let d = count_i32(ds41::HIDDEN_SIZE);
         let s = stream.raw();
-        if lm_head_mode == LmHeadMode::ProgressiveMxfp8Greedy
+        if super::cert_lm_head_backbone_enabled()
+            && lm_head_mode == LmHeadMode::ProgressiveMxfp8Greedy
             && !has_top_p
             && b_global <= super::PROGRESSIVE_LM_HEAD_MAX_M
             && let Some(ref prog) = self.progressive_lm_head
@@ -4409,7 +4651,7 @@ impl Gb300ModelRunner {
         unsafe {
             let h_norm_p = self.scratch.h_norm.as_ptr().add(local_row_off * ds41::HIDDEN_SIZE);
             check_cuda(
-                if local_b <= 8 {
+                if local_b <= 8 && !bf16_gate_fast_env() {
                     ffi::ds_bf16_gate_coop_f32(
                         h_norm_p,
                         layer.gate_weight.as_ptr(),
@@ -5184,9 +5426,11 @@ impl Gb300ModelRunner {
             )
         };
 
-        // Wave 34C (Wide) / Wave 38A (Narrow): Coarse symmetric bucket-padded CUDA Graphs
-        // using the reserved tail local KV slot (`scratch.max_batch - 1`, pre-mapped at `pos = 0` and
-        // strictly disjoint from both canonical slots and Narrow mirror slots!).
+        // Wave 34C (Wide) / Wave 38A (Narrow) / Wave 44A (Symmetric <=128 Wide & Multi-Rank Narrow):
+        // Coarse symmetric bucket-padded CUDA Graphs using the reserved tail local KV slot
+        // (`scratch.max_batch - 1`, pre-mapped at `pos = 0` and strictly disjoint from both
+        // canonical slots and Narrow mirror slots!).
+        let sym_pad = dp_sym_pad_enabled();
         let use_bucket_pad = dp_graph_bucket_enabled()
             && has_reserved_dummy_slot
             && !encoder_only
@@ -5197,7 +5441,7 @@ impl Gb300ModelRunner {
             && if use_narrow_tp {
                 b_global > 16
             } else {
-                b_global > 32 || max_rank_count > 8
+                dp_wide_should_bucket_pad(b_global, max_rank_count, real_local_cap, sym_pad)
             };
 
         let dummy_slot = count_i32(self.scratch.max_batch.saturating_sub(1));
@@ -5208,13 +5452,14 @@ impl Gb300ModelRunner {
         let mut exec_rank_counts = rank_counts;
         let mut exec_rank_offsets = rank_offsets;
         let exec_b_global = if use_narrow_tp && use_bucket_pad {
-            let (rc, ro, target_b) = narrow_tp_pad_rank_counts(
+            let (rc, ro, target_b) = narrow_tp_pad_rank_counts_with_sym(
                 rank_counts,
                 rank_offsets,
                 b_global,
                 max_rank_count,
                 ep_n,
                 narrow_cap,
+                sym_pad,
             );
             exec_rank_counts = rc;
             exec_rank_offsets = ro;
@@ -5383,7 +5628,8 @@ impl Gb300ModelRunner {
             && batch_reject_rows.is_empty()
             && sharded_prob_verify.is_none()
             && emit_sample.is_none();
-        let can_progressive_mxfp8 = can_sharded_sample
+        let can_progressive_mxfp8 = super::cert_lm_head_backbone_enabled()
+            && can_sharded_sample
             && !has_top_p
             && self.progressive_lm_head.is_some()
             && exec_b_global <= super::PROGRESSIVE_LM_HEAD_MAX_M
@@ -5460,10 +5706,7 @@ impl Gb300ModelRunner {
         let use_gc_dec = !use_dbo
             && !use_narrow_tp
             && dp_use_gc_decode(exec_b_global, ep_n, skip_lm_head, encoder_only, has_cold_uva);
-        let mode_tag: u8 = base_mode_tag
-            | (ctx_bucket << 3)
-            | (u8::from(use_narrow_tp) << 5)
-            | (u8::from(use_gc_dec) << 7);
+        let mode_tag: u8 = dp_pack_mode_tag(base_mode_tag, ctx_bucket, use_narrow_tp, use_gc_dec);
         let gkey = dp_graph_key(&exec_rank_counts, ep_n, mode_tag);
 
         // Dispatch lockstep DP step to all worker ranks `1..ep_size`.
@@ -6032,11 +6275,12 @@ impl Gb300ModelRunner {
             } else if phase_prof && self.ep_rank == 0 && !encoder_only && use_narrow_tp {
                 let n_layers = self.layers.len();
                 let mut l_start: Vec<CudaEvent> = Vec::with_capacity(n_layers);
-                let mut a_evs: Vec<[CudaEvent; 6]> = Vec::with_capacity(n_layers);
+                let mut a_evs: Vec<[CudaEvent; 7]> = Vec::with_capacity(n_layers);
                 let mut m_evs: Vec<[CudaEvent; 4]> = Vec::with_capacity(n_layers);
                 for _ in 0..n_layers {
                     l_start.push(CudaEvent::new_timed()?);
                     a_evs.push([
+                        CudaEvent::new_timed()?,
                         CudaEvent::new_timed()?,
                         CudaEvent::new_timed()?,
                         CudaEvent::new_timed()?,
@@ -6055,10 +6299,10 @@ impl Gb300ModelRunner {
                 let lm_ev1 = CudaEvent::new_timed()?;
                 let allow_dspark_seed =
                     skip_lm_head || (exec_local_b0 <= 1024 && exec_b_global <= 4096);
-                let use_fused_ar = fused_ar_norm_enabled()
-                    && exec_b_global <= 16
-                    && self.ep_size >= 2
-                    && self.ep_size.is_power_of_two();
+                let fused_ar_ok =
+                    exec_b_global <= 16 && self.ep_size >= 2 && self.ep_size.is_power_of_two();
+                let use_fused_attn = fused_ar_norm_attn_enabled() && fused_ar_ok;
+                let use_fused_moe = fused_ar_norm_moe_enabled() && fused_ar_ok;
                 let mut dspark_seed_inflight = false;
                 for lid in 0..n_layers {
                     let is_last = lid + 1 == n_layers;
@@ -6070,7 +6314,7 @@ impl Gb300ModelRunner {
                         0,
                         allow_dspark_seed,
                         eff_max_ctx,
-                        use_fused_ar,
+                        use_fused_attn,
                         &self.stream,
                         &self.aux_stream,
                         engram_raw_cap_rows,
@@ -6083,7 +6327,7 @@ impl Gb300ModelRunner {
                         0,
                         is_last,
                         allow_dspark_seed,
-                        use_fused_ar,
+                        use_fused_moe,
                         &self.stream,
                         &self.aux_stream,
                         Some(&m_evs[lid]),
@@ -6111,24 +6355,26 @@ impl Gb300ModelRunner {
                     mut pre_us,
                     mut wqa_us,
                     mut wqb_us,
-                    mut mla_idx_us,
+                    mut idx_us,
+                    mut mla_us,
                     mut wo_us,
                     mut ar_attn_us,
                     mut gate_us,
                     mut moe_us,
                     mut sh_wait_us,
                     mut ar_moe_us,
-                ) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                ) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
                 for lid in 0..n_layers {
                     let ae = &a_evs[lid];
                     let me = &m_evs[lid];
                     pre_us += ae[0].elapsed_us(&l_start[lid]).unwrap_or(0.0);
                     wqa_us += ae[1].elapsed_us(&ae[0]).unwrap_or(0.0);
                     wqb_us += ae[2].elapsed_us(&ae[1]).unwrap_or(0.0);
-                    mla_idx_us += ae[3].elapsed_us(&ae[2]).unwrap_or(0.0);
-                    wo_us += ae[4].elapsed_us(&ae[3]).unwrap_or(0.0);
-                    ar_attn_us += ae[5].elapsed_us(&ae[4]).unwrap_or(0.0);
-                    gate_us += me[0].elapsed_us(&ae[5]).unwrap_or(0.0);
+                    idx_us += ae[3].elapsed_us(&ae[2]).unwrap_or(0.0);
+                    mla_us += ae[4].elapsed_us(&ae[3]).unwrap_or(0.0);
+                    wo_us += ae[5].elapsed_us(&ae[4]).unwrap_or(0.0);
+                    ar_attn_us += ae[6].elapsed_us(&ae[5]).unwrap_or(0.0);
+                    gate_us += me[0].elapsed_us(&ae[6]).unwrap_or(0.0);
                     moe_us += me[1].elapsed_us(&me[0]).unwrap_or(0.0);
                     sh_wait_us += me[2].elapsed_us(&me[1]).unwrap_or(0.0);
                     ar_moe_us += me[3].elapsed_us(&me[2]).unwrap_or(0.0);
@@ -6137,7 +6383,8 @@ impl Gb300ModelRunner {
                 let tot_ms = (pre_us
                     + wqa_us
                     + wqb_us
-                    + mla_idx_us
+                    + idx_us
+                    + mla_us
                     + wo_us
                     + ar_attn_us
                     + gate_us
@@ -6149,12 +6396,18 @@ impl Gb300ModelRunner {
                 tracing::info!(
                     b_global,
                     exec_b_global,
-                    fused_ar = use_fused_ar,
+                    fused_ar_attn = use_fused_attn,
+                    fused_ar_moe = use_fused_moe,
                     tot_ms = format_args!("{tot_ms:.2}"),
                     pre = format_args!("{:.2}", pre_us * 1e-3),
                     wq_a_kv = format_args!("{:.2}", wqa_us * 1e-3),
                     wq_b = format_args!("{:.2}", wqb_us * 1e-3),
-                    mla_idx = format_args!("{:.2}", mla_idx_us * 1e-3),
+                    mla_idx = format_args!(
+                        "{:.2} (idx={:.2} mla={:.2})",
+                        (idx_us + mla_us) * 1e-3,
+                        idx_us * 1e-3,
+                        mla_us * 1e-3
+                    ),
                     wo_a_wo_b = format_args!("{:.2}", wo_us * 1e-3),
                     ar_attn = format_args!("{:.2}", ar_attn_us * 1e-3),
                     gate_shared = format_args!(
@@ -6193,6 +6446,8 @@ impl Gb300ModelRunner {
 
             // Capture CUDA Graph on symmetric shapes immediately, or on repeat hits for asymmetric shapes
             // (require >=4 hits for large asymmetric shapes so ramp-down tails never fill the graph cache!).
+            // Wave 44A: Large non-YOCO `skip_lm_head` prefill steps (`exec_b_global > 64`) require >= 3 hits
+            // so 1-2 step short-prompt bursts (`c16/c32/c64`) never pay a ~90 ms throw-away prefill capture.
             // Skip graph capture when cold UVA staging is active (`has_cold_uva`) because per-layer Copy Engine
             // staging requires CPU route inspection on `ev_routes_ready`.
             let should_capture = if has_cold_uva {
@@ -6201,24 +6456,28 @@ impl Gb300ModelRunner {
                 let hits = dp.shape_hits.entry(gkey).or_insert(0);
                 *hits = hits.saturating_add(1);
                 let sym = is_symmetric_counts(&exec_rank_counts, ep_n);
-                let min_hits = if self.in_warmup || exec_b_global <= 32 {
+                let large_oneshot_prefill = skip_lm_head && !encoder_only && exec_b_global > 64;
+                let min_hits = if large_oneshot_prefill {
+                    3
+                } else if self.in_warmup || exec_b_global <= 32 {
                     1
                 } else if exec_b_global > 64 {
                     4
                 } else {
                     2
                 };
-                dp.graphs.len() < DP_MAX_CACHED_GRAPHS && (sym || *hits >= min_hits)
+                dp.graphs.len() < DP_MAX_CACHED_GRAPHS
+                    && ((sym && !large_oneshot_prefill) || *hits >= min_hits)
             } else {
                 false
             };
-            if should_capture {
+            if should_capture && has_dp_graph_vram_headroom() {
                 let cap_st = if use_gc_dec {
                     &self.gc_compute_stream
                 } else {
                     &self.stream
                 };
-                let g = CudaGraphExec::capture(cap_st, |st| {
+                match CudaGraphExec::capture(cap_st, |st| {
                     self.record_dp_full_step(
                         exec_local_b0,
                         exec_b_global,
@@ -6233,9 +6492,19 @@ impl Gb300ModelRunner {
                         ctx_bucket,
                         st,
                     )
-                })?;
-                if let Some(ref mut dp) = self.dp_scratch {
-                    dp.graphs.insert(gkey, g);
+                }) {
+                    Ok(g) => {
+                        if let Some(ref mut dp) = self.dp_scratch {
+                            dp.graphs.insert(gkey, g);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            b_global = exec_b_global,
+                            ctx_bucket,
+                            "Skipping DP CUDA Graph cache insert after capture error: {err:#}"
+                        );
+                    }
                 }
             }
         }
@@ -7411,10 +7680,7 @@ impl Gb300ModelRunner {
                 cmd.encoder_only,
                 has_cold_uva,
             );
-        let mode_tag: u8 = base_mode_tag
-            | (cmd.ctx_bucket << 3)
-            | (u8::from(cmd.narrow_tp) << 5)
-            | (u8::from(use_gc_dec) << 7);
+        let mode_tag: u8 = dp_pack_mode_tag(base_mode_tag, cmd.ctx_bucket, cmd.narrow_tp, use_gc_dec);
         let gkey = dp_graph_key(&cmd.rank_counts, self.ep_size, mode_tag);
         if use_dbo {
             self.warm_dp_dbo_plans_synced(cmd.local_b, cmd.b_global, &cmd.rank_counts, self.ep_size)?;
@@ -7673,24 +7939,28 @@ impl Gb300ModelRunner {
             let hits = dp.shape_hits.entry(gkey).or_insert(0);
             *hits = hits.saturating_add(1);
             let sym = is_symmetric_counts(&cmd.rank_counts, self.ep_size);
-            let min_hits = if cmd.b_global <= 32 {
+            let large_oneshot_prefill = cmd.skip_lm_head && !cmd.encoder_only && cmd.b_global > 64;
+            let min_hits = if large_oneshot_prefill {
+                3
+            } else if cmd.b_global <= 32 {
                 1
             } else if cmd.b_global > 64 {
                 4
             } else {
                 2
             };
-            dp.graphs.len() < DP_MAX_CACHED_GRAPHS && (sym || *hits >= min_hits)
+            dp.graphs.len() < DP_MAX_CACHED_GRAPHS
+                && ((sym && !large_oneshot_prefill) || *hits >= min_hits)
         } else {
             false
         };
-        if should_capture {
+        if should_capture && has_dp_graph_vram_headroom() {
             let cap_st = if use_gc_dec {
                 &self.gc_compute_stream
             } else {
                 &self.stream
             };
-            let g = CudaGraphExec::capture(cap_st, |st| {
+            match CudaGraphExec::capture(cap_st, |st| {
                 self.record_dp_full_step(
                     cmd.local_b,
                     cmd.b_global,
@@ -7705,9 +7975,20 @@ impl Gb300ModelRunner {
                     cmd.ctx_bucket,
                     st,
                 )
-            })?;
-            if let Some(ref mut dp) = self.dp_scratch {
-                dp.graphs.insert(gkey, g);
+            }) {
+                Ok(g) => {
+                    if let Some(ref mut dp) = self.dp_scratch {
+                        dp.graphs.insert(gkey, g);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        ep_rank = self.ep_rank,
+                        b_global = cmd.b_global,
+                        ctx_bucket = cmd.ctx_bucket,
+                        "Skipping worker DP CUDA Graph cache insert after capture error: {err:#}"
+                    );
+                }
             }
         }
         Ok(())
@@ -9008,6 +9289,220 @@ impl Gb300ModelRunner {
         }
         Ok(())
     }
+
+    /// Helper for [`Self::warmup_dp_c1_graphs`]: runs one dummy `b_w`-token step on `slot`
+    /// starting at `pos_base` to pre-capture its Narrow-TP4 CUDA Graph.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal boot warmup helper forwarding exact step parameters to dp_forward_real_step_impl"
+    )]
+    fn warmup_dp_c1_step(
+        &mut self,
+        slot: i32,
+        pos_base: usize,
+        b_w: usize,
+        pad: i64,
+        temp: f32,
+        top_p: f32,
+        force_full_logits: bool,
+        rng: &mut u64,
+    ) -> Result<()> {
+        let tids = vec![ds41::BOS_TOKEN_ID; b_w];
+        let pos: Vec<i32> = (pos_base..pos_base + b_w).map(count_i32).collect();
+        let slots = vec![slot; b_w];
+        let hists = vec![[pad, pad, pad]; b_w];
+        let temps = vec![temp; b_w];
+        let top_ps = vec![top_p; b_w];
+        let mut rngs = vec![*rng; b_w];
+        let _ = self.dp_forward_real_step_impl(
+            &tids,
+            &pos,
+            &slots,
+            &hists,
+            &temps,
+            &top_ps,
+            &mut rngs,
+            false,
+            false,
+            force_full_logits,
+            &[],
+            None,
+            None,
+            || {},
+        )?;
+        *rng = rngs[0];
+        Ok(())
+    }
+
+    /// Helper for [`Self::warmup_dp_c1_graphs`]: runs one dummy `b_w`-token single-row emit prefill
+    /// step (`emit_rows = &[b_w - 1]`, `ctx_bucket = 0`, `base_mode_tag = 0`) matching `c1`'s
+    /// single-pass `forward_dp_step_skip_lm_head_and_sample_rows` CUDA Graph key.
+    fn warmup_dp_c1_prefill_emit_step(
+        &mut self,
+        slot: i32,
+        b_w: usize,
+        pad: i64,
+        rng: &mut u64,
+    ) -> Result<()> {
+        let tids = vec![ds41::BOS_TOKEN_ID; b_w];
+        let pos: Vec<i32> = (0..b_w).map(count_i32).collect();
+        let slots = vec![slot; b_w];
+        let hists = vec![[pad, pad, pad]; b_w];
+        let dummy_temps = vec![0.0f32; b_w];
+        let dummy_top_ps = vec![1.0f32; b_w];
+        let mut dummy_rngs = vec![0u64; b_w];
+        let emit_rows = [b_w - 1];
+        let emit_temps = [0.6f32];
+        let emit_top_ps = [0.95f32];
+        let emit_seeds = [dp_splitmix64_next(rng)];
+        let spec = DpEmitSampleSpec {
+            emit_rows: &emit_rows,
+            temps: &emit_temps,
+            top_ps: &emit_top_ps,
+            rng_seeds: &emit_seeds,
+        };
+        let _ = self.dp_forward_real_step_impl(
+            &tids,
+            &pos,
+            &slots,
+            &hists,
+            &dummy_temps,
+            &dummy_top_ps,
+            &mut dummy_rngs,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            Some(spec),
+            || {},
+        )?;
+        Ok(())
+    }
+
+    /// Wave 44A / Wave 46A: Pre-captures Narrow-TP4 `C=1` CUDA Graphs (`b in {1, 6, 8}`, greedy +
+    /// stochastic verify across `ctx_bucket in {0, 1, 2}` covering `pos = 0..2047`, plus ONE `b = 64`
+    /// `ctx_bucket = 0` single-row emit prefill graph) at boot so single-stream `c1` prefill & decode
+    /// hit zero mid-run CUDA Graph capture stalls (`SAGE_DP_C1_WARMUP=0` to disable).
+    ///
+    /// # Errors
+    ///
+    /// Propagates any CUDA allocation, mirror sync, or graph capture error.
+    pub fn warmup_dp_c1_graphs(&mut self) -> Result<()> {
+        if !dp_c1_warmup_enabled()
+            || !self.dp_attn_enabled
+            || self.ep_size < 2
+            || self.loaded_uva_experts > 0
+            || self.is_probe_mode
+        {
+            return Ok(());
+        }
+        let pad = self
+            .engram_hasher
+            .as_ref()
+            .map_or(2, |h| h.pad_compressed_id());
+        let max_b = self.scratch.max_batch.min(16);
+        let dp_max_global = self.dp_scratch.as_ref().map_or(0, |d| d.max_global_b);
+        let narrow_cap = narrow_tp_max_b_env().min(self.scratch.max_batch);
+        let dspark_max_k = crate::dspark_control::dspark_max_k_env();
+        let has_dspark = self.dspark.is_some();
+        let ep_n = self.ep_size;
+        let max_seq_len = self.scratch.max_seq_len;
+
+        self.in_warmup = true;
+        // Pre-warm only owner 0 (the primary idle C=1 slot): cuts boot graph count 4x (60 -> 15)
+        // and saves ~650 MiB of GDDR7 graph headroom while eliminating single-stream C=1 stalls.
+        let warm_owners = 1usize.min(ep_n);
+        let warm_res: Result<()> = (|| {
+            let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+            for owner in 0..warm_owners {
+                let slot = count_i32(owner);
+                // Pre-map dummy KV pages through pos=1025 on the owner rank so `prepare_narrow_tp_mirrors`
+                // can cleanly sync pages 0..4 when capturing `ctx_bucket = 1` (512) and `2` (1024).
+                let seed_candidates = [0usize, 1, 256, 257, 512, 513, 768, 769, 1_024, 1_025];
+                let mut seed_pos = Vec::with_capacity(seed_candidates.len());
+                let mut seed_slots = Vec::with_capacity(seed_candidates.len());
+                for p in seed_candidates {
+                    if p < max_seq_len {
+                        seed_pos.push(count_i32(p));
+                        seed_slots.push(slot);
+                    }
+                }
+                if !seed_pos.is_empty() {
+                    self.ensure_kv_pages_writable_batch(&seed_pos, &seed_slots)?;
+                }
+
+                // ctx_bucket = 0: ensure stochastic top-p b=1 (mode 5) + K=7 b=8 (modes 4 & 0) are warm.
+                self.warmup_dp_c1_step(slot, 0, 1, pad, 0.6, 0.95, false, &mut rng)?;
+                if has_dspark && dspark_max_k >= 7 && max_b >= 8 && 9 < max_seq_len {
+                    self.warmup_dp_c1_step(slot, 1, 8, pad, 0.0, 1.0, false, &mut rng)?;
+                    self.warmup_dp_c1_step(slot, 1, 8, pad, 0.0, 1.0, true, &mut rng)?;
+                }
+
+                // Wave 46A: Pre-warm ONE `b = 64` Narrow-TP4 `ctx_bucket = 0` single-row emit prefill
+                // graph on owner 0 so `c1` single-pass prefill (`<= 64` tokens) hits an already-warm
+                // cuBLASLt plan + CUDA Graph on request #1. Run twice so worker ranks (`min_hits = 2`
+                // for `b_global == 64`) also capture the exact graph at boot.
+                const PREFILL_WARM_B: usize = 64;
+                if super::narrow_tp_env_enabled()
+                    && narrow_cap >= PREFILL_WARM_B
+                    && dp_max_global >= PREFILL_WARM_B
+                    && PREFILL_WARM_B < max_seq_len
+                {
+                    for _ in 0..2 {
+                        self.warmup_dp_c1_prefill_emit_step(slot, PREFILL_WARM_B, pad, &mut rng)?;
+                    }
+                }
+
+                // ctx_bucket = 1 (pos 512..1023, eff=1024) & ctx_bucket = 2 (pos 1024..2047, eff=2048):
+                // pre-capture b=1 (greedy + stoch top-p), b=6 (K=5), and b=8 (K=7) in greedy + verify modes.
+                for pos_base in [512usize, 1_024usize] {
+                    if pos_base.saturating_add(max_b) >= max_seq_len {
+                        continue;
+                    }
+                    self.warmup_dp_c1_step(slot, pos_base, 1, pad, 0.0, 1.0, false, &mut rng)?;
+                    self.warmup_dp_c1_step(slot, pos_base, 1, pad, 0.6, 0.95, false, &mut rng)?;
+                    if has_dspark {
+                        for b_w in [6usize, 8usize] {
+                            if (b_w == 8 && dspark_max_k < 7) || max_b < b_w {
+                                continue;
+                            }
+                            self.warmup_dp_c1_step(
+                                slot, pos_base, b_w, pad, 0.0, 1.0, false, &mut rng,
+                            )?;
+                            self.warmup_dp_c1_step(
+                                slot, pos_base, b_w, pad, 0.0, 1.0, true, &mut rng,
+                            )?;
+                        }
+                    }
+                }
+                self.widen_release_all_narrow_mirrors(true);
+                self.reset_slot_prefix_blocks(owner);
+                self.release_idle_slot_kv_if_held(owner);
+            }
+            Ok(())
+        })();
+        self.in_warmup = false;
+        self.widen_release_all_narrow_mirrors(true);
+        for owner in 0..warm_owners {
+            self.reset_slot_prefix_blocks(owner);
+            self.release_idle_slot_kv_if_held(owner);
+        }
+        self.flush_pending_dspark_seed()?;
+        self.stream.sync()?;
+        if let Some(ref mut dsp) = self.dspark {
+            dsp.window_kv.zero_async(&self.stream)?;
+        }
+        self.scratch.window_kv.zero_async(&self.stream)?;
+        for buf in &mut self.scratch.comp_kv_state {
+            buf.zero_async(&self.stream)?;
+        }
+        for buf in &mut self.scratch.comp_sc_state {
+            buf.zero_async(&self.stream)?;
+        }
+        self.stream.sync()?;
+        warm_res
+    }
 }
 
 /// Groups a strictly ascending slice of `cold_meta` indices into maximal contiguous `(first, last)`
@@ -9252,5 +9747,127 @@ mod cold_stage_tests {
         assert!(e2.covers_pos(1023, true, true));
         // Rollback before verified page_lo (768) safely triggers slow path!
         assert!(!e2.covers_pos(767, true, true));
+    }
+
+    #[test]
+    fn wave44a_wide_sym_pad_and_narrow_multi_rank_tail_padding() {
+        use super::{dp_wide_should_bucket_pad, narrow_tp_pad_rank_counts_with_sym};
+
+        // Wide DP4 symmetric padding covers max_pad <= 128 even when b_global <= 32 & max_rank_count <= 8.
+        assert!(
+            !dp_wide_should_bucket_pad(0, 0, 1024, true),
+            "empty batch must never bucket-pad"
+        );
+        assert!(
+            dp_wide_should_bucket_pad(12, 6, 1024, true),
+            "sym_pad=true must pad [6,6,0,0] (max_pad=6 <= 128) symmetrically"
+        );
+        assert!(
+            !dp_wide_should_bucket_pad(12, 6, 1024, false),
+            "sym_pad=false must preserve legacy b_global > 32 || max_rank_count > 8 gate"
+        );
+        assert!(
+            dp_wide_should_bucket_pad(384, 96, 1024, true),
+            "c64 local_b=96 (max_pad=96 <= 128) must pad symmetrically"
+        );
+        assert!(
+            dp_wide_should_bucket_pad(512, 128, 1024, true),
+            "c64 K=7 local_b=128 (max_pad=128 <= 128) must pad symmetrically"
+        );
+        assert!(
+            dp_wide_should_bucket_pad(768, 192, 1024, false),
+            "large batches (>128) still bucket-pad under legacy rule when sym_pad=false"
+        );
+
+        // Narrow TP4 multi-rank tail padding (`sym_pad = true`):
+        // - c8 tail `[8, 8, 16, 16]` (b=48) pads symmetrically to `[16, 16, 16, 16]` (b=64).
+        let mut rc6 = [0i32; 16];
+        rc6[..4].copy_from_slice(&[8, 8, 16, 16]);
+        let ro6 = [0, 8, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (erc6, ero6, tb6) = narrow_tp_pad_rank_counts_with_sym(rc6, ro6, 48, 16, 4, 64, true);
+        assert_eq!(tb6, 64, "c8 6-stream tail must reuse b=64 symmetric graph");
+        assert_eq!(&erc6[..4], &[16, 16, 16, 16], "c8 6-stream tail counts must be symmetric");
+        assert_eq!(&ero6[..4], &[0, 16, 32, 48], "c8 6-stream tail offsets must be symmetric");
+
+        // - c8 tail `[8, 8, 8, 16]` (b=40) pads symmetrically to `[16, 16, 16, 16]` (b=64).
+        let mut rc5 = [0i32; 16];
+        rc5[..4].copy_from_slice(&[8, 8, 8, 16]);
+        let ro5 = [0, 8, 16, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (erc5, _, tb5) = narrow_tp_pad_rank_counts_with_sym(rc5, ro5, 40, 16, 4, 64, true);
+        assert_eq!(tb5, 64, "c8 5-stream tail must reuse b=64 symmetric graph");
+        assert_eq!(&erc5[..4], &[16, 16, 16, 16], "c8 5-stream tail counts must be symmetric");
+
+        // - c8 tail `[0, 8, 8, 8]` (b=24) pads symmetrically to `[8, 8, 8, 8]` (b=32).
+        let mut rc3 = [0i32; 16];
+        rc3[..4].copy_from_slice(&[0, 8, 8, 8]);
+        let ro3 = [0, 0, 8, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (erc3, _, tb3) = narrow_tp_pad_rank_counts_with_sym(rc3, ro3, 24, 8, 4, 64, true);
+        assert_eq!(tb3, 32, "c8 3-stream tail must reuse b=32 symmetric graph");
+        assert_eq!(&erc3[..4], &[8, 8, 8, 8], "c8 3-stream tail counts must be symmetric");
+
+        // - Single-owner C=1 copy_draft (`[17, 0, 0, 0]`) NEVER bloats even with `sym_pad = true`!
+        let mut rc1 = [0i32; 16];
+        rc1[0] = 17;
+        let ro1 = [0, 17, 17, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (erc1, _, tb1) = narrow_tp_pad_rank_counts_with_sym(rc1, ro1, 17, 17, 4, 64, true);
+        assert_eq!(tb1, 20, "single-owner C=1 copy_draft must stay unbloated at b=20");
+        assert_eq!(&erc1[..4], &[20, 0, 0, 0], "single-owner C=1 must stay on owner rank only");
+    }
+
+    #[test]
+    fn wave46a_seven_tier_ctx_bucket_and_mode_tag_pack() {
+        use super::{dp_ctx_bucket, dp_eff_max_ctx, dp_pack_mode_tag};
+
+        for &(pos, expect_b, expect_eff) in &[
+            (0i32, 0u8, 512usize),
+            (511, 0, 512),
+            (512, 1, 1_024),
+            (1_023, 1, 1_024),
+            (1_024, 2, 2_048),
+            (1_163, 2, 2_048),
+            (2_047, 2, 2_048),
+            (2_048, 3, 8_192),
+            (8_191, 3, 8_192),
+            (8_192, 4, 36_864),
+            (36_863, 4, 36_864),
+            (36_864, 5, 135_168),
+            (135_167, 5, 135_168),
+            (135_168, 6, 262_144),
+            (262_000, 6, 262_144),
+        ] {
+            let b = dp_ctx_bucket(pos);
+            assert_eq!(b, expect_b, "dp_ctx_bucket({pos}) mismatch");
+            assert_eq!(
+                dp_eff_max_ctx(b, 262_144),
+                expect_eff,
+                "dp_eff_max_ctx({b}, 262144) mismatch"
+            );
+            assert_eq!(
+                dp_eff_max_ctx(b, 1_024),
+                expect_eff.min(1_024),
+                "dp_eff_max_ctx({b}, 1024) must clamp to max_seq_len"
+            );
+        }
+
+        // All 6 base modes x 7 ctx buckets x 2 narrow_tp x 2 gc_dec = 168 unique tags fit in u8!
+        let mut seen = std::collections::HashSet::new();
+        for base in 0u8..=5 {
+            for ctx in 0u8..=6 {
+                for narrow in [false, true] {
+                    for gc in [false, true] {
+                        let tag = dp_pack_mode_tag(base, ctx, narrow, gc);
+                        assert!(
+                            seen.insert(tag),
+                            "mode_tag collision for base={base} ctx={ctx} narrow={narrow} gc={gc}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            6 * 7 * 2 * 2,
+            "all 168 (base, ctx_bucket, narrow_tp, gc_dec) combinations must map to distinct tags"
+        );
     }
 }

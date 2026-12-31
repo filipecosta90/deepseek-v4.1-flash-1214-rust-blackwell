@@ -510,7 +510,8 @@ impl Gb300ModelRunner {
 
         if single_gpu_cold {
             let n_layers = self.layers.len();
-            let lm_head_mode = if self.progressive_lm_head.is_some()
+            let lm_head_mode = if super::cert_lm_head_backbone_enabled()
+                && self.progressive_lm_head.is_some()
                 && b <= PROGRESSIVE_LM_HEAD_MAX_M
             {
                 LmHeadMode::ProgressiveMxfp8Greedy
@@ -524,7 +525,8 @@ impl Gb300ModelRunner {
             self.stream.sync()?;
         } else if !self.graphs.contains_key(&b) {
             let n_layers = self.layers.len();
-            let lm_head_mode = if self.progressive_lm_head.is_some()
+            let lm_head_mode = if super::cert_lm_head_backbone_enabled()
+                && self.progressive_lm_head.is_some()
                 && b <= PROGRESSIVE_LM_HEAD_MAX_M
             {
                 LmHeadMode::ProgressiveMxfp8Greedy
@@ -852,7 +854,8 @@ impl Gb300ModelRunner {
             && is_greedy
             && mask_rows == 0;
         let use_prog = use_sharded_argmax
-            || (logit_req == LogitRequirement::Auto
+            || (super::cert_lm_head_backbone_enabled()
+                && logit_req == LogitRequirement::Auto
                 && self.progressive_lm_head.is_some()
                 && is_progressive_lm_head_eligible(b, is_greedy, mask_rows > 0));
         let lm_head_mode = if use_sharded_argmax {

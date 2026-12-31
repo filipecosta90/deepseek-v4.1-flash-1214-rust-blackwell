@@ -85,13 +85,13 @@ pub fn dp_bucket_idx(padded_local_b: usize) -> usize {
 }
 
 /// Maps average sequence context length to one of 3 DP cost buckets:
-/// `0` (`< 4k`), `1` (`4k..32k`), `2` (`>= 32k`).
+/// `0` (`< 4k`), `1` (`4k..16k`), `2` (`>= 16k`, covering `ctx32k` at `~26k` and `ctx128k`).
 #[inline]
 #[must_use]
 pub const fn dp_ctx_bucket(avg_pos: usize) -> usize {
     if avg_pos < 4_096 {
         0
-    } else if avg_pos < 32_768 {
+    } else if avg_pos < 16_384 {
         1
     } else {
         2
@@ -618,6 +618,9 @@ pub struct DsparkController {
     dp_draft_bucket_us: [CostWindow; DP_GRAPH_BUCKETS.len()],
     /// Most recently selected DP adaptive `K` (anchor for 1.03x switching hysteresis).
     last_dp_k: usize,
+    /// Most recently selected single-stream `B=1` `K` per sampling regime (`[0]` = greedy,
+    /// `[1]` = stochastic), anchor for Wave 44A `1.06x` downward switching hysteresis.
+    last_b1_k: [Option<usize>; 2],
     /// Total DP adaptive decision steps (drives 2% periodic exploration probes).
     dp_adaptive_steps: u64,
     /// Accumulated look budget (microseconds) funded by `LOOK_SHARE` of decode time.
@@ -707,6 +710,7 @@ impl DsparkController {
             dp_step_bucket_us: [[Self::EMPTY_COST; DP_GRAPH_BUCKETS.len()]; 3],
             dp_draft_bucket_us: [Self::EMPTY_COST; DP_GRAPH_BUCKETS.len()],
             last_dp_k: COPY_LADDER_BASE_K,
+            last_b1_k: [None; 2],
             dp_adaptive_steps: 0,
             look_budget_us: 0.0,
             rounds_since_plain: 0,
@@ -926,12 +930,12 @@ impl DsparkController {
                 3 => c0 * 1.23,
                 4 => c0 * 1.26,
                 5 => c0 * 1.28,
-                6 => c0 * 1.38,
-                7 => c0 * 1.47,
-                8 => c0 * 1.56,
-                9 => c0 * 1.64,
-                10 => c0 * 1.72,
-                _ => c0 * 1.79,
+                6 => c0 * 1.31,
+                7 => c0 * 1.34,
+                8 => c0 * 1.50,
+                9 => c0 * 1.58,
+                10 => c0 * 1.66,
+                _ => c0 * 1.74,
             };
         }
         match k_clamped {
@@ -941,12 +945,12 @@ impl DsparkController {
             3 => 10_100.0,
             4 => 10_300.0,
             5 => 10_500.0,
-            6 => 11_350.0,
-            7 => 12_100.0,
-            8 => 12_800.0,
-            9 => 13_450.0,
-            10 => 14_100.0,
-            _ => 14_700.0,
+            6 => 10_750.0,
+            7 => 11_000.0,
+            8 => 12_300.0,
+            9 => 12_950.0,
+            10 => 13_600.0,
+            _ => 14_250.0,
         }
     }
 
@@ -963,6 +967,44 @@ impl DsparkController {
     pub fn observe_dp_draft_bucket(&mut self, local_draft_tokens: usize, us: f64) {
         let b_idx = dp_bucket_idx(local_draft_tokens);
         self.dp_draft_bucket_us[b_idx].record(us);
+    }
+
+    /// Record unbiased per-stream `(k_drafted_s, n_accepted_s)` counts from one DP-Attention
+    /// speculative batch step (including ECHO-trimmed streams where `k_drafted_s < batch_k`),
+    /// updating only the depths actually verified for each stream with zero selection bias.
+    pub fn observe_dp_batch_acceptance_varlen(
+        &mut self,
+        stream_outcomes: &[(usize, usize)],
+        is_stochastic: bool,
+    ) {
+        if stream_outcomes.is_empty() {
+            return;
+        }
+        let mut reached = [0usize; DSPARK_MAX_K];
+        let mut accepted = [0usize; DSPARK_MAX_K];
+        let mut max_k = 0usize;
+        for &(k_raw, n_acc_raw) in stream_outcomes {
+            let k = k_raw.min(DSPARK_MAX_K);
+            if k == 0 {
+                continue;
+            }
+            max_k = max_k.max(k);
+            let acc = n_acc_raw.min(k);
+            let lim = (acc + 1).min(k);
+            for d in 0..lim {
+                reached[d] += 1;
+                if d < acc {
+                    accepted[d] += 1;
+                }
+            }
+        }
+        let depths = self.depths_for_mut(is_stochastic);
+        for d in 0..max_k {
+            if reached[d] > 0 {
+                let rate = size_f64(accepted[d]) / size_f64(reached[d]);
+                depths[d].observe_rate_only(rate);
+            }
+        }
     }
 
     /// Record empirical per-stream accepted counts from one DP-Attention speculative batch step,
@@ -1015,16 +1057,63 @@ impl DsparkController {
         if let Some(med) = self.dp_step_bucket_us[cb][b_idx].median() {
             return med;
         }
-        let b = size_f64(padded_local_b.max(1));
-        let bw_floor = if ep_n <= 1 { 8_200.0 } else { 9_000.0 };
-        let low_slope = 120.0 * b.min(16.0);
-        let high_slope = 350.0 * (b - 16.0).max(0.0);
-        let ctx_per_tok = match cb {
-            0 => 30.0,
-            1 => 120.0,
-            _ => 350.0,
+        // Wave 46C: Narrow-TP4 (`b_global <= 64`: 80 PCIe ARs + 4x TP MLA) vs Wide-DP4
+        // (`b_global > 64`: 160 PCIe AG+RS + 1x DP MLA) regime cliff on multi-GPU (`ep_n >= 2`).
+        // Short context (`cb = 0`) has negligible MLA KV cost so `wide_cliff = 0` preserves
+        // `c16/c32/c64` cold-start & coding `K = 5/7`, while long context (`cb = 1, 2`) prices
+        // the real 4x MLA KV bandwidth drop (~10 ms scaled cliff on `ctx32k` at `b=64 -> b=96`).
+        let is_wide_dp = |local_b: usize| -> bool {
+            ep_n >= 2 && local_b.saturating_mul(ep_n) > 64
         };
-        bw_floor + low_slope + high_slope + ctx_per_tok * b
+        let analytic = |local_b: usize| -> f64 {
+            let b = size_f64(local_b.max(1));
+            let bw_floor = if ep_n <= 1 { 8_200.0 } else { 9_000.0 };
+            let low_slope = 120.0 * b.min(16.0);
+            // Wave 44A: Calibrated against live 4x RTX PRO 6000 Max-Q measurements
+            // (`51.5 ms -> 57.8 ms` for `local_b 96 -> 128`, ~195 us/tok) so high-acceptance `c64`
+            // coding naturally selects `K = 7` while `C = 256` low-acceptance still trims to `K = 0`.
+            let high_slope = 200.0 * (b - 16.0).max(0.0);
+            let ctx_per_tok = match cb {
+                0 => 30.0,
+                1 => 120.0,
+                _ => 350.0,
+            };
+            let wide_cliff = if is_wide_dp(local_b) {
+                match cb {
+                    0 => 0.0,
+                    1 => 2_000.0,
+                    _ => 4_500.0,
+                }
+            } else {
+                0.0
+            };
+            bw_floor + low_slope + high_slope + ctx_per_tok * b + wide_cliff
+        };
+        let raw_est = analytic(padded_local_b);
+        // Wave 44A / Wave 46C: Anchor unmeasured buckets to the nearest measured bucket in the
+        // same `ctx_bucket`, preferring the same Narrow-TP4 (`b_global <= 64`) vs Wide-DP4
+        // (`b_global > 64`) regime before falling back across the regime cliff.
+        let target_wide = is_wide_dp(padded_local_b);
+        let mut nearest_same: Option<(usize, f64, usize)> = None;
+        let mut nearest_any: Option<(usize, f64, usize)> = None;
+        for (idx, &bucket) in DP_GRAPH_BUCKETS.iter().enumerate() {
+            if let Some(med) = self.dp_step_bucket_us[cb][idx].median() {
+                let dist = bucket.abs_diff(padded_local_b);
+                if nearest_any.is_none_or(|(best_d, _, _)| dist < best_d) {
+                    nearest_any = Some((dist, med, bucket));
+                }
+                if is_wide_dp(bucket) == target_wide
+                    && nearest_same.is_none_or(|(best_d, _, _)| dist < best_d)
+                {
+                    nearest_same = Some((dist, med, bucket));
+                }
+            }
+        }
+        if let Some((_, ref_med, ref_bucket)) = nearest_same.or(nearest_any) {
+            let scale = (ref_med / analytic(ref_bucket).max(1.0)).clamp(0.5, 2.5);
+            return (raw_est * scale).max(1.0);
+        }
+        raw_est
     }
 
     /// Estimated DP-Attention batched `DSpark` draft duration (microseconds) for
@@ -1044,9 +1133,9 @@ impl DsparkController {
             return med;
         }
         let t = size_f64(local_draft_tokens.max(1));
-        let base = if ep_n <= 1 { 1_200.0 } else { 1_350.0 };
-        let seq_markov = 150.0 * size_f64(k);
-        let tok_cost = 90.0 * t.min(16.0) + 150.0 * (t - 16.0).max(0.0);
+        let base = if ep_n <= 1 { 1_000.0 } else { 1_050.0 };
+        let seq_markov = 90.0 * size_f64(k);
+        let tok_cost = 40.0 * t.min(16.0) + 22.0 * (t - 16.0).max(0.0);
         base + seq_markov + tok_cost
     }
 
@@ -1058,7 +1147,7 @@ impl DsparkController {
     /// `B_pad_v = dp_pad_local_b_shared(max_rank_cnt * (k + 1), local_cap)` plus batched draft
     /// overhead against `E[committed_tokens(k, is_stochastic)]`:
     /// - Returns `0` (plain decode) when high concurrency + compute-bound verify beats fixed `K`.
-    /// - Caps `k <= 7` when `nb >= 2` and `k <= 5` when `nb > 32` so multi-stream buffers stay lean.
+    /// - Caps `k <= 7` when `nb >= 2` and `k <= 5` when `nb > 64` so multi-stream buffers stay lean.
     /// - Applies 1.03x switching hysteresis and 2% periodic exploration probing (`k = 0` when
     ///   plain bucket is unmeasured, or wider legal `k` when narrowed).
     /// - Honors `SAGE_DSPARK_FIXED_K` (for A/B debugging) and `SAGE_DSPARK_MAX_K` (default `11`).
@@ -1136,7 +1225,7 @@ impl DsparkController {
             if nb >= 2 && k > DSPARK_MAX_DP_BATCH_K {
                 return false;
             }
-            if nb > 32 && k > COPY_LADDER_BASE_K {
+            if nb > 64 && k > COPY_LADDER_BASE_K {
                 return false;
             }
             nb.saturating_mul(k + 1) <= scratch_max_batch
@@ -1205,12 +1294,67 @@ impl DsparkController {
         // Periodic exploration probe: every 50 steps when actively speculating, or faster recovery
         // (every 12 greedy / 25 stochastic steps) probing `max_legal_k.min(5)` when stuck at `K = 0`
         // so a prior low-acceptance workload never traps a subsequent high-acceptance batch at `K = 0`.
+        // Wave 47B: Also probe an unmeasured Narrow-TP4 cliff candidate early (at step 4) on long
+        // context (`cb >= 1`) so `ctx32k` measures `K=3 b=64` (~26 ms) immediately instead of waiting 50 steps.
         self.dp_adaptive_steps = self.dp_adaptive_steps.saturating_add(1);
         let probe_period = if chosen_k == 0 {
             if is_stochastic { 25 } else { 12 }
+        } else if chosen_k == COPY_LADDER_BASE_K
+            && chosen_k < max_legal_k
+            && self.expected_committed_tokens_for(COPY_LADDER_BASE_K, is_stochastic) >= 4.0
+        {
+            // Wave 48D: When high-acceptance coding (`E[5] >= 4.0`) sits at `K = 5` while `K = 7`
+            // is legal (`c16/c32/c64`), probe `K = 7` faster (every 12 steps instead of 50) so
+            // depths `5..7` and the `K = 7` bucket warm up within the first ~25 steps instead of
+            // staying trapped on conservative `K = 5` priors!
+            12
         } else {
             50
         };
+        let early_k7_probe = chosen_k == COPY_LADDER_BASE_K
+            && chosen_k < max_legal_k
+            && self.dp_adaptive_steps == 4
+            && self.expected_committed_tokens_for(COPY_LADDER_BASE_K, is_stochastic) >= 4.0;
+        if early_k7_probe
+            && let Some(wider_k) = CANDIDATES
+                .iter()
+                .copied()
+                .find(|&c| c > chosen_k && is_legal(c))
+        {
+            return wider_k;
+        }
+        let early_narrow_probe = ep_n >= 2
+            && cb >= 1
+            && chosen_k > 0
+            && (self.dp_adaptive_steps == 4 || self.dp_adaptive_steps.is_multiple_of(probe_period));
+        if early_narrow_probe {
+            let chosen_pad =
+                dp_pad_local_b_shared(max_rank_cnt.saturating_mul(chosen_k + 1), local_cap);
+            if chosen_pad.saturating_mul(ep_n) > 64
+                && let Some(k_narrow) = CANDIDATES.iter().copied().rev().find(|&c| {
+                    c >= 2
+                        && c < chosen_k
+                        && is_legal(c)
+                        && dp_pad_local_b_shared(
+                            max_rank_cnt.saturating_mul(c + 1),
+                            local_cap,
+                        )
+                        .saturating_mul(ep_n)
+                            <= 64
+                })
+            {
+                let b_pad_n = dp_pad_local_b_shared(
+                    max_rank_cnt.saturating_mul(k_narrow + 1),
+                    local_cap,
+                );
+                if self.dp_step_bucket_us[cb][dp_bucket_idx(b_pad_n)]
+                    .median()
+                    .is_none()
+                {
+                    return k_narrow;
+                }
+            }
+        }
         if self.dp_adaptive_steps.is_multiple_of(probe_period) {
             let b_pad_0 = dp_pad_local_b_shared(max_rank_cnt, local_cap);
             let b0_unmeasured = self.dp_step_bucket_us[cb][dp_bucket_idx(b_pad_0)]
@@ -1269,12 +1413,14 @@ impl DsparkController {
             DsparkSamplingMode::Stochastic => &STOCHASTIC_WIDTHS,
         };
         if let Some(fixed_k) = dspark_fixed_k_env() {
-            return candidates
+            let k = candidates
                 .iter()
                 .copied()
                 .filter(|&k| k <= fixed_k && k <= eff_max)
                 .max()
                 .unwrap_or(0);
+            self.last_b1_k[usize::from(is_stoch)] = Some(k);
+            return k;
         }
         // Wave 37C / Wave 42 progressive OOD gating:
         // - `k > 5` on stochastic streams requires strong native `E[5] >= 3.6` so low-acceptance
@@ -1287,8 +1433,10 @@ impl DsparkController {
         let allow_ood_k7 = !is_stoch || exp5 >= 3.6;
         let allow_ood_k9 = allow_ood_k7 && exp7 >= 5.0;
         let allow_ood_k11 = allow_ood_k9 && exp9 >= 6.2;
+        let prev_k_opt = self.last_b1_k[usize::from(is_stoch)];
         let mut best_k = 0usize;
         let mut best_tps = -1.0f64;
+        let mut last_k_tps: Option<f64> = None;
         for &k in candidates {
             if k > eff_max
                 || (k > COPY_LADDER_BASE_K && !allow_ood_k7)
@@ -1299,9 +1447,26 @@ impl DsparkController {
             }
             let tps = self.expected_committed_tokens_for(k, is_stoch)
                 / self.estimated_cost_us(k).max(1.0);
+            if prev_k_opt == Some(k) {
+                last_k_tps = Some(tps);
+            }
             if tps > best_tps || ((tps - best_tps).abs() <= 1e-12 && k > best_k) {
                 best_tps = tps;
                 best_k = k;
+            }
+        }
+
+        // Wave 44A: Switching hysteresis for `C=1` (1.06x downward, 1.015x upward) so transient
+        // 1-step acceptance/latency variance never thrashes `K=7 -> K=5 -> K=3 -> K=7`, while
+        // genuine regime collapse or sustained high-acceptance escalation (`K=7 -> K=9 -> K=11`)
+        // still transitions cleanly.
+        if let Some(prev_k) = prev_k_opt
+            && let Some(prev_tps) = last_k_tps
+            && best_k != prev_k
+        {
+            let threshold = if best_k < prev_k { 1.06 } else { 1.015 };
+            if best_tps < prev_tps * threshold {
+                best_k = prev_k;
             }
         }
 
@@ -1346,6 +1511,7 @@ impl DsparkController {
             return 0;
         }
 
+        self.last_b1_k[usize::from(is_stoch)] = Some(best_k);
         best_k
     }
 
@@ -1771,7 +1937,16 @@ impl DsparkController {
         if step_us > 0 {
             let us = wide_f64(step_us);
             self.costs_us[k].record(us);
-            self.look_budget_us = (self.look_budget_us + us * LOOK_SHARE).min(50_000.0);
+            // Wave 48A: When narrowed below base `K = 5`, fund faster recovery probes
+            // (`10%` on 100% full-acceptance `acc == k`, `4%` otherwise) so a request starting
+            // after a low-acceptance batch (e.g. `ctx128k` after `ctx32k`) escapes `K = 2/3`
+            // within a few steps instead of staying trapped for hundreds of steps.
+            let share = if k < COPY_LADDER_BASE_K {
+                if acc == k { 0.10 } else { LOOK_SHARE_PLAIN }
+            } else {
+                LOOK_SHARE
+            };
+            self.look_budget_us = (self.look_budget_us + us * share).min(50_000.0);
         }
         self.total_rounds = self.total_rounds.saturating_add(1);
         self.rounds_since_plain = self.rounds_since_plain.saturating_add(1);
@@ -1799,7 +1974,16 @@ impl DsparkController {
         if step_us > 0 {
             let us = wide_f64(step_us);
             self.costs_us[k].record(us);
-            self.look_budget_us = (self.look_budget_us + us * LOOK_SHARE).min(50_000.0);
+            // Wave 48A: When narrowed below base `K = 5`, fund faster recovery probes
+            // (`10%` on 100% full-acceptance `acc == k`, `4%` otherwise) so a request starting
+            // after a low-acceptance batch (e.g. `ctx128k` after `ctx32k`) escapes `K = 2/3`
+            // within a few steps instead of staying trapped for hundreds of steps.
+            let share = if k < COPY_LADDER_BASE_K {
+                if acc == k { 0.10 } else { LOOK_SHARE_PLAIN }
+            } else {
+                LOOK_SHARE
+            };
+            self.look_budget_us = (self.look_budget_us + us * share).min(50_000.0);
         }
         self.total_rounds = self.total_rounds.saturating_add(1);
         self.rounds_since_plain = self.rounds_since_plain.saturating_add(1);
@@ -1818,6 +2002,7 @@ impl DsparkController {
         for depth in &mut self.depths_stoch[..2] {
             depth.fast_mean = depth.fast_mean.max(0.65);
         }
+        self.last_b1_k = [None; 2];
         self.copy_ladder_k = COPY_LADDER_BASE_K;
     }
 
@@ -2974,13 +3159,21 @@ mod tests {
             "high acceptance at C=8 (B_pad=16 shared by k=5 and k=7) must select K=7"
         );
 
-        // High-concurrency guard: `nb > 32` must cap `k <= 5` (never waste OOD block=7 draft compute).
-        let k_c40 = ctrl.choose_dp_adaptive_dspark_k(
-            40, 10, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K,
+        // Wave 44A: Calibrated `high_slope = 200.0` lets high-acceptance `c64` select `K = 7`
+        // while `nb > 64` remains capped at `K <= 5` so large batches stay lean.
+        let k_c64 = ctrl.choose_dp_adaptive_dspark_k(
+            64, 16, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K,
+        );
+        assert_eq!(
+            k_c64, 7,
+            "high-acceptance c64 coding must select K=7 with calibrated high_slope=200.0, got {k_c64}"
+        );
+        let k_c72 = ctrl.choose_dp_adaptive_dspark_k(
+            72, 18, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K,
         );
         assert!(
-            k_c40 <= COPY_LADDER_BASE_K,
-            "nb > 32 must cap K <= 5, got {k_c40}"
+            k_c72 <= COPY_LADDER_BASE_K,
+            "nb > 64 must cap K <= 5, got {k_c72}"
         );
 
         // Stochastic depths are tracked independently of greedy depths!
@@ -3350,11 +3543,12 @@ mod tests {
         //    to `K = 9` and `K = 11` on BOTH greedy and stochastic `B = 1` streams!
         for mode in [DsparkSamplingMode::Greedy, DsparkSamplingMode::Stochastic] {
             let mut ctrl = DsparkController::new();
-            // Cold start must remain safely at K=5 (conservative 0.42/0.36/0.30/0.25 tail priors).
+            // Cold start starts at K=7 (1-pass Swap-AB N=8 tile); low-acceptance prose still drops
+            // below K=7 once empirical E[5] < 3.6 (covered by `r38_sieve_low_acceptance_stochastic_prose`).
             assert_eq!(
                 ctrl.choose_b1_width(mode, DSPARK_MAX_K),
-                COPY_LADDER_BASE_K,
-                "cold start in {mode:?} must stay at K=5"
+                DSPARK_DEFAULT_MAX_K,
+                "cold start in {mode:?} must start at K=7"
             );
 
             // Feed empirical `>= 0.92` acceptance across depths 0..9 (11 of 12 rounds accept 9/9,
@@ -3440,5 +3634,226 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wave44a_b1_hysteresis_blocks_transient_k7_thrash_and_c64_picks_k7() {
+        // 1. B=1 1.06x downward switching hysteresis prevents K=7 -> K=5 thrash on 2-4% transient dips,
+        //    while still dropping cleanly when acceptance genuinely collapses (>6% gap).
+        let mut ctrl = DsparkController::new();
+        for _ in 0..8 {
+            ctrl.observe_dspark_step_mode(
+                DsparkSamplingMode::Greedy,
+                7,
+                7,
+                [0.95; DSPARK_MAX_K],
+                12_000,
+            );
+            ctrl.observe_dspark_step_mode(
+                DsparkSamplingMode::Greedy,
+                5,
+                5,
+                [0.95; DSPARK_MAX_K],
+                10_800,
+            );
+        }
+        ctrl.look_budget_us = 0.0;
+        assert_eq!(
+            ctrl.choose_b1_width_capped(DsparkSamplingMode::Greedy, 7, 7),
+            7,
+            "high-acceptance B=1 must lock onto K=7"
+        );
+        // One transient dip on depth 5 (5/7 accepted): K=5 edges ahead by <6% -> hysteresis keeps K=7!
+        ctrl.observe_dspark_step_mode(
+            DsparkSamplingMode::Greedy,
+            7,
+            5,
+            [0.9; DSPARK_MAX_K],
+            12_000,
+        );
+        ctrl.look_budget_us = 0.0;
+        assert_eq!(
+            ctrl.choose_b1_width_capped(DsparkSamplingMode::Greedy, 7, 7),
+            7,
+            "1.06x downward hysteresis must hold K=7 across a single-step transient dip"
+        );
+        // Sustained collapse on depths 5..6 (many consecutive 5/7 steps) exceeds 1.06x -> drops to K=5!
+        for _ in 0..12 {
+            ctrl.observe_dspark_step_mode(
+                DsparkSamplingMode::Greedy,
+                7,
+                5,
+                [0.9; DSPARK_MAX_K],
+                12_000,
+            );
+        }
+        ctrl.look_budget_us = 0.0;
+        assert_eq!(
+            ctrl.choose_b1_width_capped(DsparkSamplingMode::Greedy, 7, 7),
+            5,
+            "sustained tail collapse (>6% gap) must cleanly step down from K=7 to K=5"
+        );
+
+        // 2. Calibrated high_slope = 200.0 selects K=7 on high-acceptance c64 coding both on
+        //    the analytical fallback and with live measured 4x RTX PRO 6000 bucket timings
+        //    (`51.5 ms` at `local_b=96` vs `57.8 ms` at `local_b=128`).
+        let mut dp_ctrl = DsparkController::new();
+        for i in 0..16 {
+            let acc = if i % 4 == 0 { 6 } else { 7 };
+            dp_ctrl.observe_dp_batch_acceptance(7, &[acc; 8], false);
+        }
+        let k_c64_analytic = dp_ctrl.choose_dp_adaptive_dspark_k_capped(
+            64, 16, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_c64_analytic, 7,
+            "calibrated high_slope=200.0 must select K=7 on high-acceptance c64 coding, got {k_c64_analytic}"
+        );
+
+        let mut dp_measured = DsparkController::new();
+        for _ in 0..3 {
+            dp_measured.observe_dp_step_bucket(96, 0, 51_500.0);
+            dp_measured.observe_dp_step_bucket(128, 0, 57_800.0);
+        }
+        for i in 0..16 {
+            let acc = if i % 2 == 0 { 7 } else { 6 };
+            dp_measured.observe_dp_batch_acceptance(7, &[acc; 8], false);
+        }
+        let k_c64_measured = dp_measured.choose_dp_adaptive_dspark_k_capped(
+            64, 16, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_c64_measured, 7,
+            "measured 51.5ms/57.8ms c64 timings must select K=7, got {k_c64_measured}"
+        );
+    }
+
+    #[test]
+    fn wave46c_narrow_tp4_cliff_pricing_protects_c16_c64_and_selects_k3_on_ctx32k() {
+        // (a) High-acceptance c16 coding (`5.3+ tok/step` at K=7) MUST keep K=7 (or K=5 on cold start),
+        //     both before and after measuring realistic Narrow-TP4 / Wide-DP4 timings!
+        let mut c16_high = DsparkController::new();
+        // Cold-start cb=0 starts at K=5 (never prematurely trapped at K=3 before observing depths 3..5).
+        let cold_c16 = c16_high.choose_dp_adaptive_dspark_k_capped(
+            16, 4, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            cold_c16, 5,
+            "cold-start c16 cb=0 must stay at K=5 so depths 3..5 are observed, got {cold_c16}"
+        );
+        // Feed ~5.4 tok/step empirical acceptance (~88-90% per depth -> 5-7 accepted drafts out of 7).
+        let high_acc_16 = [7, 7, 7, 7, 7, 7, 6, 5, 4, 4, 3, 2, 2, 1, 0, 0];
+        for _ in 0..16 {
+            c16_high.observe_dp_batch_acceptance(7, &high_acc_16, false);
+        }
+        assert!(
+            c16_high.expected_committed_tokens_for(7, false) >= 5.2,
+            "test setup should represent >=5.2 tok/step high-acceptance c16 coding, got {:.2}",
+            c16_high.expected_committed_tokens_for(7, false)
+        );
+        let k_c16_unmeas = c16_high.choose_dp_adaptive_dspark_k_capped(
+            16, 4, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+        );
+        assert!(
+            matches!(k_c16_unmeas, 5 | 7),
+            "high-acceptance c16 coding (cb=0, unmeasured) must keep K=5/7, got {k_c16_unmeas}"
+        );
+        for _ in 0..3 {
+            c16_high.observe_dp_step_bucket(16, 0, 20_000.0);
+            c16_high.observe_dp_step_bucket(24, 0, 25_000.0);
+            c16_high.observe_dp_step_bucket(32, 0, 27_000.0);
+            c16_high.observe_dp_step_bucket(16, 2, 25_000.0);
+            c16_high.observe_dp_step_bucket(24, 2, 35_000.0);
+            c16_high.observe_dp_step_bucket(32, 2, 38_000.0);
+        }
+        let k_c16_cb0_meas = c16_high.choose_dp_adaptive_dspark_k_capped(
+            16, 4, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_c16_cb0_meas, 7,
+            "high-acceptance c16 coding (cb=0, measured 20/25/27ms) must select K=7, got {k_c16_cb0_meas}"
+        );
+        let k_c16_cb2_meas = c16_high.choose_dp_adaptive_dspark_k_capped(
+            16, 4, 4, 1024, 4096, 2, false, false, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_c16_cb2_meas, 7,
+            "high-acceptance c16 coding (cb=2, measured 25/35/38ms) must keep K=7, got {k_c16_cb2_meas}"
+        );
+
+        // (b) High-acceptance c64 (`4.7+ tok/step` at K=7) MUST keep K=7 with live 51.5ms/57.8ms timings!
+        let mut c64_high = DsparkController::new();
+        for _ in 0..3 {
+            c64_high.observe_dp_step_bucket(96, 0, 51_500.0);
+            c64_high.observe_dp_step_bucket(128, 0, 57_800.0);
+        }
+        // Geometric p ~ 0.85 -> E[7] ~ 4.85 tok/step!
+        let acc_c64 = [7, 7, 7, 7, 7, 7, 6, 5, 4, 3, 2, 2, 1, 1, 0, 0];
+        for _ in 0..16 {
+            c64_high.observe_dp_batch_acceptance(7, &acc_c64, false);
+        }
+        assert!(
+            c64_high.expected_committed_tokens_for(7, false) >= 4.7,
+            "test setup should represent >=4.7 tok/step c64 coding, got {:.2}",
+            c64_high.expected_committed_tokens_for(7, false)
+        );
+        let k_c64 = c64_high.choose_dp_adaptive_dspark_k_capped(
+            64, 16, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_c64, 7,
+            "high-acceptance c64 (4.7+ tok/step, 51.5ms/57.8ms) must keep K=7, got {k_c64}"
+        );
+
+        // (c) Low-acceptance ctx32k (`16` agents, `cb=2`, `avg_tok ~ 2.9`) cleanly selects `K=3`
+        //     (`b=64` Narrow-TP4 `~25ms`) over `K=5` (`b=96` Wide-DP4 `~35ms`) and `K=7` (`b=128 ~38ms`),
+        //     BOTH when only Wide-DP4 `K=5` has been measured AND once Narrow-TP4 `K=3` is measured!
+        let mut ctx32k = DsparkController::new();
+        // ~2.9 committed tok/step (~1.9 accepted drafts out of 5).
+        let low_acc_16 = [5, 5, 4, 3, 3, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0];
+        for _ in 0..16 {
+            ctx32k.observe_dp_batch_acceptance(5, &low_acc_16, true);
+        }
+        let exp5 = ctx32k.expected_committed_tokens_for(5, true);
+        assert!(
+            (2.7..=3.2).contains(&exp5),
+            "test setup should represent ~2.9 tok/step ctx32k acceptance, got {exp5:.2}"
+        );
+        // Only Wide-DP4 K=5 (`local_b=24 -> b_global=96`, 35ms) measured so far: cliff prior must
+        // immediately evaluate K=3 (`local_b=16 -> b_global=64` Narrow-TP4) instead of staying stuck on K=5!
+        for _ in 0..3 {
+            ctx32k.observe_dp_step_bucket(24, 2, 35_000.0);
+        }
+        let k_ctx32k_prior = ctx32k.choose_dp_adaptive_dspark_k_capped(
+            16, 4, 4, 1024, 4096, 2, true, false, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_ctx32k_prior, 3,
+            "ctx32k (16 agents, cb=2, ~2.9 tok/step) with only K=5=35ms measured must evaluate K=3, got {k_ctx32k_prior}"
+        );
+        // Once Narrow-TP4 K=3 (25ms) and Wide-DP4 K=5/K=7 (35ms/38ms) are all measured, K=3 wins decisively!
+        for _ in 0..3 {
+            ctx32k.observe_dp_step_bucket(16, 2, 25_000.0);
+            ctx32k.observe_dp_step_bucket(32, 2, 38_000.0);
+        }
+        let k_ctx32k_measured = ctx32k.choose_dp_adaptive_dspark_k_capped(
+            16, 4, 4, 1024, 4096, 2, true, false, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_ctx32k_measured, 3,
+            "ctx32k (16 agents, cb=2, ~2.9 tok/step, 25ms vs 35ms/38ms) must pick K=3 Narrow-TP4, got {k_ctx32k_measured}"
+        );
+        // Verify c8 (`nb=8, max_rank_cnt=2`) stays completely unaffected and picks K=7 on high acceptance!
+        let mut c8_ctrl = DsparkController::new();
+        for _ in 0..12 {
+            c8_ctrl.observe_dp_batch_acceptance(7, &high_acc_16, false);
+        }
+        let k_c8 = c8_ctrl.choose_dp_adaptive_dspark_k_capped(
+            8, 2, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_c8, 7,
+            "c8 (b_global=64 Narrow-TP4 at K=7) must stay at K=7, got {k_c8}"
+        );
     }
 }

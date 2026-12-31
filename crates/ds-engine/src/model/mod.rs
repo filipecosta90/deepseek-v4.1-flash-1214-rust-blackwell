@@ -531,6 +531,30 @@ pub const fn is_progressive_lm_head_eligible(
     b >= 1 && b <= PROGRESSIVE_LM_HEAD_MAX_M && is_greedy && !has_logit_mask
 }
 
+/// Returns `true` iff main-backbone certified-exact MXFP8 `lm_head` (`LmHeadMode::ProgressiveMxfp8Greedy`)
+/// is explicitly enabled via `SAGE_CERT_LM_HEAD=1|true` (default OFF: on SM120 `b <= 16`, native sharded
+/// BF16 `lm_head` is faster on the main backbone while `dspark.rs` reuses `self.progressive_lm_head`
+/// independently for lossless 2x-cheaper MXFP8 draft `lm_head`).
+#[must_use]
+pub(super) fn cert_lm_head_backbone_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_CERT_LM_HEAD")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+/// Returns `true` iff lossless DSpark MXFP8 draft `lm_head` (`SAGE_DSPARK_MXFP8_HEAD`, default ON,
+/// `=0`/`false` disables) is enabled; matches `dspark::dspark_use_mxfp8_lm_head`.
+#[must_use]
+pub(super) fn dspark_mxfp8_head_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_DSPARK_MXFP8_HEAD")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
 /// Output readout mode for Layer 39 `lm_head` in `record_layer_post_moe_opts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LmHeadMode {
@@ -6122,12 +6146,12 @@ impl Gb300ModelRunner {
 
                         let cluster_min_free = min_kv_ref.load(Ordering::Acquire);
                         // Size reserve dynamically for exact `ScratchBuffers` + `DpScratch` + fixed
-                        // CUDA Graph / cuBLASLt pad (`896 MiB` default, overrideable via `SAGE_VRAM_RESERVE_MIB`)
-                        // so `C=256..8192` maximizes pure-GDDR7 KV cleanly!
+                        // CUDA Graph / cuBLASLt pad (`1536 MiB` default, overrideable via `SAGE_VRAM_RESERVE_MIB`)
+                        // so `c1..c64`, `ctx32k..128k`, and `C=256..4096` never exhaust graph VRAM headroom.
                         let vram_reserve_pad_mib = std::env::var("SAGE_VRAM_RESERVE_MIB")
                             .ok()
                             .and_then(|v| v.trim().parse::<usize>().ok())
-                            .unwrap_or(896);
+                            .unwrap_or(1536);
                         let win_kv_bytes = ds41::NUM_HIDDEN_LAYERS * max_batch * WINDOW_RING_CAP * WIN_KV_BYTES;
                         let comp_st_bytes = 6 * max_batch * COMP_STATE_RING * ds41::HEAD_DIM * 4;
                         let local_misc_bytes = max_batch * (208 * 1024) + 144 * 1024 * 1024;
@@ -6289,9 +6313,9 @@ impl Gb300ModelRunner {
                         let mut remaining_cluster_free = cluster_post_kv_free;
                         let mut need_pack_sync = false;
 
-                        let cert_lm_head_env = std::env::var("SAGE_CERT_LM_HEAD")
-                            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                        let progressive_lm_head = if cert_lm_head_env
+                        let cert_lm_head_env = cert_lm_head_backbone_enabled();
+                        let dspark_mxfp8_env = dspark.is_some() && dspark_mxfp8_head_enabled();
+                        let progressive_lm_head = if (cert_lm_head_env || dspark_mxfp8_env)
                             && head_local_vocab.is_multiple_of(32)
                             && ds41::HIDDEN_SIZE.is_multiple_of(32)
                             && remaining_cluster_free
@@ -6434,7 +6458,8 @@ impl Gb300ModelRunner {
                                 gddr7_experts = hbm_total,
                                 cold_experts = uva_total,
                                 dspark = dspark.is_some(),
-                                cert_lm_head_mxfp8 = progressive_lm_head.is_some(),
+                                cert_lm_head_mxfp8 = cert_lm_head_env && progressive_lm_head.is_some(),
+                                dspark_mxfp8_head = dspark_mxfp8_env && progressive_lm_head.is_some(),
                                 dspark_mxfp4_head = dspark
                                     .as_ref()
                                     .is_some_and(|d| d.dspark_lm_head_mxfp4.is_some()),

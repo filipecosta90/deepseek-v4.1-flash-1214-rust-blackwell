@@ -1,21 +1,40 @@
 #include "ds_common.cuh"
 #include "ds_kernels.h"
 #include <cuda_fp8.h>
+#include <stddef.h>
 #include <stdlib.h>
 
 extern "C" void ds_cublaslt_get_main_act_ptrs(uint8_t** out_fp8, uint8_t** out_sf);
 
-static constexpr int MLA_MAX_TOTAL_SPLITS = 256;
+static constexpr int MLA_MAX_TOTAL_SPLITS = 768;
+static constexpr int MLA_CASCADE_MAX_SCHED = 2560; // 4 * 640 max entries -> guaranteed overflow-free!
+static constexpr int MLA_GROUPQ_MAX_PRESCHED_GROUPS = 64;
+
+struct alignas(16) MlaGroupQPreSchedEntry {
+    uint32_t sched_packed[MLA_CASCADE_MAX_SCHED]; // 10,240 B
+    int32_t  q_slot[4];                           //     16 B
+    int32_t  q_pos[4];                            //     16 B
+    int32_t  n_sched;                             //      4 B
+    int32_t  _pad[3];                             //     12 B
+};                                                // 10,288 B (16B aligned)
+
 static float* g_mla_split_o_arr[DS_MAX_GPUS] = {};    // [MLA_MAX_TOTAL_SPLITS, 64, 512]
 static float2* g_mla_split_ml_arr[DS_MAX_GPUS] = {};  // [MLA_MAX_TOTAL_SPLITS, 64]
+static MlaGroupQPreSchedEntry* g_mla_groupq_presched_arr[DS_MAX_GPUS] = {};
 #define g_mla_split_o (g_mla_split_o_arr[ds_cur_dev()])
 #define g_mla_split_ml (g_mla_split_ml_arr[ds_cur_dev()])
+#define g_mla_groupq_presched (g_mla_groupq_presched_arr[ds_cur_dev()])
 
 static inline void ensure_mla_split_ws() {
     int dev = ds_cur_dev();
     if (!g_mla_split_o_arr[dev]) {
         cudaMalloc(&g_mla_split_o_arr[dev], static_cast<size_t>(MLA_MAX_TOTAL_SPLITS) * 64 * 512 * sizeof(float));
         cudaMalloc(&g_mla_split_ml_arr[dev], static_cast<size_t>(MLA_MAX_TOTAL_SPLITS) * 64 * sizeof(float2));
+    }
+    if (!g_mla_groupq_presched_arr[dev]) {
+        cudaMalloc(
+            &g_mla_groupq_presched_arr[dev],
+            static_cast<size_t>(MLA_GROUPQ_MAX_PRESCHED_GROUPS) * sizeof(MlaGroupQPreSchedEntry));
     }
 }
 
@@ -118,6 +137,34 @@ __device__ __forceinline__ const uint8_t* ds_attn_comp_row_u8(
     size_t phys_idx =
         (static_cast<size_t>(phys_page) << DS_KV_PAGE_SHIFT) + (comp_idx & DS_KV_PAGE_MASK);
     return comp_pool_u8 + phys_idx * DS_COMP_KV_BYTES;
+}
+
+// Wave 46B: Split raw-load + dequant helpers so multi-row QKV tile loaders can issue
+// all page-table & GDDR7 `__ldg` loads in flight simultaneously before dequanting (100% bit-exact!).
+__device__ __forceinline__ uint4 mla_dequant_win_mxfp8_bf16x8(uint2 p8, uint8_t sf_u8) {
+    float sc = ue8m0_to_f32(sf_u8);
+    float2 f0 = fp8x2_e4m3_to_float2(static_cast<uint16_t>(p8.x & 0xFFFFu));
+    float2 f1 = fp8x2_e4m3_to_float2(static_cast<uint16_t>(p8.x >> 16));
+    float2 f2 = fp8x2_e4m3_to_float2(static_cast<uint16_t>(p8.y & 0xFFFFu));
+    float2 f3 = fp8x2_e4m3_to_float2(static_cast<uint16_t>(p8.y >> 16));
+    __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x * sc, f0.y * sc);
+    __nv_bfloat162 b1 = __floats2bfloat162_rn(f1.x * sc, f1.y * sc);
+    __nv_bfloat162 b2 = __floats2bfloat162_rn(f2.x * sc, f2.y * sc);
+    __nv_bfloat162 b3 = __floats2bfloat162_rn(f3.x * sc, f3.y * sc);
+    return make_uint4(
+        *reinterpret_cast<const uint32_t*>(&b0),
+        *reinterpret_cast<const uint32_t*>(&b1),
+        *reinterpret_cast<const uint32_t*>(&b2),
+        *reinterpret_cast<const uint32_t*>(&b3));
+}
+
+__device__ __forceinline__ uint4 mla_dequant_comp_fp4_bf16x8(uint32_t p4, uint8_t sf_u8) {
+    float sc = ds_fp8_e4m3_to_f32(sf_u8);
+    return make_uint4(
+        ds_fp4x2_to_bf16x2_scaled(static_cast<uint8_t>(p4 & 0xFFu), sc),
+        ds_fp4x2_to_bf16x2_scaled(static_cast<uint8_t>((p4 >> 8) & 0xFFu), sc),
+        ds_fp4x2_to_bf16x2_scaled(static_cast<uint8_t>((p4 >> 16) & 0xFFu), sc),
+        ds_fp4x2_to_bf16x2_scaled(static_cast<uint8_t>((p4 >> 24) & 0xFFu), sc));
 }
 
 template <bool FUSED_ROPE, bool WRITE_MXFP8, bool DUAL_KV = false, int N_WARPS = MLA_WARPS, bool QKV = false>
@@ -711,9 +758,12 @@ __device__ __forceinline__ void mla_ldmatrix_x4_trans(
 // ============================================================================
 // SM103 Tensor Core Split-KV FlashMLA (H=64 in 4x16 head-groups, D=512 split 4x128)
 // cp.async double-buffered KV tiles overlap HBM3e loads with Q load and Tensor Core QK^T/PV!
+// Wave 46B: `__launch_bounds__(128, 2)` matches SM120's physical 2 CTAs/SM SMEM ceiling (38 KB/CTA)
+// while unlocking spill-free register allocation (255 regs/t vs capped 128 regs/t), plus swizzled
+// float2 s_scores, 8-row overlapped QKV prefetch MLP, and tile-0 rescale/last-sync skips.
 // ============================================================================
 template <bool FUSED_ROPE, bool DUAL_KV, bool QKV = false>
-__global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
+__global__ void __launch_bounds__(128, 2) sparse_mla_tc_splitkv_stage1_kernel(
     const uint16_t* __restrict__ q_bf16,
     const void* __restrict__ kv_bf16_raw,
     const void* __restrict__ comp_kv_base_raw,
@@ -751,7 +801,7 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
 
     // Double-buffered bank-conflict-free SMEM: 2 x 16 x 260 u32 = 33.28 KB
     alignas(16) __shared__ uint32_t s_kv[2][16][260];
-    __shared__ float s_scores[4][16][17];
+    alignas(16) __shared__ float2 s_scores[4][16][8];
     __shared__ uint32_t s_p[16][8];
     __shared__ float s_max[16];
     __shared__ float s_sum[16];
@@ -766,6 +816,27 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
     ds_pdl_wait();
 
     const int32_t* idx_row = topk_idxs + static_cast<size_t>(m_idx) * topk;
+    // Wave 43C-2: Fast-exit completely empty splits BEFORE loading Q/RoPE or writing split_o!
+    {
+        const int idx_begin = tile_begin << 4;
+        const int idx_end = min(topk, tile_end << 4);
+        int local_valid = 0;
+        for (int i = idx_begin + tid; i < idx_end; i += 128) {
+            if (__ldg(idx_row + i) >= 0) {
+                local_valid = 1;
+                break;
+            }
+        }
+        if (!__syncthreads_or(local_valid)) {
+            if (tid < 16) {
+                size_t sp_slot = static_cast<size_t>(m_idx) * num_splits + sp;
+                split_ml[sp_slot * n_heads + h_base + tid] = make_float2(-1e30f, 0.0f);
+            }
+            __syncthreads();
+            ds_pdl_trigger();
+            return;
+        }
+    }
     const uint16_t* kv_bf16 = reinterpret_cast<const uint16_t*>(kv_bf16_raw);
     const uint16_t* comp_kv_base = reinterpret_cast<const uint16_t*>(comp_kv_base_raw);
     const uint8_t* kv_u8 = reinterpret_cast<const uint8_t*>(kv_bf16_raw);
@@ -804,26 +875,118 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
             s_any_valid[buf] = (vmask != 0u) ? 1 : 0;
         }
         if (vmask != 0u) {
+            if constexpr (QKV) {
+                if constexpr (DUAL_KV) {
+                    uint32_t win_mask = __ballot_sync(0xFFFFFFFFu, (lane < 16) && (my_kv >= 0) && (my_kv < window_size));
+                    uint32_t comp_mask = __ballot_sync(0xFFFFFFFFu, (lane < 16) && (my_kv >= window_size));
+                    if (win_mask == 0u) {
+                        const uint8_t* ptrs[8];
 #pragma unroll
-            for (int rb = 0; rb < 16; rb += 2) {
-                int r = rb + load_r_sub;
-                int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
-                uint4* dst4 = reinterpret_cast<uint4*>(s_kv[buf][r]);
-                if (kv_i >= 0) {
-                    if constexpr (QKV) {
-                        if constexpr (DUAL_KV) {
-                            if (kv_i < window_size) {
-                                dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
-                                    win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
-                            } else {
-                                dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(
-                                    ds_attn_comp_row_u8(comp_u8, comp_pt_row, comp_u8_seq, kv_i - window_size), load_c4);
+                        for (int k = 0; k < 8; ++k) {
+                            int r = k * 2 + load_r_sub;
+                            int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
+                            ptrs[k] = (kv_i >= 0)
+                                ? ds_attn_comp_row_u8(comp_u8, comp_pt_row, comp_u8_seq, kv_i - window_size)
+                                : nullptr;
+                        }
+                        uint32_t p4[8];
+                        uint8_t sf[8];
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            if (ptrs[k] != nullptr) {
+                                p4[k] = __ldg(reinterpret_cast<const uint32_t*>(ptrs[k] + load_c4 * 4));
+                                sf[k] = __ldg(ptrs[k] + 256 + (load_c4 >> 1));
                             }
-                        } else {
-                            dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
-                                kv_u8 + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
+                        }
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            int r = k * 2 + load_r_sub;
+                            uint4* dst4 = reinterpret_cast<uint4*>(s_kv[buf][r]);
+                            dst4[load_c4] = (ptrs[k] != nullptr)
+                                ? mla_dequant_comp_fp4_bf16x8(p4[k], sf[k])
+                                : zero4;
+                        }
+                    } else if (comp_mask == 0u) {
+                        const uint8_t* ptrs[8];
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            int r = k * 2 + load_r_sub;
+                            int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
+                            ptrs[k] = (kv_i >= 0)
+                                ? (win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES)
+                                : nullptr;
+                        }
+                        uint2 p8[8];
+                        uint8_t sf[8];
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            if (ptrs[k] != nullptr) {
+                                p8[k] = __ldg(reinterpret_cast<const uint2*>(ptrs[k] + load_c4 * 8));
+                                sf[k] = __ldg(ptrs[k] + 512 + (load_c4 >> 2));
+                            }
+                        }
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            int r = k * 2 + load_r_sub;
+                            uint4* dst4 = reinterpret_cast<uint4*>(s_kv[buf][r]);
+                            dst4[load_c4] = (ptrs[k] != nullptr)
+                                ? mla_dequant_win_mxfp8_bf16x8(p8[k], sf[k])
+                                : zero4;
                         }
                     } else {
+#pragma unroll
+                        for (int rb = 0; rb < 16; rb += 2) {
+                            int r = rb + load_r_sub;
+                            int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
+                            uint4* dst4 = reinterpret_cast<uint4*>(s_kv[buf][r]);
+                            if (kv_i >= 0) {
+                                if (kv_i < window_size) {
+                                    dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
+                                        win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
+                                } else {
+                                    dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(
+                                        ds_attn_comp_row_u8(comp_u8, comp_pt_row, comp_u8_seq, kv_i - window_size), load_c4);
+                                }
+                            } else {
+                                dst4[load_c4] = zero4;
+                            }
+                        }
+                    }
+                } else {
+                    const uint8_t* ptrs[8];
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        int r = k * 2 + load_r_sub;
+                        int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
+                        ptrs[k] = (kv_i >= 0)
+                            ? (kv_u8 + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES)
+                            : nullptr;
+                    }
+                    uint2 p8[8];
+                    uint8_t sf[8];
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        if (ptrs[k] != nullptr) {
+                            p8[k] = __ldg(reinterpret_cast<const uint2*>(ptrs[k] + load_c4 * 8));
+                            sf[k] = __ldg(ptrs[k] + 512 + (load_c4 >> 2));
+                        }
+                    }
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        int r = k * 2 + load_r_sub;
+                        uint4* dst4 = reinterpret_cast<uint4*>(s_kv[buf][r]);
+                        dst4[load_c4] = (ptrs[k] != nullptr)
+                            ? mla_dequant_win_mxfp8_bf16x8(p8[k], sf[k])
+                            : zero4;
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int rb = 0; rb < 16; rb += 2) {
+                    int r = rb + load_r_sub;
+                    int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
+                    uint4* dst4 = reinterpret_cast<uint4*>(s_kv[buf][r]);
+                    if (kv_i >= 0) {
                         const uint16_t* kv_ptr;
                         if constexpr (DUAL_KV) {
                             kv_ptr = (kv_i < window_size)
@@ -833,9 +996,9 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
                             kv_ptr = kv_bf16 + static_cast<size_t>(kv_i) * 512;
                         }
                         mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
+                    } else {
+                        dst4[load_c4] = zero4;
                     }
-                } else {
-                    dst4[load_c4] = zero4;
                 }
             }
         }
@@ -904,10 +1067,12 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
 
     const int sh = tid >> 3;         // 0..15
     const int sj = (tid & 7) * 2;    // 0,2,..,14
-    const int r0 = tid4 * 2;
-    const int r1 = r0 + 1;
-    const int r2 = 8 + r0;
-    const int r3 = 8 + r1;
+    const int d_u32_base = d_warp_base >> 1;
+    const int mat = lane >> 3;
+    const int qk_lrow = (lane & 7) + ((mat >> 1) << 3);
+    const int qk_lcol = (mat & 1) << 2;
+    const int pv_lrow = (lane & 7) + ((mat & 1) << 3);
+    const int pv_lcol = (mat >> 1) << 2;
 
     int cur_buf = 0;
     for (int tile = tile_begin; tile < tile_end; ++tile) {
@@ -921,7 +1086,11 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
         } else {
             if constexpr (!QKV) mla_cp_async_wait<0>();
         }
-        __syncthreads();
+        if constexpr (!QKV) {
+            __syncthreads();
+        } else if (has_next || tile == tile_begin) {
+            __syncthreads();
+        }
 
         if (s_any_valid[cur_buf] != 0) {
             const uint32_t (*kv_cur)[260] = s_kv[cur_buf];
@@ -929,10 +1098,6 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
             // 2. Q @ K^T on SM103 Tensor Cores (16x128 x 128x16 per warp) via hardware ldmatrix.x4!
             float s0_0 = 0.0f, s0_1 = 0.0f, s0_2 = 0.0f, s0_3 = 0.0f;
             float s1_0 = 0.0f, s1_1 = 0.0f, s1_2 = 0.0f, s1_3 = 0.0f;
-            int d_u32_base = d_warp_base >> 1;
-            int mat = lane >> 3;
-            int qk_lrow = (lane & 7) + ((mat >> 1) << 3);
-            int qk_lcol = (mat & 1) << 2;
 #pragma unroll
             for (int ks = 0; ks < 8; ++ks) {
                 uint32_t kb0_0, kb1_0, kb0_1, kb1_1;
@@ -950,25 +1115,23 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
                     kb0_1, kb1_1,
                     s1_0, s1_1, s1_2, s1_3);
             }
-            s_scores[warp][gid][tid4 * 2] = s0_0;
-            s_scores[warp][gid][tid4 * 2 + 1] = s0_1;
-            s_scores[warp][gid + 8][tid4 * 2] = s0_2;
-            s_scores[warp][gid + 8][tid4 * 2 + 1] = s0_3;
-            s_scores[warp][gid][8 + tid4 * 2] = s1_0;
-            s_scores[warp][gid][8 + tid4 * 2 + 1] = s1_1;
-            s_scores[warp][gid + 8][8 + tid4 * 2] = s1_2;
-            s_scores[warp][gid + 8][8 + tid4 * 2 + 1] = s1_3;
+            int swz_st = (gid & 2) << 1;
+            s_scores[warp][gid][tid4 ^ swz_st] = make_float2(s0_0, s0_1);
+            s_scores[warp][gid + 8][tid4 ^ swz_st] = make_float2(s0_2, s0_3);
+            s_scores[warp][gid][(4 + tid4) ^ swz_st] = make_float2(s1_0, s1_1);
+            s_scores[warp][gid + 8][(4 + tid4) ^ swz_st] = make_float2(s1_2, s1_3);
             __syncthreads();
 
             // 3. Parallel online softmax across all 16 heads (8 threads per head)
             int32_t idx0 = s_kv_idx[cur_buf][sj];
             int32_t idx1 = s_kv_idx[cur_buf][sj + 1];
-            float sc0 = (idx0 >= 0)
-                ? ((s_scores[0][sh][sj] + s_scores[1][sh][sj] + s_scores[2][sh][sj] + s_scores[3][sh][sj]) * softmax_scale)
-                : -1e30f;
-            float sc1 = (idx1 >= 0)
-                ? ((s_scores[0][sh][sj + 1] + s_scores[1][sh][sj + 1] + s_scores[2][sh][sj + 1] + s_scores[3][sh][sj + 1]) * softmax_scale)
-                : -1e30f;
+            int c2_swz = (tid & 7) ^ ((sh & 2) << 1);
+            float2 sv0 = s_scores[0][sh][c2_swz];
+            float2 sv1 = s_scores[1][sh][c2_swz];
+            float2 sv2 = s_scores[2][sh][c2_swz];
+            float2 sv3 = s_scores[3][sh][c2_swz];
+            float sc0 = (idx0 >= 0) ? ((sv0.x + sv1.x + sv2.x + sv3.x) * softmax_scale) : -1e30f;
+            float sc1 = (idx1 >= 0) ? ((sv0.y + sv1.y + sv2.y + sv3.y) * softmax_scale) : -1e30f;
             float tmax = fmaxf(sc0, sc1);
             tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1));
             tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2));
@@ -977,16 +1140,16 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
             float old_m = ((tid & 7) == 0) ? s_max[sh] : 0.0f;
             old_m = __shfl_sync(0xFFFFFFFFu, old_m, lane & ~7);
             float new_m = fmaxf(old_m, tmax);
-            float sp_prev = (old_m > -1e29f) ? expf(old_m - new_m) : 0.0f;
-            float p0 = (idx0 >= 0) ? expf(sc0 - new_m) : 0.0f;
-            float p1 = (idx1 >= 0) ? expf(sc1 - new_m) : 0.0f;
+            float sp_prev = (old_m > -1e29f) ? __expf(old_m - new_m) : 0.0f;
+            float p0 = (idx0 >= 0) ? __expf(sc0 - new_m) : 0.0f;
+            float p1 = (idx1 >= 0) ? __expf(sc1 - new_m) : 0.0f;
             float tsum = p0 + p1;
             tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 1);
             tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 2);
             tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 4);
 
             __nv_bfloat162 p2 = __floats2bfloat162_rn(p0, p1);
-            s_p[sh][tid & 7] = *reinterpret_cast<const uint32_t*>(&p2);
+            s_p[sh][(tid & 7) ^ (sh & 4)] = *reinterpret_cast<const uint32_t*>(&p2);
             if ((tid & 7) == 0) {
                 s_scale_prev[sh] = sp_prev;
                 s_max[sh] = new_m;
@@ -995,22 +1158,23 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
             __syncthreads();
 
             // 4. Rescale O + P @ V on SM103 Tensor Cores (16x16 x 16x128 per warp)
-            float sc_lo = s_scale_prev[gid];
-            float sc_hi = s_scale_prev[gid + 8];
+            if (tile > tile_begin) {
+                float sc_lo = s_scale_prev[gid];
+                float sc_hi = s_scale_prev[gid + 8];
 #pragma unroll
-            for (int dt = 0; dt < 16; ++dt) {
-                acc_o[dt][0] *= sc_lo;
-                acc_o[dt][1] *= sc_lo;
-                acc_o[dt][2] *= sc_hi;
-                acc_o[dt][3] *= sc_hi;
+                for (int dt = 0; dt < 16; ++dt) {
+                    acc_o[dt][0] *= sc_lo;
+                    acc_o[dt][1] *= sc_lo;
+                    acc_o[dt][2] *= sc_hi;
+                    acc_o[dt][3] *= sc_hi;
+                }
             }
-            uint32_t pa0 = s_p[gid][tid4];
-            uint32_t pa1 = s_p[gid + 8][tid4];
-            uint32_t pa2 = s_p[gid][4 + tid4];
-            uint32_t pa3 = s_p[gid + 8][4 + tid4];
+            int p_swz = gid & 4;
+            uint32_t pa0 = s_p[gid][tid4 ^ p_swz];
+            uint32_t pa1 = s_p[gid + 8][tid4 ^ p_swz];
+            uint32_t pa2 = s_p[gid][(4 + tid4) ^ p_swz];
+            uint32_t pa3 = s_p[gid + 8][(4 + tid4) ^ p_swz];
 
-            int pv_lrow = (lane & 7) + ((mat & 1) << 3);
-            int pv_lcol = (mat >> 1) << 2;
 #pragma unroll
             for (int dp = 0; dp < 8; ++dp) {
                 int dt0 = dp * 2;
@@ -1159,6 +1323,34 @@ __global__ void __launch_bounds__(64, 16) sparse_mla_tc_splitkv_merge_kernel(
         v1 = fmaf(sc5, a5.y, fmaf(sc4, a4.y, fmaf(sc3, a3.y, fmaf(sc2, a2.y, fmaf(sc1, a1.y, fmaf(sc0, a0.y, v1))))));
         v2 = fmaf(sc5, a5.z, fmaf(sc4, a4.z, fmaf(sc3, a3.z, fmaf(sc2, a2.z, fmaf(sc1, a1.z, fmaf(sc0, a0.z, v2))))));
         v3 = fmaf(sc5, a5.w, fmaf(sc4, a4.w, fmaf(sc3, a3.w, fmaf(sc2, a2.w, fmaf(sc1, a1.w, fmaf(sc0, a0.w, v3))))));
+    } else if (__popc(active_mask) == num_splits && num_splits == 5) {
+        // Wave 45A: Wide-DP4 sub_m=32 (1-wave sp=5) fast path: all 5 float4 loads in flight simultaneously!
+        float sc0 = __shfl_sync(0xFFFFFFFFu, my_sc, 0);
+        float sc1 = __shfl_sync(0xFFFFFFFFu, my_sc, 1);
+        float sc2 = __shfl_sync(0xFFFFFFFFu, my_sc, 2);
+        float sc3 = __shfl_sync(0xFFFFFFFFu, my_sc, 3);
+        float sc4 = __shfl_sync(0xFFFFFFFFu, my_sc, 4);
+        float4 a0 = __ldg(reinterpret_cast<const float4*>(base_src + 0 * sp_stride));
+        float4 a1 = __ldg(reinterpret_cast<const float4*>(base_src + 1 * sp_stride));
+        float4 a2 = __ldg(reinterpret_cast<const float4*>(base_src + 2 * sp_stride));
+        float4 a3 = __ldg(reinterpret_cast<const float4*>(base_src + 3 * sp_stride));
+        float4 a4 = __ldg(reinterpret_cast<const float4*>(base_src + 4 * sp_stride));
+        v0 = fmaf(sc4, a4.x, fmaf(sc3, a3.x, fmaf(sc2, a2.x, fmaf(sc1, a1.x, fmaf(sc0, a0.x, v0)))));
+        v1 = fmaf(sc4, a4.y, fmaf(sc3, a3.y, fmaf(sc2, a2.y, fmaf(sc1, a1.y, fmaf(sc0, a0.y, v1)))));
+        v2 = fmaf(sc4, a4.z, fmaf(sc3, a3.z, fmaf(sc2, a2.z, fmaf(sc1, a1.z, fmaf(sc0, a0.z, v2)))));
+        v3 = fmaf(sc4, a4.w, fmaf(sc3, a3.w, fmaf(sc2, a2.w, fmaf(sc1, a1.w, fmaf(sc0, a0.w, v3)))));
+    } else if (__popc(active_mask) == num_splits && num_splits == 3) {
+        // Wave 45A: Wide-DP4 sub_m=48 (1-wave sp=3) fast path: all 3 float4 loads in flight simultaneously!
+        float sc0 = __shfl_sync(0xFFFFFFFFu, my_sc, 0);
+        float sc1 = __shfl_sync(0xFFFFFFFFu, my_sc, 1);
+        float sc2 = __shfl_sync(0xFFFFFFFFu, my_sc, 2);
+        float4 a0 = __ldg(reinterpret_cast<const float4*>(base_src + 0 * sp_stride));
+        float4 a1 = __ldg(reinterpret_cast<const float4*>(base_src + 1 * sp_stride));
+        float4 a2 = __ldg(reinterpret_cast<const float4*>(base_src + 2 * sp_stride));
+        v0 = fmaf(sc2, a2.x, fmaf(sc1, a1.x, fmaf(sc0, a0.x, v0)));
+        v1 = fmaf(sc2, a2.y, fmaf(sc1, a1.y, fmaf(sc0, a0.y, v1)));
+        v2 = fmaf(sc2, a2.z, fmaf(sc1, a1.z, fmaf(sc0, a0.z, v2)));
+        v3 = fmaf(sc2, a2.w, fmaf(sc1, a1.w, fmaf(sc0, a0.w, v3)));
     } else if (__popc(active_mask) == num_splits && num_splits == 2) {
         // B=16 fast path: both float4 loads in flight simultaneously (100% bit-exact!)
         float sc0 = __shfl_sync(0xFFFFFFFFu, my_sc, 0);
@@ -1170,15 +1362,30 @@ __global__ void __launch_bounds__(64, 16) sparse_mla_tc_splitkv_merge_kernel(
         v2 = fmaf(sc1, a1.z, fmaf(sc0, a0.z, v2));
         v3 = fmaf(sc1, a1.w, fmaf(sc0, a0.w, v3));
     } else {
+        // Wave 43C-2: 2x-unrolled sparse active-split merge (100% bit-exact ascending-sp fmaf order!)
+        // issues two float4 loads in flight simultaneously while skipping all empty (-inf) splits.
         while (active_mask) {
-            int sp = __ffs(active_mask) - 1;
+            int sp0 = __ffs(active_mask) - 1;
             active_mask &= (active_mask - 1u);
-            float sc = __shfl_sync(0xFFFFFFFFu, my_sc, sp);
-            float4 a = __ldg(reinterpret_cast<const float4*>(base_src + sp * sp_stride));
-            v0 = fmaf(sc, a.x, v0);
-            v1 = fmaf(sc, a.y, v1);
-            v2 = fmaf(sc, a.z, v2);
-            v3 = fmaf(sc, a.w, v3);
+            if (active_mask) {
+                int sp1 = __ffs(active_mask) - 1;
+                active_mask &= (active_mask - 1u);
+                float sc0 = __shfl_sync(0xFFFFFFFFu, my_sc, sp0);
+                float sc1 = __shfl_sync(0xFFFFFFFFu, my_sc, sp1);
+                float4 a0 = __ldg(reinterpret_cast<const float4*>(base_src + sp0 * sp_stride));
+                float4 a1 = __ldg(reinterpret_cast<const float4*>(base_src + sp1 * sp_stride));
+                v0 = fmaf(sc1, a1.x, fmaf(sc0, a0.x, v0));
+                v1 = fmaf(sc1, a1.y, fmaf(sc0, a0.y, v1));
+                v2 = fmaf(sc1, a1.z, fmaf(sc0, a0.z, v2));
+                v3 = fmaf(sc1, a1.w, fmaf(sc0, a0.w, v3));
+            } else {
+                float sc0 = __shfl_sync(0xFFFFFFFFu, my_sc, sp0);
+                float4 a0 = __ldg(reinterpret_cast<const float4*>(base_src + sp0 * sp_stride));
+                v0 = fmaf(sc0, a0.x, v0);
+                v1 = fmaf(sc0, a0.y, v1);
+                v2 = fmaf(sc0, a0.z, v2);
+                v3 = fmaf(sc0, a0.w, v3);
+            }
         }
     }
 
@@ -1427,6 +1634,7 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
     __shared__ int32_t s_slot[16];
     __shared__ int s_fast_causal;
 
+    ds_pdl_wait();
     if (tid < q_count) {
         s_pos[tid] = pos_ids[q_base + tid];
         s_slot[tid] = seq_slots[q_base + tid];
@@ -1443,6 +1651,14 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
         int ok = (p0 >= 0 && ring_cap >= sw_len + q_count - 1) ? 1 : 0;
         for (int i = 0; i < q_count && ok; ++i) {
             if (s_slot[i] != slot0 || s_pos[i] != p0 + i) ok = 0;
+        }
+        // Verify `topk_idxs` has no YOCO `d_slot_dec_min_win_pos` mask active on the oldest
+        // window slot (`t_oldest = min(p0, sw_len - 1)`).
+        if (ok && topk_idxs != nullptr && min_win_pos == 0) {
+            int t_oldest = min(p0, sw_len - 1);
+            if (__ldg(topk_idxs + static_cast<size_t>(q_base) * sw_len + t_oldest) < 0) {
+                ok = 0;
+            }
         }
         s_fast_causal = ok;
     }
@@ -1465,26 +1681,50 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
 
         auto prefetch_tile = [&](int tile, int buf) {
             int t_start = k_start + (tile << 4);
+            if constexpr (QKV) {
+                const uint8_t* ptrs[8];
 #pragma unroll
-            for (int rb = 0; rb < 16; rb += 2) {
-                int r = rb + load_r_sub;
-                int kp = t_start + r;
-                uint4* dst4 = reinterpret_cast<uint4*>(s_kv[buf][r]);
-                if (kp < k_end) {
-                    int kv_slot = kp % ring_cap;
-                    if constexpr (QKV) {
-                        dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
-                            win_u8_seq + static_cast<size_t>(kv_slot) * DS_WIN_KV_BYTES, load_c4);
-                    } else {
+                for (int k = 0; k < 8; ++k) {
+                    int r = k * 2 + load_r_sub;
+                    int kp = t_start + r;
+                    ptrs[k] = (kp < k_end)
+                        ? (win_u8_seq + static_cast<size_t>(kp % ring_cap) * DS_WIN_KV_BYTES)
+                        : nullptr;
+                }
+                uint2 p8[8];
+                uint8_t sf[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (ptrs[k] != nullptr) {
+                        p8[k] = __ldg(reinterpret_cast<const uint2*>(ptrs[k] + load_c4 * 8));
+                        sf[k] = __ldg(ptrs[k] + 512 + (load_c4 >> 2));
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    int r = k * 2 + load_r_sub;
+                    uint4* dst4 = reinterpret_cast<uint4*>(s_kv[buf][r]);
+                    dst4[load_c4] = (ptrs[k] != nullptr)
+                        ? mla_dequant_win_mxfp8_bf16x8(p8[k], sf[k])
+                        : zero4;
+                }
+            } else {
+#pragma unroll
+                for (int rb = 0; rb < 16; rb += 2) {
+                    int r = rb + load_r_sub;
+                    int kp = t_start + r;
+                    uint4* dst4 = reinterpret_cast<uint4*>(s_kv[buf][r]);
+                    if (kp < k_end) {
+                        int kv_slot = kp % ring_cap;
                         const uint4* src4 = reinterpret_cast<const uint4*>(
                             win_kv_seq + static_cast<size_t>(kv_slot) * 512);
                         mla_cp_async_16(dst4 + load_c4, src4 + load_c4);
+                    } else {
+                        dst4[load_c4] = zero4;
                     }
-                } else {
-                    dst4[load_c4] = zero4;
                 }
+                mla_cp_async_commit();
             }
-            if constexpr (!QKV) mla_cp_async_commit();
         };
 
         if (n_tiles > 0) prefetch_tile(0, 0);
@@ -1633,9 +1873,9 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
             float old_m = ((tid & 7) == 0) ? s_max[sh] : 0.0f;
             old_m = __shfl_sync(0xFFFFFFFFu, old_m, lane & ~7);
             float new_m = fmaxf(old_m, tmax);
-            float sp_prev = (old_m > -1e29f) ? expf(old_m - new_m) : 0.0f;
-            float p0_v = v0 ? expf(sc0 - new_m) : 0.0f;
-            float p1_v = v1 ? expf(sc1 - new_m) : 0.0f;
+            float sp_prev = (old_m > -1e29f) ? __expf(old_m - new_m) : 0.0f;
+            float p0_v = v0 ? __expf(sc0 - new_m) : 0.0f;
+            float p1_v = v1 ? __expf(sc1 - new_m) : 0.0f;
             float tsum = p0_v + p1_v;
             tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 1);
             tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 2);
@@ -1729,6 +1969,8 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
         mla_emit_warp_128d<WRITE_MXFP8>(
             acc_lo, acc_hi, valid_lo, valid_hi, m_lo, m_hi, h_idx, h_idx,
             d_warp_base, tid4, m, n_heads, o_groups, o_bf16, o_fp8_grouped, o_sf_grouped);
+        __syncthreads();
+        ds_pdl_trigger();
         return;
     }
 
@@ -1914,6 +2156,8 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
             o4[lane + 32] = ov1;
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 // 64-Head Shared-KV Split-KV Stage 1 (512 threads = 4 warp-groups = ALL 64 heads in 1 CTA!).
@@ -1967,6 +2211,27 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
     ds_pdl_wait();
 
     const int32_t* idx_row = topk_idxs + static_cast<size_t>(m_idx) * topk;
+    // Wave 43C-2: Fast-exit completely empty splits BEFORE loading Q/RoPE or writing split_o!
+    {
+        const int idx_begin = tile_begin << 4;
+        const int idx_end = min(topk, tile_end << 4);
+        int local_valid = 0;
+        for (int i = idx_begin + tid; i < idx_end; i += 512) {
+            if (__ldg(idx_row + i) >= 0) {
+                local_valid = 1;
+                break;
+            }
+        }
+        if (!__syncthreads_or(local_valid)) {
+            if (tid < 64) {
+                size_t sp_slot = static_cast<size_t>(m_idx) * num_splits + sp;
+                split_ml[sp_slot * n_heads + tid] = make_float2(-1e30f, 0.0f);
+            }
+            __syncthreads();
+            ds_pdl_trigger();
+            return;
+        }
+    }
     const uint16_t* kv_bf16 = reinterpret_cast<const uint16_t*>(kv_bf16_raw);
     const uint16_t* comp_kv_base = reinterpret_cast<const uint16_t*>(comp_kv_base_raw);
     const uint8_t* kv_u8 = reinterpret_cast<const uint8_t*>(kv_bf16_raw);
@@ -2000,26 +2265,75 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
         if (tid < 16) sm.s_kv_idx[buf][tid] = my_kv;
         if (tid == 0) sm.s_any_valid[buf] = (vmask != 0u) ? 1 : 0;
         if (vmask != 0u) {
-#pragma unroll
-            for (int rb = 0; rb < 16; rb += 8) {
-                int r = rb + load_r_sub;
-                int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
-                uint4* dst4 = reinterpret_cast<uint4*>(sm.s_kv[buf][r]);
-                if (kv_i >= 0) {
-                    if constexpr (QKV) {
-                        if constexpr (DUAL_KV) {
-                            if (kv_i < window_size) {
-                                dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
-                                    win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
-                            } else {
-                                dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(
-                                    ds_attn_comp_row_u8(comp_u8, comp_pt_row, comp_u8_seq, kv_i - window_size), load_c4);
-                            }
-                        } else {
-                            dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
-                                kv_u8 + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
-                        }
+            if constexpr (QKV) {
+                int r0 = load_r_sub;
+                int r1 = 8 + load_r_sub;
+                int32_t kv0 = __shfl_sync(0xFFFFFFFFu, my_kv, r0);
+                int32_t kv1 = __shfl_sync(0xFFFFFFFFu, my_kv, r1);
+                uint4* dst4_0 = reinterpret_cast<uint4*>(sm.s_kv[buf][r0]);
+                uint4* dst4_1 = reinterpret_cast<uint4*>(sm.s_kv[buf][r1]);
+                if constexpr (DUAL_KV) {
+                    if (kv0 >= window_size && kv1 >= window_size) {
+                        const uint8_t* p0 = ds_attn_comp_row_u8(comp_u8, comp_pt_row, comp_u8_seq, kv0 - window_size);
+                        const uint8_t* p1 = ds_attn_comp_row_u8(comp_u8, comp_pt_row, comp_u8_seq, kv1 - window_size);
+                        uint32_t d0 = __ldg(reinterpret_cast<const uint32_t*>(p0 + load_c4 * 4));
+                        uint8_t s0 = __ldg(p0 + 256 + (load_c4 >> 1));
+                        uint32_t d1 = __ldg(reinterpret_cast<const uint32_t*>(p1 + load_c4 * 4));
+                        uint8_t s1 = __ldg(p1 + 256 + (load_c4 >> 1));
+                        dst4_0[load_c4] = mla_dequant_comp_fp4_bf16x8(d0, s0);
+                        dst4_1[load_c4] = mla_dequant_comp_fp4_bf16x8(d1, s1);
+                    } else if (kv0 >= 0 && kv0 < window_size && kv1 >= 0 && kv1 < window_size) {
+                        const uint8_t* p0 = win_u8_seq + static_cast<size_t>(kv0) * DS_WIN_KV_BYTES;
+                        const uint8_t* p1 = win_u8_seq + static_cast<size_t>(kv1) * DS_WIN_KV_BYTES;
+                        uint2 d0 = __ldg(reinterpret_cast<const uint2*>(p0 + load_c4 * 8));
+                        uint8_t s0 = __ldg(p0 + 512 + (load_c4 >> 2));
+                        uint2 d1 = __ldg(reinterpret_cast<const uint2*>(p1 + load_c4 * 8));
+                        uint8_t s1 = __ldg(p1 + 512 + (load_c4 >> 2));
+                        dst4_0[load_c4] = mla_dequant_win_mxfp8_bf16x8(d0, s0);
+                        dst4_1[load_c4] = mla_dequant_win_mxfp8_bf16x8(d1, s1);
                     } else {
+                        auto load_one_64h = [&](int32_t kv_i, uint4* dst4) {
+                            if (kv_i >= 0) {
+                                if (kv_i < window_size) {
+                                    dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
+                                        win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
+                                } else {
+                                    dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(
+                                        ds_attn_comp_row_u8(comp_u8, comp_pt_row, comp_u8_seq, kv_i - window_size), load_c4);
+                                }
+                            } else {
+                                dst4[load_c4] = zero4;
+                            }
+                        };
+                        load_one_64h(kv0, dst4_0);
+                        load_one_64h(kv1, dst4_1);
+                    }
+                } else {
+                    if (kv0 >= 0 && kv1 >= 0) {
+                        const uint8_t* p0 = kv_u8 + static_cast<size_t>(kv0) * DS_WIN_KV_BYTES;
+                        const uint8_t* p1 = kv_u8 + static_cast<size_t>(kv1) * DS_WIN_KV_BYTES;
+                        uint2 d0 = __ldg(reinterpret_cast<const uint2*>(p0 + load_c4 * 8));
+                        uint8_t s0 = __ldg(p0 + 512 + (load_c4 >> 2));
+                        uint2 d1 = __ldg(reinterpret_cast<const uint2*>(p1 + load_c4 * 8));
+                        uint8_t s1 = __ldg(p1 + 512 + (load_c4 >> 2));
+                        dst4_0[load_c4] = mla_dequant_win_mxfp8_bf16x8(d0, s0);
+                        dst4_1[load_c4] = mla_dequant_win_mxfp8_bf16x8(d1, s1);
+                    } else {
+                        dst4_0[load_c4] = (kv0 >= 0)
+                            ? ds_load_win_mxfp8_as_bf16x8(kv_u8 + static_cast<size_t>(kv0) * DS_WIN_KV_BYTES, load_c4)
+                            : zero4;
+                        dst4_1[load_c4] = (kv1 >= 0)
+                            ? ds_load_win_mxfp8_as_bf16x8(kv_u8 + static_cast<size_t>(kv1) * DS_WIN_KV_BYTES, load_c4)
+                            : zero4;
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int rb = 0; rb < 16; rb += 8) {
+                    int r = rb + load_r_sub;
+                    int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
+                    uint4* dst4 = reinterpret_cast<uint4*>(sm.s_kv[buf][r]);
+                    if (kv_i >= 0) {
                         const uint16_t* kv_ptr;
                         if constexpr (DUAL_KV) {
                             kv_ptr = (kv_i < window_size)
@@ -2029,9 +2343,9 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
                             kv_ptr = kv_bf16 + static_cast<size_t>(kv_i) * 512;
                         }
                         mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
+                    } else {
+                        dst4[load_c4] = zero4;
                     }
-                } else {
-                    dst4[load_c4] = zero4;
                 }
             }
         }
@@ -2185,14 +2499,16 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
             }
             __syncthreads();
 
-            float sc_lo = sm.s_scale_prev[wg][gid];
-            float sc_hi = sm.s_scale_prev[wg][gid + 8];
+            if (tile > tile_begin) {
+                float sc_lo = sm.s_scale_prev[wg][gid];
+                float sc_hi = sm.s_scale_prev[wg][gid + 8];
 #pragma unroll
-            for (int dt = 0; dt < 16; ++dt) {
-                acc_o[dt][0] *= sc_lo;
-                acc_o[dt][1] *= sc_lo;
-                acc_o[dt][2] *= sc_hi;
-                acc_o[dt][3] *= sc_hi;
+                for (int dt = 0; dt < 16; ++dt) {
+                    acc_o[dt][0] *= sc_lo;
+                    acc_o[dt][1] *= sc_lo;
+                    acc_o[dt][2] *= sc_hi;
+                    acc_o[dt][3] *= sc_hi;
+                }
             }
             int p_swz = gid & 4;
             uint32_t pa0 = sm.s_p[wg][gid][tid4 ^ p_swz];
@@ -2585,6 +2901,8 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_causal_window_4h_kernel(
         mla_emit_warp_128d<WRITE_MXFP8>(
             acc_lo, acc_hi, valid_lo, valid_hi, m_lo, m_hi, h_idx, h_idx,
             d_warp_base, tid4, m, n_heads, o_groups, o_bf16, o_fp8_grouped, o_sf_grouped);
+        __syncthreads();
+        ds_pdl_trigger();
         return;
     }
 
@@ -2816,9 +3134,9 @@ sparse_mla_tc_fused_kernel(
             if (comp_kv_base_raw == nullptr && topk == 128) {
                 eff_tiles = max(1, min(n_tiles, active_p_tiles));
                 win_tiles = eff_tiles;
-            } else if (comp_kv_base_raw != nullptr && topk == 640) {
+            } else if (comp_kv_base_raw != nullptr && topk > 128 && (topk & 15) == 0) {
                 win_tiles = min(8, active_p_tiles);
-                int comp_tiles = min(32, active_p_tiles);
+                int comp_tiles = min(n_tiles - 8, active_p_tiles);
                 eff_tiles = max(1, win_tiles + comp_tiles);
                 split_dual = (win_tiles < 8);
             }
@@ -2840,12 +3158,19 @@ sparse_mla_tc_fused_kernel(
     const uint16_t* win_kv_seq = kv_bf16;
     const uint16_t* comp_kv_seq = comp_kv_base;
     const uint8_t* win_u8_seq = kv_u8;
+    const uint8_t* comp_u8_seq = comp_u8;
+    const int32_t* comp_pt_row = nullptr;
     if constexpr (DUAL_KV) {
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * 512;
         win_u8_seq = kv_u8 + static_cast<size_t>(seq_slot) * window_size * DS_WIN_KV_BYTES;
-        if constexpr (!QKV) {
-            if (comp_kv_base != nullptr) {
+        if (comp_kv_base != nullptr) {
+            if constexpr (QKV) {
+                comp_u8_seq = comp_u8 + static_cast<size_t>(seq_slot) * max_comp_len * DS_COMP_KV_BYTES;
+                if (comp_page_table != nullptr) {
+                    comp_pt_row = comp_page_table + static_cast<size_t>(seq_slot) * comp_max_pages;
+                }
+            } else {
                 comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * 512;
             }
         }
@@ -2862,31 +3187,119 @@ sparse_mla_tc_fused_kernel(
         if (tid < 16) sm.s_kv_idx[buf][tid] = my_kv;
         if (tid == 0) sm.s_any_valid[buf] = (vmask != 0u) ? 1 : 0;
         if (vmask != 0u) {
+            if constexpr (QKV) {
+                constexpr int ROWS_PER_T = 8 / WG_PER_CTA;
+                if constexpr (DUAL_KV) {
+                    uint32_t win_mask = __ballot_sync(0xFFFFFFFFu, (lane < 16) && (my_kv >= 0) && (my_kv < window_size));
+                    uint32_t comp_mask = __ballot_sync(0xFFFFFFFFu, (lane < 16) && (my_kv >= window_size));
+                    if (win_mask == 0u) {
+                        const uint8_t* ptrs[ROWS_PER_T];
 #pragma unroll
-            for (int rb = 0; rb < 16; rb += 2 * WG_PER_CTA) {
-                int r = rb + load_r_sub;
-                int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
-                uint4* dst4 = reinterpret_cast<uint4*>(sm.s_kv[buf][r]);
-                if (kv_i >= 0) {
-                    if constexpr (QKV) {
-                        if constexpr (DUAL_KV) {
-                            if (kv_i < window_size) {
-                                dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
-                                    win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
-                            } else {
-                                int c = kv_i - window_size;
-                                int s_slot = seq_slots[m_idx];
-                                size_t pidx = (comp_page_table != nullptr)
-                                    ? ((static_cast<size_t>(__ldg(comp_page_table + static_cast<size_t>(s_slot) * comp_max_pages + (c >> DS_KV_PAGE_SHIFT))) << DS_KV_PAGE_SHIFT) + (c & DS_KV_PAGE_MASK))
-                                    : (static_cast<size_t>(s_slot) * max_comp_len + c);
-                                dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(
-                                    comp_u8 + pidx * DS_COMP_KV_BYTES, load_c4);
+                        for (int k = 0; k < ROWS_PER_T; ++k) {
+                            int r = k * (2 * WG_PER_CTA) + load_r_sub;
+                            int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
+                            ptrs[k] = (kv_i >= 0)
+                                ? ds_attn_comp_row_u8(comp_u8, comp_pt_row, comp_u8_seq, kv_i - window_size)
+                                : nullptr;
+                        }
+                        uint32_t p4[ROWS_PER_T];
+                        uint8_t sf[ROWS_PER_T];
+#pragma unroll
+                        for (int k = 0; k < ROWS_PER_T; ++k) {
+                            if (ptrs[k] != nullptr) {
+                                p4[k] = __ldg(reinterpret_cast<const uint32_t*>(ptrs[k] + load_c4 * 4));
+                                sf[k] = __ldg(ptrs[k] + 256 + (load_c4 >> 1));
                             }
-                        } else {
-                            dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
-                                kv_u8 + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
+                        }
+#pragma unroll
+                        for (int k = 0; k < ROWS_PER_T; ++k) {
+                            int r = k * (2 * WG_PER_CTA) + load_r_sub;
+                            uint4* dst4 = reinterpret_cast<uint4*>(sm.s_kv[buf][r]);
+                            dst4[load_c4] = (ptrs[k] != nullptr)
+                                ? mla_dequant_comp_fp4_bf16x8(p4[k], sf[k])
+                                : zero4;
+                        }
+                    } else if (comp_mask == 0u) {
+                        const uint8_t* ptrs[ROWS_PER_T];
+#pragma unroll
+                        for (int k = 0; k < ROWS_PER_T; ++k) {
+                            int r = k * (2 * WG_PER_CTA) + load_r_sub;
+                            int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
+                            ptrs[k] = (kv_i >= 0)
+                                ? (win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES)
+                                : nullptr;
+                        }
+                        uint2 p8[ROWS_PER_T];
+                        uint8_t sf[ROWS_PER_T];
+#pragma unroll
+                        for (int k = 0; k < ROWS_PER_T; ++k) {
+                            if (ptrs[k] != nullptr) {
+                                p8[k] = __ldg(reinterpret_cast<const uint2*>(ptrs[k] + load_c4 * 8));
+                                sf[k] = __ldg(ptrs[k] + 512 + (load_c4 >> 2));
+                            }
+                        }
+#pragma unroll
+                        for (int k = 0; k < ROWS_PER_T; ++k) {
+                            int r = k * (2 * WG_PER_CTA) + load_r_sub;
+                            uint4* dst4 = reinterpret_cast<uint4*>(sm.s_kv[buf][r]);
+                            dst4[load_c4] = (ptrs[k] != nullptr)
+                                ? mla_dequant_win_mxfp8_bf16x8(p8[k], sf[k])
+                                : zero4;
                         }
                     } else {
+#pragma unroll
+                        for (int rb = 0; rb < 16; rb += 2 * WG_PER_CTA) {
+                            int r = rb + load_r_sub;
+                            int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
+                            uint4* dst4 = reinterpret_cast<uint4*>(sm.s_kv[buf][r]);
+                            if (kv_i >= 0) {
+                                if (kv_i < window_size) {
+                                    dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
+                                        win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
+                                } else {
+                                    dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(
+                                        ds_attn_comp_row_u8(comp_u8, comp_pt_row, comp_u8_seq, kv_i - window_size), load_c4);
+                                }
+                            } else {
+                                dst4[load_c4] = zero4;
+                            }
+                        }
+                    }
+                } else {
+                    const uint8_t* ptrs[ROWS_PER_T];
+#pragma unroll
+                    for (int k = 0; k < ROWS_PER_T; ++k) {
+                        int r = k * (2 * WG_PER_CTA) + load_r_sub;
+                        int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
+                        ptrs[k] = (kv_i >= 0)
+                            ? (kv_u8 + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES)
+                            : nullptr;
+                    }
+                    uint2 p8[ROWS_PER_T];
+                    uint8_t sf[ROWS_PER_T];
+#pragma unroll
+                    for (int k = 0; k < ROWS_PER_T; ++k) {
+                        if (ptrs[k] != nullptr) {
+                            p8[k] = __ldg(reinterpret_cast<const uint2*>(ptrs[k] + load_c4 * 8));
+                            sf[k] = __ldg(ptrs[k] + 512 + (load_c4 >> 2));
+                        }
+                    }
+#pragma unroll
+                    for (int k = 0; k < ROWS_PER_T; ++k) {
+                        int r = k * (2 * WG_PER_CTA) + load_r_sub;
+                        uint4* dst4 = reinterpret_cast<uint4*>(sm.s_kv[buf][r]);
+                        dst4[load_c4] = (ptrs[k] != nullptr)
+                            ? mla_dequant_win_mxfp8_bf16x8(p8[k], sf[k])
+                            : zero4;
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int rb = 0; rb < 16; rb += 2 * WG_PER_CTA) {
+                    int r = rb + load_r_sub;
+                    int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
+                    uint4* dst4 = reinterpret_cast<uint4*>(sm.s_kv[buf][r]);
+                    if (kv_i >= 0) {
                         const uint16_t* kv_ptr;
                         if constexpr (DUAL_KV) {
                             kv_ptr = (kv_i < window_size)
@@ -2896,9 +3309,9 @@ sparse_mla_tc_fused_kernel(
                             kv_ptr = kv_bf16 + static_cast<size_t>(kv_i) * 512;
                         }
                         mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
+                    } else {
+                        dst4[load_c4] = zero4;
                     }
-                } else {
-                    dst4[load_c4] = zero4;
                 }
             }
         }
@@ -3184,6 +3597,79 @@ static inline bool mla_use_cascade() {
     return cached != 0;
 }
 
+// Wave 45A: Tri-state GroupQ-SplitKV gate (`SAGE_MLA_GROUPQ_SPLITKV`):
+//   0 => force OFF everywhere
+//   1 => force ON everywhere
+//  -1 => AUTO (default when unset):
+//        - OFF for `n_heads == 64` (Wide-DP4 `c16`/`c32`/`ctx32k` -> uses 64h single-Q SplitKV
+//          with exact 1-wave SM-fit splits, avoiding 3.5-7.0 GB/step `g_mla_split_o` blowup)
+//        - OFF for `n_heads < 64` when `sub_m <= 8 && max_comp_len <= 512` (Narrow-TP4 `c1`
+//          short context -> uses 16h SplitKV with fast empty-split exit & zero sched overhead)
+//        - ON  for `n_heads < 64` when `sub_m > 8 || max_comp_len > 512` (Narrow-TP4 `c8` and
+//          long contexts `ctx2k..ctx128k` where 4-Q KV dedup wins)
+static inline int mla_groupq_splitkv_mode() {
+    static int cached = -2;
+    if (cached == -2) {
+        const char* env = getenv("SAGE_MLA_GROUPQ_SPLITKV");
+        if (env && env[0] == '0') cached = 0;
+        else if (env && env[0] == '1') cached = 1;
+        else cached = -1;
+    }
+    return cached;
+}
+
+static inline bool mla_use_groupq_splitkv(int sub_m, int n_heads, int max_comp_len) {
+    (void)max_comp_len;
+    const int mode = mla_groupq_splitkv_mode();
+    if (mode >= 0) return mode != 0;
+    // Wave 47D: Proven by NARROW_TP_PHASE_PROFILE A/B on 4x RTX PRO 6000:
+    // - `sub_m <= 16` (`c1`, `ctx128k`, `ctx32k` b=16): `16h SplitKV` beats `GroupQ-16h` by
+    //   0.42–0.89 ms (zero `build_det_sched` + 10x higher SM occupancy + 100% L2 KV sharing).
+    // - `sub_m > 16` (`c8` b=48/64, `ctx32k` b=48/64): `GroupQ-16h` wins by 0.70–0.81 ms.
+    return (n_heads < 64) && (sub_m > 16);
+}
+
+static inline bool mla_decode_causal_win_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("SAGE_MLA_DECODE_CAUSAL_WIN");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+static inline int mla_16h_max_sp_override() {
+    static int cached = -2;
+    if (cached == -2) {
+        cached = -1;
+        if (const char* env = getenv("SAGE_MLA_16H_MAX_SP")) {
+            int v = atoi(env);
+            if (v >= 1 && v <= 40) cached = v;
+        }
+    }
+    return cached;
+}
+
+// Wave 46B: Zero-sched contiguous fast path inside GroupQ schedule builders (default ON; opt-out `=0`).
+static inline bool mla_groupq_fast_contig() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("SAGE_MLA_GROUPQ_FAST_CONTIG");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+// Wave 46B: Opt-in pre-built per-q_group schedule kernel for long-context GroupQ Split-KV (default OFF; `=1` to test).
+static inline bool mla_groupq_presched_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("SAGE_MLA_GROUPQ_PRESCHED");
+        cached = (env && env[0] == '1') ? 1 : 0;
+    }
+    return cached != 0;
+}
+
 static inline bool mla_use_fp8() {
     static int cached = -1;
     if (cached < 0) {
@@ -3192,8 +3678,6 @@ static inline bool mla_use_fp8() {
     }
     return cached != 0;
 }
-
-static constexpr int MLA_CASCADE_MAX_SCHED = 2560; // 4 * 640 max entries -> guaranteed overflow-free!
 
 struct alignas(16) MlaGroupQCascadeSmem {
     union {
@@ -3689,6 +4173,2712 @@ sparse_mla_tc_groupq_cascade_kernel(
 }
 
 // =============================================================================
+// Wave 43B-3: Q-Grouped Split-KV Sparse MLA (`SAGE_MLA_GROUPQ_SPLITKV`, default ON; opt-out `=0`)
+//   Combines exact multi-query union-KV deduplication (up to 4x fewer scattered paged GDDR7 reads
+//   & FP4 dequants across DSpark verify bursts & shared-prefix decode batches) WITH Split-KV
+//   parallelism across all 188 SMs, feeding the existing `sparse_mla_tc_splitkv_merge_kernel`:
+//   - 100% deterministic Phase-1 schedule builder (zero atomicAdd ordering nondeterminism across
+//     splits, zero serial 640-iter loop, handles same-slot, partial same-slot, shared physical
+//     prefix pages, and arbitrary unsorted fallback).
+//   - `sparse_mla_tc_groupq_splitkv_64h_stage1_kernel` (`n_heads == 64`): caches up to 3 BF16 KV
+//     tiles (~49 KiB) in SMEM ONCE for ALL 64 heads x QG queries (`<= 4`), cutting both GDDR7
+//     fetches and FP4 dequants by up to 4x vs single-Q `sparse_mla_tc_splitkv_64h_stage1_kernel`.
+//   - `sparse_mla_tc_groupq_splitkv_16h_stage1_kernel` (`n_heads == 16 || n_heads == 32`): runs
+//     all QG (`<= 4`) queries in parallel across 4 WGs x 16 heads with Split-KV.
+// =============================================================================
+__device__ __forceinline__ uint32_t mla_pack_sched_entry(int32_t kv, int owner_q, uint8_t qmask) {
+    return (static_cast<uint32_t>(kv) & 0x03FFFFFFu)
+         | (static_cast<uint32_t>(owner_q & 3) << 26)
+         | (static_cast<uint32_t>(qmask & 0xFu) << 28);
+}
+
+__device__ __forceinline__ int32_t mla_unpack_sched_kv(uint32_t p) {
+    return static_cast<int32_t>(p & 0x03FFFFFFu);
+}
+
+__device__ __forceinline__ int mla_unpack_sched_owner(uint32_t p) {
+    return static_cast<int>((p >> 26) & 3u);
+}
+
+__device__ __forceinline__ uint8_t mla_unpack_sched_qmask(uint32_t p) {
+    return static_cast<uint8_t>(p >> 28);
+}
+
+struct MlaGroupQDetBuild {
+    int32_t  s_tmp[4][640];         // 10,240 B (coalesced raw topk_idxs)
+    int32_t  s_c[4][512];           //  8,192 B (sorted compressed topk_idxs)
+    uint8_t  s_c_qmask[4][512];     //  2,048 B (deterministic dedup qmask)
+    uint32_t s_win_mask_u32[4][64]; //  1,024 B (4 canonical slots x 256-slot window bitmap)
+    int      s_c_len[4];
+    int      s_warp_cnt[4][4];
+    int      s_c_warp_cnt[4][4];    // Wave 46B: Step 1 contiguity stats (disjoint from s_warp_cnt!)
+    int      s_c_warp_min_t[4][4];
+    int      s_c_warp_max_t[4][4];
+    int      s_c_warp_min_b[4][4];
+    int      s_c_warp_max_b[4][4];
+    int      s_scan_warp[16];
+    int      s_sorted;
+    int      s_win_dup_in_row;
+};                                  // ~22.0 KiB
+
+struct alignas(16) MlaGroupQSplitKv64hSmem {
+    union {
+        alignas(16) uint32_t s_kv[3][16][260];          // 49,920 B (3 cached BF16 KV tiles)
+        MlaGroupQDetBuild build;                        // ~22,000 B
+    };
+    alignas(16) float2 s_scores[4][4][16][8];           // 16,384 B
+    uint32_t s_p[4][16][8];                             //  2,048 B
+    uint8_t  s_tile_qmask[3][16];                       //     48 B
+    uint32_t s_tile_or_mask[3];                         //     12 B
+    uint32_t s_split_or_mask;
+    float    s_max[4][16];
+    float    s_sum[4][16];
+    float    s_scale_prev[4][16];
+    int32_t  s_q_slot[4];
+    int32_t  s_q_pos[4];
+    int      s_canon_q[4];
+    int      s_same_slot;
+    int      s_n_sched;
+    // Trailing schedule buffer: omitted from dynamic SMEM when `presched != nullptr`!
+    alignas(16) uint32_t s_sched_packed[MLA_CASCADE_MAX_SCHED]; // 10,240 B
+};                                                      // ~79.7 KiB (fits SM120 99 KiB opt-in)
+
+struct alignas(16) MlaGroupQSplitKv16hSmem {
+    union {
+        struct {
+            alignas(16) uint32_t s_kv[16][260];         // 16,640 B (1 BF16 KV tile)
+            alignas(16) float2 s_scores[4][4][16][8];   // 16,384 B
+            uint32_t s_p[4][16][8];                     //  2,048 B
+        } work;                                         // 35,072 B (strictly disjoint from `build`!)
+        MlaGroupQDetBuild build;                        // ~22,000 B
+    };
+    uint8_t  s_tile_qmask[16];
+    uint32_t s_tile_or_mask;
+    float    s_max[4][16];
+    float    s_sum[4][16];
+    float    s_scale_prev[4][16];
+    int32_t  s_q_slot[4];
+    int32_t  s_q_pos[4];
+    int      s_canon_q[4];
+    int      s_same_slot;
+    int      s_n_sched;
+    // Trailing schedule buffer: omitted from dynamic SMEM when `presched != nullptr`!
+    alignas(16) uint32_t s_sched_packed[MLA_CASCADE_MAX_SCHED]; // 10,240 B
+};                                                      // ~46.2 KiB (<= 48 KiB -> 0 carveout!)
+
+struct alignas(16) MlaGroupQPreSchedSmem {
+    MlaGroupQDetBuild build;                            // ~22,000 B
+    alignas(16) uint32_t s_sched_packed[MLA_CASCADE_MAX_SCHED]; // 10,240 B
+    int32_t s_q_slot[4];
+    int32_t s_q_pos[4];
+    int     s_canon_q[4];
+    int     s_same_slot;
+    int     s_n_sched;
+};                                                      // ~32.3 KiB (<= 48 KiB -> 2 CTAs/SM!)
+
+__device__ __forceinline__ int mla_count_nz_bytes_u32(uint32_t w) {
+    return ((w & 0x000000FFu) != 0u)
+         + ((w & 0x0000FF00u) != 0u)
+         + ((w & 0x00FF0000u) != 0u)
+         + ((w & 0xFF000000u) != 0u);
+}
+
+__device__ __forceinline__ void mla_groupq_build_det_sched(
+    MlaGroupQDetBuild& b,
+    uint32_t* s_sched_packed,
+    int32_t* s_q_slot,
+    int32_t* s_q_pos,
+    int* s_canon_q,
+    int& s_same_slot,
+    int& s_n_sched,
+    const int32_t* __restrict__ seq_slots,
+    const int32_t* __restrict__ pos_ids,
+    const int32_t* __restrict__ topk_idxs,
+    const void* __restrict__ comp_kv_base_raw,
+    const int32_t* __restrict__ comp_page_table,
+    int comp_max_pages,
+    int q_base,
+    int q_count,
+    int window_size,
+    int topk,
+    bool fast_contig = true) {
+    const int tid = threadIdx.x;
+    const int wg = tid >> 7;
+    const int w_in_g = (tid >> 5) & 3;
+    const int lid = tid & 127;
+    const int lane = tid & 31;
+    const bool q_active = (wg < q_count);
+
+    // Wave 46B: Single-barrier init (merges seq_slot load + canonicalization into tid == 0!).
+    if (tid < 256) {
+        b.s_win_mask_u32[tid >> 6][tid & 63] = 0u;
+    }
+    if (tid < 4) {
+        s_q_pos[tid] = (tid < q_count) ? __ldg(pos_ids + q_base + tid) : 0;
+    }
+    if (tid == 0) {
+        s_n_sched = 0;
+        b.s_sorted = 1;
+        b.s_win_dup_in_row = 0;
+        int same = 1;
+        int s0 = __ldg(seq_slots + q_base);
+        for (int q = 0; q < q_count; ++q) {
+            int sq = (q == 0) ? s0 : __ldg(seq_slots + q_base + q);
+            s_q_slot[q] = sq;
+            if (sq != s0) same = 0;
+            int cg = q;
+            for (int p = 0; p < q; ++p) {
+                if (s_q_slot[p] == sq) {
+                    cg = p;
+                    break;
+                }
+            }
+            s_canon_q[q] = cg;
+            b.s_c_len[q] = 0;
+        }
+        for (int q = q_count; q < 4; ++q) {
+            s_q_slot[q] = 0;
+            s_canon_q[q] = q;
+            b.s_c_len[q] = 0;
+        }
+        s_same_slot = same;
+    }
+    __syncthreads();
+
+    // 1. Coalesced parallel read of topk_idxs + per-canonical-slot window bitmap + compressed presence & contiguity stats.
+    int my_has_comp = 0;
+    int my_comp_cnt = 0;
+    int my_min_t = topk;
+    int my_max_t = -1;
+    int my_min_b = 0x3FFFFFFF;
+    int my_max_b = -0x3FFFFFFF;
+    if (q_active) {
+        const int32_t* my_row = topk_idxs + static_cast<size_t>(q_base + wg) * topk;
+        const int my_cg = s_canon_q[wg];
+        const uint32_t my_qbit = 1u << wg;
+        for (int t = lid; t < topk; t += 128) {
+            int32_t kv = __ldg(my_row + t);
+            b.s_tmp[wg][t] = kv;
+            if (kv >= 0) {
+                if (kv < window_size) {
+                    uint32_t add_bit = my_qbit << ((kv & 3) * 8);
+                    uint32_t old = atomicOr(&b.s_win_mask_u32[my_cg][kv >> 2], add_bit);
+                    if ((old & add_bit) != 0u) {
+                        atomicExch(&b.s_win_dup_in_row, 1);
+                    }
+                } else {
+                    my_has_comp = 1;
+                    if (fast_contig) {
+                        ++my_comp_cnt;
+                        if (t < my_min_t) my_min_t = t;
+                        if (t > my_max_t) my_max_t = t;
+                        int c_rel = kv - window_size;
+                        int base = (c_rel <= t) ? (t - c_rel) : -1;
+                        if (base < my_min_b) my_min_b = base;
+                        if (base > my_max_b) my_max_b = base;
+                    }
+                }
+            }
+        }
+    }
+    if (fast_contig) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            my_comp_cnt += __shfl_xor_sync(0xFFFFFFFFu, my_comp_cnt, off);
+            my_min_t = min(my_min_t, __shfl_xor_sync(0xFFFFFFFFu, my_min_t, off));
+            my_max_t = max(my_max_t, __shfl_xor_sync(0xFFFFFFFFu, my_max_t, off));
+            my_min_b = min(my_min_b, __shfl_xor_sync(0xFFFFFFFFu, my_min_b, off));
+            my_max_b = max(my_max_b, __shfl_xor_sync(0xFFFFFFFFu, my_max_b, off));
+        }
+        if (lane == 0) {
+            b.s_c_warp_cnt[wg][w_in_g] = my_comp_cnt;
+            b.s_c_warp_min_t[wg][w_in_g] = my_min_t;
+            b.s_c_warp_max_t[wg][w_in_g] = my_max_t;
+            b.s_c_warp_min_b[wg][w_in_g] = my_min_b;
+            b.s_c_warp_max_b[wg][w_in_g] = my_max_b;
+        }
+    }
+    // Wave 43C-2: CTA-wide compressed-entry detection skips Step 2, sort-check, and Step 4 completely
+    // on short contexts where `comp_len == 0`.
+    const bool has_comp = (comp_kv_base_raw != nullptr) && (__syncthreads_or(my_has_comp) != 0);
+
+    // Wave 46B: O(1) CTA-uniform verification of exact contiguous compressed prefix [window_size .. window_size + c_len[q]).
+    // When true (100% of short-context decode & YOCO L20..39 up to pos<2048), skips ALL of Step 2 compaction,
+    // sortedness check, Step 4 binary-search dedup, and Step 4 scan512 with 100% bit-exact schedule order!
+    bool fast_contig_comp = false;
+    int fast_c_len[4] = {0, 0, 0, 0};
+    int fast_cg_len[4] = {0, 0, 0, 0};
+    int fast_cg_off[4] = {0, 0, 0, 0};
+    int fast_tot_c = 0;
+    if (fast_contig && has_comp) {
+        bool all_ok = true;
+        if (s_same_slot == 0) {
+            for (int q = 1; q < q_count; ++q) {
+                if (s_canon_q[q] < q && s_q_slot[q] != s_q_slot[q - 1]) {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if (all_ok) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if (q < q_count) {
+                    int cnt = 0;
+                    int mn_t = topk;
+                    int mx_t = -1;
+                    int mn_b = 0x3FFFFFFF;
+                    int mx_b = -0x3FFFFFFF;
+#pragma unroll
+                    for (int ww = 0; ww < 4; ++ww) {
+                        cnt += b.s_c_warp_cnt[q][ww];
+                        mn_t = min(mn_t, b.s_c_warp_min_t[q][ww]);
+                        mx_t = max(mx_t, b.s_c_warp_max_t[q][ww]);
+                        mn_b = min(mn_b, b.s_c_warp_min_b[q][ww]);
+                        mx_b = max(mx_b, b.s_c_warp_max_b[q][ww]);
+                    }
+                    if (cnt > 512 || (cnt > 0 && (mn_b != mx_b || mn_b != mn_t || (mx_t - mn_t + 1) != cnt))) {
+                        all_ok = false;
+                    }
+                    fast_c_len[q] = cnt;
+                    int cg = s_canon_q[q];
+                    if (cnt > fast_cg_len[cg]) fast_cg_len[cg] = cnt;
+                }
+            }
+        }
+        if (all_ok && s_same_slot == 0 && comp_page_table != nullptr && comp_max_pages > 0) {
+            for (int p = 0; p < q_count && all_ok; ++p) {
+                if (s_canon_q[p] != p || fast_cg_len[p] == 0) continue;
+                for (int r = p + 1; r < q_count && all_ok; ++r) {
+                    if (s_canon_q[r] != r || fast_cg_len[r] == 0) continue;
+                    int n_pg = (min(fast_cg_len[p], fast_cg_len[r]) + DS_KV_PAGE_MASK) >> DS_KV_PAGE_SHIFT;
+                    if (n_pg > comp_max_pages) {
+                        all_ok = false;
+                        break;
+                    }
+                    int sp_slot = s_q_slot[p];
+                    int sr_slot = s_q_slot[r];
+                    for (int pg = 0; pg < n_pg; ++pg) {
+                        int pp = __ldg(comp_page_table + static_cast<size_t>(sp_slot) * comp_max_pages + pg);
+                        int rp = __ldg(comp_page_table + static_cast<size_t>(sr_slot) * comp_max_pages + pg);
+                        if (pp >= 0 && pp == rp) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (all_ok) {
+            int off = 0;
+#pragma unroll
+            for (int cg = 0; cg < 4; ++cg) {
+                fast_cg_off[cg] = off;
+                if (cg < q_count && s_canon_q[cg] == cg) {
+                    off += fast_cg_len[cg];
+                }
+            }
+            fast_tot_c = off;
+            fast_contig_comp = true;
+        }
+    }
+
+    // 2. Parallel per-WG compaction of compressed entries (>= window_size) in exact original order.
+    int32_t my_cv[5];
+    int my_ccnt = 0;
+    if (has_comp && !fast_contig_comp) {
+        if (q_active) {
+            int tb = lid * 5;
+#pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                int t = tb + j;
+                if (t < topk) {
+                    int32_t kv = b.s_tmp[wg][t];
+                    if (kv >= window_size) {
+                        my_cv[my_ccnt++] = kv;
+                    }
+                }
+            }
+        }
+        int w_inc = my_ccnt;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            int n = __shfl_up_sync(0xFFFFFFFFu, w_inc, off);
+            if (lane >= off) w_inc += n;
+        }
+        if (lane == 31) b.s_warp_cnt[wg][w_in_g] = w_inc;
+        __syncthreads();
+
+        if (q_active) {
+            int wg_pre = 0;
+#pragma unroll
+            for (int ww = 0; ww < 4; ++ww) {
+                if (ww < w_in_g) wg_pre += b.s_warp_cnt[wg][ww];
+            }
+            int my_out = wg_pre + (w_inc - my_ccnt);
+            for (int j = 0; j < my_ccnt; ++j) {
+                if (my_out + j < 512) b.s_c[wg][my_out + j] = my_cv[j];
+            }
+            if (lid == 127) {
+                int total_c = wg_pre + w_inc;
+                b.s_c_len[wg] = min(total_c, 512);
+                if (total_c > 512) atomicExch(&b.s_sorted, 0);
+            }
+        }
+        __syncthreads();
+
+        if (q_active) {
+            int clen = b.s_c_len[wg];
+            for (int i = lid; i + 1 < clen; i += 128) {
+                if (b.s_c[wg][i + 1] <= b.s_c[wg][i]) {
+                    atomicExch(&b.s_sorted, 0);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Helper: deterministic 512-thread exclusive scan across all 16 warps (uniform across all threads!).
+    auto scan512 = [&](int val, int& out_total) -> int {
+        int inc = val;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            int n = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+            if (lane >= off) inc += n;
+        }
+        if (lane == 31) b.s_scan_warp[tid >> 5] = inc;
+        __syncthreads();
+        int exc_w = 0;
+        int tot = 0;
+        int my_w = tid >> 5;
+#pragma unroll
+        for (int ww = 0; ww < 16; ++ww) {
+            int wv = b.s_scan_warp[ww];
+            if (ww < my_w) exc_w += wv;
+            tot += wv;
+        }
+        __syncthreads();
+        out_total = tot;
+        return exc_w + (inc - val);
+    };
+
+    // 3. Emit deduplicated window entries in deterministic ascending (canon_slot, kv) order.
+    int n_out = 0;
+    if (fast_contig && s_same_slot != 0 && b.s_win_dup_in_row == 0 && window_size <= 256) {
+        // Wave 46B: Zero-barrier single-warp window emission for same-slot groups!
+        // Warp 0 scans all 64 u32 words (256 slots) & writes s_sched_packed[0..n_out);
+        // warps 1..15 compute exact `n_out` via 5-step warp reduction with ZERO __syncthreads()!
+        if (tid < 32) {
+            uint32_t w0 = b.s_win_mask_u32[0][lane * 2];
+            uint32_t w1 = b.s_win_mask_u32[0][lane * 2 + 1];
+            int my_cnt = mla_count_nz_bytes_u32(w0) + mla_count_nz_bytes_u32(w1);
+            int w_inc = my_cnt;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                int n = __shfl_up_sync(0xFFFFFFFFu, w_inc, off);
+                if (lane >= off) w_inc += n;
+            }
+            n_out = __shfl_sync(0xFFFFFFFFu, w_inc, 31);
+            int pos_out = w_inc - my_cnt;
+            int base_slot = lane * 8;
+            if (w0 != 0u) {
+#pragma unroll
+                for (int bi = 0; bi < 4; ++bi) {
+                    uint8_t qm = static_cast<uint8_t>((w0 >> (bi * 8)) & 0xFu);
+                    if (qm != 0u) {
+                        if (pos_out < MLA_CASCADE_MAX_SCHED) {
+                            s_sched_packed[pos_out] = mla_pack_sched_entry(base_slot + bi, 0, qm);
+                        }
+                        ++pos_out;
+                    }
+                }
+            }
+            if (w1 != 0u) {
+#pragma unroll
+                for (int bi = 0; bi < 4; ++bi) {
+                    uint8_t qm = static_cast<uint8_t>((w1 >> (bi * 8)) & 0xFu);
+                    if (qm != 0u) {
+                        if (pos_out < MLA_CASCADE_MAX_SCHED) {
+                            s_sched_packed[pos_out] = mla_pack_sched_entry(base_slot + 4 + bi, 0, qm);
+                        }
+                        ++pos_out;
+                    }
+                }
+            }
+        } else {
+            uint32_t w0 = b.s_win_mask_u32[0][lane];
+            uint32_t w1 = b.s_win_mask_u32[0][lane + 32];
+            int my_cnt = mla_count_nz_bytes_u32(w0) + mla_count_nz_bytes_u32(w1);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                my_cnt += __shfl_xor_sync(0xFFFFFFFFu, my_cnt, off);
+            }
+            n_out = my_cnt;
+        }
+    } else if (b.s_win_dup_in_row == 0 && window_size <= 256) {
+        // Wave 43C-2: Single-pass 512-thread parallel window emission across all 4 canonical slots!
+        // Thread (wg, lid) owns cg = wg and slots (2*lid, 2*lid+1) -> 1 scan512 instead of up to 4
+        // (saves up to 6 __syncthreads() per CTA with 100% bit-exact ascending (cg, kv) order!).
+        uint8_t qm0 = 0u;
+        uint8_t qm1 = 0u;
+        const int s0 = lid * 2;
+        const int s1 = s0 + 1;
+        if (q_active && s_canon_q[wg] == wg) {
+            if (s0 < window_size) {
+                uint32_t word = b.s_win_mask_u32[wg][s0 >> 2];
+                qm0 = static_cast<uint8_t>((word >> ((s0 & 3) * 8)) & 0xFu);
+            }
+            if (s1 < window_size) {
+                uint32_t word = b.s_win_mask_u32[wg][s1 >> 2];
+                qm1 = static_cast<uint8_t>((word >> ((s1 & 3) * 8)) & 0xFu);
+            }
+        }
+        int my_wout = (qm0 != 0u ? 1 : 0) + (qm1 != 0u ? 1 : 0);
+        int add_tot = 0;
+        int exc = scan512(my_wout, add_tot);
+        if (my_wout > 0) {
+            int pos_out = n_out + exc;
+            if (qm0 != 0u) {
+                if (pos_out < MLA_CASCADE_MAX_SCHED) {
+                    s_sched_packed[pos_out] = mla_pack_sched_entry(s0, wg, qm0);
+                }
+                ++pos_out;
+            }
+            if (qm1 != 0u) {
+                if (pos_out < MLA_CASCADE_MAX_SCHED) {
+                    s_sched_packed[pos_out] = mla_pack_sched_entry(s1, wg, qm1);
+                }
+            }
+        }
+        n_out += add_tot;
+    } else if (b.s_win_dup_in_row == 0) {
+        for (int cg = 0; cg < q_count; ++cg) {
+            if (s_canon_q[cg] != cg) continue;
+            uint8_t qm = 0u;
+            if (tid < window_size) {
+                uint32_t word = b.s_win_mask_u32[cg][tid >> 2];
+                qm = static_cast<uint8_t>((word >> ((tid & 3) * 8)) & 0xFu);
+            }
+            int add_tot = 0;
+            int exc = scan512((qm != 0u) ? 1 : 0, add_tot);
+            if (qm != 0u) {
+                int pos_out = n_out + exc;
+                if (pos_out < MLA_CASCADE_MAX_SCHED) {
+                    s_sched_packed[pos_out] = mla_pack_sched_entry(tid, cg, qm);
+                }
+            }
+            n_out += add_tot;
+        }
+    } else {
+        int32_t my_wv[5];
+        int my_wcnt = 0;
+        if (q_active) {
+            int tb = lid * 5;
+#pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                int t = tb + j;
+                if (t < topk) {
+                    int32_t kv = b.s_tmp[wg][t];
+                    if (kv >= 0 && kv < window_size) my_wv[my_wcnt++] = kv;
+                }
+            }
+        }
+        int add_tot = 0;
+        int exc = scan512(my_wcnt, add_tot);
+        if (q_active) {
+            uint8_t qm = static_cast<uint8_t>(1u << wg);
+            for (int j = 0; j < my_wcnt; ++j) {
+                int pos_out = n_out + exc + j;
+                if (pos_out < MLA_CASCADE_MAX_SCHED) {
+                    s_sched_packed[pos_out] = mla_pack_sched_entry(my_wv[j], wg, qm);
+                }
+            }
+        }
+        n_out += add_tot;
+    }
+
+    // 4. Emit deduplicated compressed entries in deterministic (wg, i) order.
+    if (has_comp) {
+        if (fast_contig_comp) {
+            // Wave 46B: Zero-barrier O(1)/entry direct contiguous compressed emission!
+            if (s_same_slot != 0) {
+                const int max_c = fast_cg_len[0];
+                for (int c = tid; c < max_c; c += 512) {
+                    uint8_t qm = static_cast<uint8_t>(
+                        ((c < fast_c_len[0]) ? 1u : 0u)
+                        | ((c < fast_c_len[1]) ? 2u : 0u)
+                        | ((c < fast_c_len[2]) ? 4u : 0u)
+                        | ((c < fast_c_len[3]) ? 8u : 0u));
+                    int pos_out = n_out + c;
+                    if (pos_out < MLA_CASCADE_MAX_SCHED) {
+                        s_sched_packed[pos_out] = mla_pack_sched_entry(window_size + c, 0, qm);
+                    }
+                }
+                n_out += max_c;
+            } else {
+                for (int idx = tid; idx < fast_tot_c; idx += 512) {
+                    int cg = 0;
+#pragma unroll
+                    for (int g = 3; g >= 0; --g) {
+                        if (g < q_count && s_canon_q[g] == g && fast_cg_len[g] > 0 && idx >= fast_cg_off[g]) {
+                            cg = g;
+                            break;
+                        }
+                    }
+                    int c = idx - fast_cg_off[cg];
+                    uint8_t qm = 0u;
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        if (q < q_count && s_canon_q[q] == cg && c < fast_c_len[q]) {
+                            qm |= static_cast<uint8_t>(1u << q);
+                        }
+                    }
+                    int pos_out = n_out + idx;
+                    if (pos_out < MLA_CASCADE_MAX_SCHED) {
+                        s_sched_packed[pos_out] = mla_pack_sched_entry(window_size + c, cg, qm);
+                    }
+                }
+                n_out += fast_tot_c;
+            }
+        } else if (b.s_sorted != 0 && q_count == 1) {
+            const int c0 = b.s_c_len[0];
+            for (int i = tid; i < c0; i += 512) {
+                int pos_out = n_out + i;
+                if (pos_out < MLA_CASCADE_MAX_SCHED) {
+                    s_sched_packed[pos_out] = mla_pack_sched_entry(b.s_c[0][i], 0, 1u);
+                }
+            }
+            n_out += c0;
+        } else if (b.s_sorted != 0) {
+            const bool same_slot = (s_same_slot != 0);
+            const bool has_pt = (comp_page_table != nullptr && comp_max_pages > 0);
+            if (q_active) {
+                const int my_clen = b.s_c_len[wg];
+                const int my_slot = s_q_slot[wg];
+                for (int i = lid; i < my_clen; i += 128) {
+                    int32_t kv = b.s_c[wg][i];
+                    int c = kv - window_size;
+                    int pg = c >> DS_KV_PAGE_SHIFT;
+                    int my_phys = (!same_slot && has_pt)
+                        ? __ldg(comp_page_table + static_cast<size_t>(my_slot) * comp_max_pages + pg)
+                        : 0;
+                    bool dup_earlier = false;
+                    for (int p = 0; p < wg; ++p) {
+                        bool share = (s_q_slot[p] == my_slot);
+                        if (!share && has_pt) {
+                            int p_phys = __ldg(comp_page_table + static_cast<size_t>(s_q_slot[p]) * comp_max_pages + pg);
+                            share = (p_phys >= 0 && p_phys == my_phys);
+                        }
+                        if (share && mla_bsearch_sorted_i32(b.s_c[p], b.s_c_len[p], kv)) {
+                            dup_earlier = true;
+                            break;
+                        }
+                    }
+                    uint8_t qm = 0u;
+                    if (!dup_earlier) {
+                        qm = static_cast<uint8_t>(1u << wg);
+                        for (int r = wg + 1; r < q_count; ++r) {
+                            bool share = (s_q_slot[r] == my_slot);
+                            if (!share && has_pt) {
+                                int r_phys = __ldg(comp_page_table + static_cast<size_t>(s_q_slot[r]) * comp_max_pages + pg);
+                                share = (r_phys >= 0 && r_phys == my_phys);
+                            }
+                            if (share && mla_bsearch_sorted_i32(b.s_c[r], b.s_c_len[r], kv)) {
+                                qm |= static_cast<uint8_t>(1u << r);
+                            }
+                        }
+                    }
+                    b.s_c_qmask[wg][i] = qm;
+                }
+            }
+            __syncthreads();
+
+            int my_keep = 0;
+            const int my_clen_q = q_active ? b.s_c_len[wg] : 0;
+            const int ib = lid * 4;
+            if (q_active) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (ib + j < my_clen_q && b.s_c_qmask[wg][ib + j] != 0u) ++my_keep;
+                }
+            }
+            int add_tot = 0;
+            int exc = scan512(my_keep, add_tot);
+            if (q_active && my_keep > 0) {
+                int pos_out = n_out + exc;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (ib + j < my_clen_q) {
+                        uint8_t qm = b.s_c_qmask[wg][ib + j];
+                        if (qm != 0u) {
+                            if (pos_out < MLA_CASCADE_MAX_SCHED) {
+                                s_sched_packed[pos_out] = mla_pack_sched_entry(b.s_c[wg][ib + j], wg, qm);
+                            }
+                            ++pos_out;
+                        }
+                    }
+                }
+            }
+            n_out += add_tot;
+        } else {
+            int add_tot = 0;
+            int exc = scan512(my_ccnt, add_tot);
+            if (q_active && my_ccnt > 0) {
+                uint8_t qm = static_cast<uint8_t>(1u << wg);
+                for (int j = 0; j < my_ccnt; ++j) {
+                    int pos_out = n_out + exc + j;
+                    if (pos_out < MLA_CASCADE_MAX_SCHED) {
+                        s_sched_packed[pos_out] = mla_pack_sched_entry(my_cv[j], wg, qm);
+                    }
+                }
+            }
+            n_out += add_tot;
+        }
+    }
+
+    if (tid == 0) {
+        s_n_sched = min(n_out, MLA_CASCADE_MAX_SCHED);
+    }
+    __syncthreads();
+}
+
+// Wave 46B: Pre-built per-q_group schedule kernel for long-context GroupQ Split-KV (`SAGE_MLA_GROUPQ_PRESCHED`).
+// Runs ONCE per q_group (e.g. 2 CTAs on ctx128k instead of 16 redundant split CTAs) into L2-resident workspace.
+__global__ void __launch_bounds__(512, 2)
+mla_groupq_presched_kernel(
+    const int32_t* __restrict__ seq_slots,
+    const int32_t* __restrict__ pos_ids,
+    const int32_t* __restrict__ topk_idxs,
+    const void* __restrict__ comp_kv_base_raw,
+    const int32_t* __restrict__ comp_page_table,
+    MlaGroupQPreSchedEntry* __restrict__ out_presched,
+    int m,
+    int window_size,
+    int topk,
+    int q_grp_size,
+    int comp_max_pages,
+    bool fast_contig) {
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    auto& sm = *reinterpret_cast<MlaGroupQPreSchedSmem*>(smem_raw);
+
+    const int qg_idx = static_cast<int>(blockIdx.x);
+    const int q_base = qg_idx * q_grp_size;
+    const int q_count = min(q_grp_size, m - q_base);
+    if (q_count <= 0) return;
+
+    ds_pdl_wait();
+
+    mla_groupq_build_det_sched(
+        sm.build, sm.s_sched_packed, sm.s_q_slot, sm.s_q_pos, sm.s_canon_q,
+        sm.s_same_slot, sm.s_n_sched,
+        seq_slots, pos_ids, topk_idxs, comp_kv_base_raw,
+        comp_page_table, comp_max_pages, q_base, q_count, window_size, topk,
+        fast_contig);
+
+    MlaGroupQPreSchedEntry* dst = out_presched + qg_idx;
+    const int tid = threadIdx.x;
+    const int n_sched = sm.s_n_sched;
+    const int n_u4 = (n_sched + 3) >> 2;
+    const uint4* src4 = reinterpret_cast<const uint4*>(sm.s_sched_packed);
+    uint4* dst4 = reinterpret_cast<uint4*>(dst->sched_packed);
+    for (int i = tid; i < n_u4; i += 512) {
+        dst4[i] = src4[i];
+    }
+    if (tid < 4) {
+        dst->q_slot[tid] = sm.s_q_slot[tid];
+        dst->q_pos[tid] = sm.s_q_pos[tid];
+    }
+    if (tid == 0) {
+        dst->n_sched = n_sched;
+    }
+    __syncthreads();
+    ds_pdl_trigger();
+}
+
+template <bool FUSED_ROPE, bool DUAL_KV, bool QKV = false>
+__global__ void __launch_bounds__(512, 1)
+sparse_mla_tc_groupq_splitkv_64h_stage1_kernel(
+    const uint16_t* __restrict__ q_bf16,
+    const void* __restrict__ kv_bf16_raw,
+    const void* __restrict__ comp_kv_base_raw,
+    const int32_t* __restrict__ seq_slots,
+    const int32_t* __restrict__ topk_idxs,
+    const float* __restrict__ cos_sin,
+    const int32_t* __restrict__ pos_ids,
+    float* __restrict__ split_o,
+    float2* __restrict__ split_ml,
+    int m,
+    int n_heads,
+    int rope_dim,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    int num_splits,
+    int q_grp_size,
+    float softmax_scale,
+    const int32_t* __restrict__ comp_page_table = nullptr,
+    int comp_max_pages = 0,
+    const MlaGroupQPreSchedEntry* __restrict__ presched = nullptr,
+    bool fast_contig = true) {
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    auto& sm = *reinterpret_cast<MlaGroupQSplitKv64hSmem*>(smem_raw);
+
+    const int sp = static_cast<int>(blockIdx.x);
+    const int qg_idx = static_cast<int>(blockIdx.y);
+    const int q_base = qg_idx * q_grp_size;
+    const int q_count = min(q_grp_size, m - q_base);
+    if (q_count <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int wg = tid >> 7;           // 0..3 -> 16 heads each (all 64 heads!)
+    const int w_in_g = (tid >> 5) & 3; // 0..3 -> D slice [w_in_g * 128 .. +127]
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tid4 = lane & 3;
+    const int h_base = wg * 16;
+    const int d_warp_base = w_in_g * 128;
+
+    ds_pdl_wait();
+
+    const uint32_t* presched_packed = nullptr;
+    if (presched != nullptr) {
+        const MlaGroupQPreSchedEntry* ps = presched + qg_idx;
+        presched_packed = ps->sched_packed;
+        if (tid < 4) {
+            sm.s_q_slot[tid] = __ldg(&ps->q_slot[tid]);
+            sm.s_q_pos[tid] = __ldg(&ps->q_pos[tid]);
+        }
+        if (tid == 0) {
+            sm.s_n_sched = __ldg(&ps->n_sched);
+        }
+        __syncthreads();
+    } else {
+        mla_groupq_build_det_sched(
+            sm.build, sm.s_sched_packed, sm.s_q_slot, sm.s_q_pos, sm.s_canon_q,
+            sm.s_same_slot, sm.s_n_sched,
+            seq_slots, pos_ids, topk_idxs, comp_kv_base_raw,
+            comp_page_table, comp_max_pages, q_base, q_count, window_size, topk,
+            fast_contig);
+    }
+    auto load_sched = [&](int si) -> uint32_t {
+        return (presched_packed != nullptr) ? __ldg(presched_packed + si) : sm.s_sched_packed[si];
+    };
+
+    const int n_sched = sm.s_n_sched;
+    const int n_tiles = (n_sched + 15) >> 4;
+    const int tile_begin = (sp * n_tiles) / num_splits;
+    const int tile_end = ((sp + 1) * n_tiles) / num_splits;
+    const int my_n_tiles = tile_end - tile_begin;
+
+    if (my_n_tiles <= 0) {
+        for (int qi = 0; qi < q_count; ++qi) {
+            if (tid < 64) {
+                size_t sp_slot = static_cast<size_t>(q_base + qi) * num_splits + sp;
+                split_ml[sp_slot * n_heads + tid] = make_float2(-1e30f, 0.0f);
+            }
+        }
+        __syncthreads();
+        ds_pdl_trigger();
+        return;
+    }
+
+    const uint16_t* kv_bf16 = reinterpret_cast<const uint16_t*>(kv_bf16_raw);
+    const uint16_t* comp_kv_base = reinterpret_cast<const uint16_t*>(comp_kv_base_raw);
+    const uint8_t* kv_u8 = reinterpret_cast<const uint8_t*>(kv_bf16_raw);
+    const uint8_t* comp_u8 = reinterpret_cast<const uint8_t*>(comp_kv_base_raw);
+    const int load_r_sub = tid >> 6; // 0..7
+    const int load_c4 = tid & 63;    // 0..63
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+
+    auto load_sched_tile = [&](int t_idx, int buf) {
+        const int t_start = t_idx << 4;
+        if (tid < 32) {
+            uint32_t qm = 0u;
+            if (tid < 16) {
+                int si = t_start + tid;
+                qm = (si < n_sched) ? static_cast<uint32_t>(mla_unpack_sched_qmask(load_sched(si))) : 0u;
+                sm.s_tile_qmask[buf][tid] = static_cast<uint8_t>(qm);
+            }
+            qm |= __shfl_xor_sync(0xFFFFFFFFu, qm, 8);
+            qm |= __shfl_xor_sync(0xFFFFFFFFu, qm, 4);
+            qm |= __shfl_xor_sync(0xFFFFFFFFu, qm, 2);
+            qm |= __shfl_xor_sync(0xFFFFFFFFu, qm, 1);
+            if (tid == 0) sm.s_tile_or_mask[buf] = qm;
+        }
+        if constexpr (QKV) {
+            int r0 = load_r_sub;
+            int r1 = 8 + load_r_sub;
+            int si0 = t_start + r0;
+            int si1 = t_start + r1;
+            uint4* dst4_0 = reinterpret_cast<uint4*>(sm.s_kv[buf][r0]);
+            uint4* dst4_1 = reinterpret_cast<uint4*>(sm.s_kv[buf][r1]);
+            if (si0 < n_sched && si1 < n_sched) {
+                uint32_t pk0 = load_sched(si0);
+                uint32_t pk1 = load_sched(si1);
+                int32_t kv0 = mla_unpack_sched_kv(pk0);
+                int32_t kv1 = mla_unpack_sched_kv(pk1);
+                int s0 = sm.s_q_slot[mla_unpack_sched_owner(pk0)];
+                int s1 = sm.s_q_slot[mla_unpack_sched_owner(pk1)];
+                if (kv0 >= window_size && kv1 >= window_size) {
+                    int c0 = kv0 - window_size;
+                    int c1 = kv1 - window_size;
+                    size_t pidx0 = (comp_page_table != nullptr)
+                        ? ((static_cast<size_t>(__ldg(comp_page_table + static_cast<size_t>(s0) * comp_max_pages + (c0 >> DS_KV_PAGE_SHIFT))) << DS_KV_PAGE_SHIFT) + (c0 & DS_KV_PAGE_MASK))
+                        : (static_cast<size_t>(s0) * max_comp_len + c0);
+                    size_t pidx1 = (comp_page_table != nullptr)
+                        ? ((static_cast<size_t>(__ldg(comp_page_table + static_cast<size_t>(s1) * comp_max_pages + (c1 >> DS_KV_PAGE_SHIFT))) << DS_KV_PAGE_SHIFT) + (c1 & DS_KV_PAGE_MASK))
+                        : (static_cast<size_t>(s1) * max_comp_len + c1);
+                    const uint8_t* p0 = comp_u8 + pidx0 * DS_COMP_KV_BYTES;
+                    const uint8_t* p1 = comp_u8 + pidx1 * DS_COMP_KV_BYTES;
+                    uint32_t d0 = __ldg(reinterpret_cast<const uint32_t*>(p0 + load_c4 * 4));
+                    uint8_t sf0 = __ldg(p0 + 256 + (load_c4 >> 1));
+                    uint32_t d1 = __ldg(reinterpret_cast<const uint32_t*>(p1 + load_c4 * 4));
+                    uint8_t sf1 = __ldg(p1 + 256 + (load_c4 >> 1));
+                    dst4_0[load_c4] = mla_dequant_comp_fp4_bf16x8(d0, sf0);
+                    dst4_1[load_c4] = mla_dequant_comp_fp4_bf16x8(d1, sf1);
+                } else if (kv0 < window_size && kv1 < window_size) {
+                    const uint8_t* p0 = kv_u8 + (static_cast<size_t>(s0) * window_size + kv0) * DS_WIN_KV_BYTES;
+                    const uint8_t* p1 = kv_u8 + (static_cast<size_t>(s1) * window_size + kv1) * DS_WIN_KV_BYTES;
+                    uint2 d0 = __ldg(reinterpret_cast<const uint2*>(p0 + load_c4 * 8));
+                    uint8_t sf0 = __ldg(p0 + 512 + (load_c4 >> 2));
+                    uint2 d1 = __ldg(reinterpret_cast<const uint2*>(p1 + load_c4 * 8));
+                    uint8_t sf1 = __ldg(p1 + 512 + (load_c4 >> 2));
+                    dst4_0[load_c4] = mla_dequant_win_mxfp8_bf16x8(d0, sf0);
+                    dst4_1[load_c4] = mla_dequant_win_mxfp8_bf16x8(d1, sf1);
+                } else {
+                    auto load_one_qkv = [&](int32_t kv_i, int s_slot, uint4* dst4) {
+                        if (kv_i < window_size) {
+                            const uint8_t* win_row = kv_u8 + (static_cast<size_t>(s_slot) * window_size + kv_i) * DS_WIN_KV_BYTES;
+                            dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(win_row, load_c4);
+                        } else {
+                            int c = kv_i - window_size;
+                            size_t pidx = (comp_page_table != nullptr)
+                                ? ((static_cast<size_t>(__ldg(comp_page_table + static_cast<size_t>(s_slot) * comp_max_pages + (c >> DS_KV_PAGE_SHIFT))) << DS_KV_PAGE_SHIFT) + (c & DS_KV_PAGE_MASK))
+                                : (static_cast<size_t>(s_slot) * max_comp_len + c);
+                            dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(comp_u8 + pidx * DS_COMP_KV_BYTES, load_c4);
+                        }
+                    };
+                    load_one_qkv(kv0, s0, dst4_0);
+                    load_one_qkv(kv1, s1, dst4_1);
+                }
+            } else {
+                auto load_si_qkv = [&](int si, uint4* dst4) {
+                    if (si < n_sched) {
+                        uint32_t pk = load_sched(si);
+                        int32_t kv_i = mla_unpack_sched_kv(pk);
+                        int s_slot = sm.s_q_slot[mla_unpack_sched_owner(pk)];
+                        if (kv_i < window_size) {
+                            const uint8_t* win_row = kv_u8 + (static_cast<size_t>(s_slot) * window_size + kv_i) * DS_WIN_KV_BYTES;
+                            dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(win_row, load_c4);
+                        } else {
+                            int c = kv_i - window_size;
+                            size_t pidx = (comp_page_table != nullptr)
+                                ? ((static_cast<size_t>(__ldg(comp_page_table + static_cast<size_t>(s_slot) * comp_max_pages + (c >> DS_KV_PAGE_SHIFT))) << DS_KV_PAGE_SHIFT) + (c & DS_KV_PAGE_MASK))
+                                : (static_cast<size_t>(s_slot) * max_comp_len + c);
+                            dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(comp_u8 + pidx * DS_COMP_KV_BYTES, load_c4);
+                        }
+                    } else {
+                        dst4[load_c4] = zero4;
+                    }
+                };
+                load_si_qkv(si0, dst4_0);
+                load_si_qkv(si1, dst4_1);
+            }
+        } else {
+#pragma unroll
+            for (int rb = 0; rb < 16; rb += 8) {
+                int r = rb + load_r_sub;
+                int si = t_start + r;
+                uint4* dst4 = reinterpret_cast<uint4*>(sm.s_kv[buf][r]);
+                if (si < n_sched) {
+                    uint32_t pk = load_sched(si);
+                    int32_t kv_i = mla_unpack_sched_kv(pk);
+                    int owner_q = mla_unpack_sched_owner(pk);
+                    int s_slot = sm.s_q_slot[owner_q];
+                    const uint16_t* kv_ptr = (kv_i < window_size)
+                        ? (kv_bf16 + (static_cast<size_t>(s_slot) * window_size + kv_i) * 512)
+                        : (comp_kv_base + (static_cast<size_t>(s_slot) * max_comp_len + (kv_i - window_size)) * 512);
+                    dst4[load_c4] = __ldg(reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
+                } else {
+                    dst4[load_c4] = zero4;
+                }
+            }
+        }
+    };
+
+    const bool cached_tiles = (my_n_tiles <= 3);
+    if (cached_tiles) {
+        for (int lt = 0; lt < my_n_tiles; ++lt) {
+            load_sched_tile(tile_begin + lt, lt);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t som = 0u;
+            for (int lt = 0; lt < my_n_tiles; ++lt) som |= sm.s_tile_or_mask[lt];
+            sm.s_split_or_mask = som;
+        }
+        __syncthreads();
+    } else {
+        if (tid == 0) {
+            uint32_t som = 0u;
+            int s_end = min(n_sched, tile_end << 4);
+            for (int si = tile_begin << 4; si < s_end; ++si) {
+                som |= static_cast<uint32_t>(mla_unpack_sched_qmask(load_sched(si)));
+            }
+            sm.s_split_or_mask = som;
+        }
+        __syncthreads();
+    }
+
+    const int h_lo = h_base + gid;
+    const int h_hi = h_base + gid + 8;
+    const int sh = (tid >> 3) & 15;
+    const int sj = (tid & 7) * 2;
+    const int d_u32_base = d_warp_base >> 1;
+    const int mat = lane >> 3;
+    const int qk_lrow = (lane & 7) + ((mat >> 1) << 3);
+    const int qk_lcol = (mat & 1) << 2;
+    const int pv_lrow = (lane & 7) + ((mat & 1) << 3);
+    const int pv_lcol = (mat >> 1) << 2;
+
+    for (int qi = 0; qi < q_count; ++qi) {
+        const int my_m = q_base + qi;
+        const uint8_t my_bit = static_cast<uint8_t>(1u << qi);
+        const size_t sp_slot = static_cast<size_t>(my_m) * num_splits + sp;
+
+        if ((sm.s_split_or_mask & static_cast<uint32_t>(my_bit)) == 0u) {
+            if (tid < 64) {
+                split_ml[sp_slot * n_heads + tid] = make_float2(-1e30f, 0.0f);
+            }
+            continue;
+        }
+
+        if (tid < 64) {
+            sm.s_max[tid >> 4][tid & 15] = -1e30f;
+            sm.s_sum[tid >> 4][tid & 15] = 0.0f;
+        }
+
+        const uint32_t* q_lo_row = reinterpret_cast<const uint32_t*>(
+            q_bf16 + (static_cast<size_t>(my_m) * n_heads + h_lo) * 512 + d_warp_base);
+        const uint32_t* q_hi_row = reinterpret_cast<const uint32_t*>(
+            q_bf16 + (static_cast<size_t>(my_m) * n_heads + h_hi) * 512 + d_warp_base);
+        const float* cs_ptr = nullptr;
+        if constexpr (FUSED_ROPE) {
+            if (w_in_g == 3) {
+                cs_ptr = cos_sin + static_cast<size_t>(sm.s_q_pos[qi]) * rope_dim;
+            }
+        }
+        uint32_t qa0[8], qa1[8], qa2[8], qa3[8];
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            uint32_t a0 = __ldg(q_lo_row + ks * 8 + tid4);
+            uint32_t a2 = __ldg(q_lo_row + ks * 8 + 4 + tid4);
+            uint32_t a1 = __ldg(q_hi_row + ks * 8 + tid4);
+            uint32_t a3 = __ldg(q_hi_row + ks * 8 + 4 + tid4);
+            if constexpr (FUSED_ROPE) {
+                if (w_in_g == 3 && ks >= 4) {
+                    int p0 = (ks - 4) * 8 + tid4;
+                    int p1 = p0 + 4;
+                    float c0 = __ldg(cs_ptr + p0 * 2);
+                    float s0 = __ldg(cs_ptr + p0 * 2 + 1);
+                    float c1 = __ldg(cs_ptr + p1 * 2);
+                    float s1 = __ldg(cs_ptr + p1 * 2 + 1);
+                    a0 = mla_apply_rope_u32(a0, c0, s0);
+                    a1 = mla_apply_rope_u32(a1, c0, s0);
+                    a2 = mla_apply_rope_u32(a2, c1, s1);
+                    a3 = mla_apply_rope_u32(a3, c1, s1);
+                }
+            }
+            qa0[ks] = a0;
+            qa1[ks] = a1;
+            qa2[ks] = a2;
+            qa3[ks] = a3;
+        }
+
+        float acc_o[16][4];
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            acc_o[dt][0] = 0.0f;
+            acc_o[dt][1] = 0.0f;
+            acc_o[dt][2] = 0.0f;
+            acc_o[dt][3] = 0.0f;
+        }
+        __syncthreads();
+
+        for (int lt = 0; lt < my_n_tiles; ++lt) {
+            int buf_idx = 0;
+            if (cached_tiles) {
+                if ((sm.s_tile_or_mask[lt] & static_cast<uint32_t>(my_bit)) == 0u) continue;
+                buf_idx = lt;
+            } else {
+                const int t_idx = tile_begin + lt;
+                const int t_start = t_idx << 4;
+                if (tid == 0) {
+                    uint32_t om = 0u;
+                    for (int r = 0; r < 16 && (t_start + r) < n_sched; ++r) {
+                        om |= static_cast<uint32_t>(mla_unpack_sched_qmask(load_sched(t_start + r)));
+                    }
+                    sm.s_tile_or_mask[0] = om;
+                }
+                __syncthreads();
+                uint32_t tile_om = sm.s_tile_or_mask[0];
+                __syncthreads();
+                if ((tile_om & static_cast<uint32_t>(my_bit)) == 0u) continue;
+                load_sched_tile(t_idx, 0);
+                __syncthreads();
+                buf_idx = 0;
+            }
+
+            const uint32_t (*kv_cur)[260] = sm.s_kv[buf_idx];
+            const uint8_t* qmask_cur = sm.s_tile_qmask[buf_idx];
+
+            float s0_0 = 0.0f, s0_1 = 0.0f, s0_2 = 0.0f, s0_3 = 0.0f;
+            float s1_0 = 0.0f, s1_1 = 0.0f, s1_2 = 0.0f, s1_3 = 0.0f;
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                uint32_t kb0_0, kb1_0, kb0_1, kb1_1;
+                mla_ldmatrix_x4(
+                    kb0_0, kb1_0, kb0_1, kb1_1,
+                    &kv_cur[qk_lrow][d_u32_base + ks * 8 + qk_lcol]);
+                mla_mma_m16n8k16_bf16_f32(
+                    s0_0, s0_1, s0_2, s0_3,
+                    qa0[ks], qa1[ks], qa2[ks], qa3[ks],
+                    kb0_0, kb1_0,
+                    s0_0, s0_1, s0_2, s0_3);
+                mla_mma_m16n8k16_bf16_f32(
+                    s1_0, s1_1, s1_2, s1_3,
+                    qa0[ks], qa1[ks], qa2[ks], qa3[ks],
+                    kb0_1, kb1_1,
+                    s1_0, s1_1, s1_2, s1_3);
+            }
+            int swz_st = (gid & 2) << 1;
+            sm.s_scores[wg][w_in_g][gid][tid4 ^ swz_st] = make_float2(s0_0, s0_1);
+            sm.s_scores[wg][w_in_g][gid + 8][tid4 ^ swz_st] = make_float2(s0_2, s0_3);
+            sm.s_scores[wg][w_in_g][gid][(4 + tid4) ^ swz_st] = make_float2(s1_0, s1_1);
+            sm.s_scores[wg][w_in_g][gid + 8][(4 + tid4) ^ swz_st] = make_float2(s1_2, s1_3);
+            __syncthreads();
+
+            bool v0 = (qmask_cur[sj] & my_bit) != 0u;
+            bool v1 = (qmask_cur[sj + 1] & my_bit) != 0u;
+            int c2_swz = (tid & 7) ^ ((sh & 2) << 1);
+            float2 sv0 = sm.s_scores[wg][0][sh][c2_swz];
+            float2 sv1 = sm.s_scores[wg][1][sh][c2_swz];
+            float2 sv2 = sm.s_scores[wg][2][sh][c2_swz];
+            float2 sv3 = sm.s_scores[wg][3][sh][c2_swz];
+            float sc0 = v0 ? ((sv0.x + sv1.x + sv2.x + sv3.x) * softmax_scale) : -1e30f;
+            float sc1 = v1 ? ((sv0.y + sv1.y + sv2.y + sv3.y) * softmax_scale) : -1e30f;
+            float tmax = fmaxf(sc0, sc1);
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1));
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2));
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4));
+
+            float old_m = ((tid & 7) == 0) ? sm.s_max[wg][sh] : 0.0f;
+            old_m = __shfl_sync(0xFFFFFFFFu, old_m, lane & ~7);
+            float new_m = fmaxf(old_m, tmax);
+            float sp_prev = (old_m > -1e29f) ? __expf(old_m - new_m) : 0.0f;
+            float p0 = v0 ? __expf(sc0 - new_m) : 0.0f;
+            float p1 = v1 ? __expf(sc1 - new_m) : 0.0f;
+            float tsum = p0 + p1;
+            tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 1);
+            tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 2);
+            tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 4);
+
+            __nv_bfloat162 p2 = __floats2bfloat162_rn(p0, p1);
+            sm.s_p[wg][sh][(tid & 7) ^ (sh & 4)] = *reinterpret_cast<const uint32_t*>(&p2);
+            if ((tid & 7) == 0) {
+                sm.s_scale_prev[wg][sh] = sp_prev;
+                sm.s_max[wg][sh] = new_m;
+                sm.s_sum[wg][sh] = sm.s_sum[wg][sh] * sp_prev + tsum;
+            }
+            __syncthreads();
+
+            if (lt > 0) {
+                float sc_lo = sm.s_scale_prev[wg][gid];
+                float sc_hi = sm.s_scale_prev[wg][gid + 8];
+#pragma unroll
+                for (int dt = 0; dt < 16; ++dt) {
+                    acc_o[dt][0] *= sc_lo;
+                    acc_o[dt][1] *= sc_lo;
+                    acc_o[dt][2] *= sc_hi;
+                    acc_o[dt][3] *= sc_hi;
+                }
+            }
+            int p_swz = gid & 4;
+            uint32_t pa0 = sm.s_p[wg][gid][tid4 ^ p_swz];
+            uint32_t pa1 = sm.s_p[wg][gid + 8][tid4 ^ p_swz];
+            uint32_t pa2 = sm.s_p[wg][gid][(4 + tid4) ^ p_swz];
+            uint32_t pa3 = sm.s_p[wg][gid + 8][(4 + tid4) ^ p_swz];
+
+#pragma unroll
+            for (int dp = 0; dp < 8; ++dp) {
+                int dt0 = dp * 2;
+                int dt1 = dt0 + 1;
+                uint32_t vb0_0, vb1_0, vb0_1, vb1_1;
+                mla_ldmatrix_x4_trans(
+                    vb0_0, vb1_0, vb0_1, vb1_1,
+                    &kv_cur[pv_lrow][d_u32_base + dp * 8 + pv_lcol]);
+                mla_mma_m16n8k16_bf16_f32(
+                    acc_o[dt0][0], acc_o[dt0][1], acc_o[dt0][2], acc_o[dt0][3],
+                    pa0, pa1, pa2, pa3,
+                    vb0_0, vb1_0,
+                    acc_o[dt0][0], acc_o[dt0][1], acc_o[dt0][2], acc_o[dt0][3]);
+                mla_mma_m16n8k16_bf16_f32(
+                    acc_o[dt1][0], acc_o[dt1][1], acc_o[dt1][2], acc_o[dt1][3],
+                    pa0, pa1, pa2, pa3,
+                    vb0_1, vb1_1,
+                    acc_o[dt1][0], acc_o[dt1][1], acc_o[dt1][2], acc_o[dt1][3]);
+            }
+            if (!cached_tiles && (lt + 1 < my_n_tiles)) __syncthreads();
+        }
+
+        float* dst_lo = split_o + (sp_slot * n_heads + h_lo) * 512 + d_warp_base;
+        float* dst_hi = split_o + (sp_slot * n_heads + h_hi) * 512 + d_warp_base;
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            int off = dt * 8 + tid4 * 2;
+            *reinterpret_cast<float2*>(dst_lo + off) = make_float2(acc_o[dt][0], acc_o[dt][1]);
+            *reinterpret_cast<float2*>(dst_hi + off) = make_float2(acc_o[dt][2], acc_o[dt][3]);
+        }
+        if (tid < 64) {
+            split_ml[sp_slot * n_heads + tid] = make_float2(sm.s_max[tid >> 4][tid & 15], sm.s_sum[tid >> 4][tid & 15]);
+        }
+        if (qi + 1 < q_count) __syncthreads();
+    }
+
+    __syncthreads();
+    ds_pdl_trigger();
+}
+
+template <bool FUSED_ROPE, bool DUAL_KV, bool QKV = false>
+__global__ void __launch_bounds__(512, 1)
+sparse_mla_tc_groupq_splitkv_16h_stage1_kernel(
+    const uint16_t* __restrict__ q_bf16,
+    const void* __restrict__ kv_bf16_raw,
+    const void* __restrict__ comp_kv_base_raw,
+    const int32_t* __restrict__ seq_slots,
+    const int32_t* __restrict__ topk_idxs,
+    const float* __restrict__ cos_sin,
+    const int32_t* __restrict__ pos_ids,
+    float* __restrict__ split_o,
+    float2* __restrict__ split_ml,
+    int m,
+    int n_heads,
+    int rope_dim,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    int num_splits,
+    int q_grp_size,
+    float softmax_scale,
+    const int32_t* __restrict__ comp_page_table = nullptr,
+    int comp_max_pages = 0,
+    const MlaGroupQPreSchedEntry* __restrict__ presched = nullptr,
+    bool fast_contig = true) {
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    auto& sm = *reinterpret_cast<MlaGroupQSplitKv16hSmem*>(smem_raw);
+
+    const int sp = static_cast<int>(blockIdx.x);
+    const int hblk = static_cast<int>(blockIdx.y);
+    const int qg_idx = static_cast<int>(blockIdx.z);
+    const int q_base = qg_idx * q_grp_size;
+    const int q_count = min(q_grp_size, m - q_base);
+    if (q_count <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int wg = tid >> 7;           // 0..3 -> query `q_base + wg`
+    const int w_in_g = (tid >> 5) & 3; // 0..3 -> D slice [w_in_g * 128 .. +127]
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tid4 = lane & 3;
+    const int h_base = hblk * 16;
+    const int d_warp_base = w_in_g * 128;
+    const bool q_active = (wg < q_count);
+    const int my_m = q_active ? (q_base + wg) : (m - 1);
+
+    if (tid < 64) {
+        sm.s_max[tid >> 4][tid & 15] = -1e30f;
+        sm.s_sum[tid >> 4][tid & 15] = 0.0f;
+    }
+    ds_pdl_wait();
+
+    const uint32_t* presched_packed = nullptr;
+    if (presched != nullptr) {
+        const MlaGroupQPreSchedEntry* ps = presched + qg_idx;
+        presched_packed = ps->sched_packed;
+        if (tid < 4) {
+            sm.s_q_slot[tid] = __ldg(&ps->q_slot[tid]);
+            sm.s_q_pos[tid] = __ldg(&ps->q_pos[tid]);
+        }
+        if (tid == 0) {
+            sm.s_n_sched = __ldg(&ps->n_sched);
+        }
+        __syncthreads();
+    } else {
+        mla_groupq_build_det_sched(
+            sm.build, sm.s_sched_packed, sm.s_q_slot, sm.s_q_pos, sm.s_canon_q,
+            sm.s_same_slot, sm.s_n_sched,
+            seq_slots, pos_ids, topk_idxs, comp_kv_base_raw,
+            comp_page_table, comp_max_pages, q_base, q_count, window_size, topk,
+            fast_contig);
+    }
+    auto load_sched = [&](int si) -> uint32_t {
+        return (presched_packed != nullptr) ? __ldg(presched_packed + si) : sm.s_sched_packed[si];
+    };
+
+    const int n_sched = sm.s_n_sched;
+    const int n_tiles = (n_sched + 15) >> 4;
+    const int tile_begin = (sp * n_tiles) / num_splits;
+    const int tile_end = ((sp + 1) * n_tiles) / num_splits;
+
+    const int h_lo = h_base + gid;
+    const int h_hi = h_base + gid + 8;
+
+    if (tile_begin >= tile_end) {
+        if (q_active && (tid & 127) < 16) {
+            size_t sp_slot = static_cast<size_t>(my_m) * num_splits + sp;
+            split_ml[sp_slot * n_heads + h_base + (tid & 15)] = make_float2(-1e30f, 0.0f);
+        }
+        __syncthreads();
+        ds_pdl_trigger();
+        return;
+    }
+
+    const uint32_t* q_lo_row = reinterpret_cast<const uint32_t*>(
+        q_bf16 + (static_cast<size_t>(my_m) * n_heads + h_lo) * 512 + d_warp_base);
+    const uint32_t* q_hi_row = reinterpret_cast<const uint32_t*>(
+        q_bf16 + (static_cast<size_t>(my_m) * n_heads + h_hi) * 512 + d_warp_base);
+
+    uint32_t qa0[8], qa1[8], qa2[8], qa3[8];
+    if (q_active) {
+        const float* cs_ptr = nullptr;
+        if constexpr (FUSED_ROPE) {
+            if (w_in_g == 3) {
+                cs_ptr = cos_sin + static_cast<size_t>(sm.s_q_pos[wg]) * rope_dim;
+            }
+        }
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            uint32_t a0 = __ldg(q_lo_row + ks * 8 + tid4);
+            uint32_t a2 = __ldg(q_lo_row + ks * 8 + 4 + tid4);
+            uint32_t a1 = __ldg(q_hi_row + ks * 8 + tid4);
+            uint32_t a3 = __ldg(q_hi_row + ks * 8 + 4 + tid4);
+            if constexpr (FUSED_ROPE) {
+                if (w_in_g == 3 && ks >= 4) {
+                    int p0 = (ks - 4) * 8 + tid4;
+                    int p1 = p0 + 4;
+                    float c0 = __ldg(cs_ptr + p0 * 2);
+                    float s0 = __ldg(cs_ptr + p0 * 2 + 1);
+                    float c1 = __ldg(cs_ptr + p1 * 2);
+                    float s1 = __ldg(cs_ptr + p1 * 2 + 1);
+                    a0 = mla_apply_rope_u32(a0, c0, s0);
+                    a1 = mla_apply_rope_u32(a1, c0, s0);
+                    a2 = mla_apply_rope_u32(a2, c1, s1);
+                    a3 = mla_apply_rope_u32(a3, c1, s1);
+                }
+            }
+            qa0[ks] = a0; qa1[ks] = a1; qa2[ks] = a2; qa3[ks] = a3;
+        }
+    }
+
+    float acc_lo[16][2], acc_hi[16][2];
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        acc_lo[dt][0] = 0.0f; acc_lo[dt][1] = 0.0f;
+        acc_hi[dt][0] = 0.0f; acc_hi[dt][1] = 0.0f;
+    }
+
+    const uint16_t* kv_bf16 = reinterpret_cast<const uint16_t*>(kv_bf16_raw);
+    const uint16_t* comp_kv_base = reinterpret_cast<const uint16_t*>(comp_kv_base_raw);
+    const uint8_t* kv_u8 = reinterpret_cast<const uint8_t*>(kv_bf16_raw);
+    const uint8_t* comp_u8 = reinterpret_cast<const uint8_t*>(comp_kv_base_raw);
+    const int load_r_sub = tid >> 6;
+    const int load_c4 = tid & 63;
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+
+    const int sh = (tid >> 3) & 15;
+    const int sj = (tid & 7) * 2;
+    const int d_u32_base = d_warp_base >> 1;
+    const int mat = lane >> 3;
+    const int qk_lrow = (lane & 7) + ((mat >> 1) << 3);
+    const int qk_lcol = (mat & 1) << 2;
+    const int pv_lrow = (lane & 7) + ((mat & 1) << 3);
+    const int pv_lcol = (mat >> 1) << 2;
+    const uint8_t my_bit = static_cast<uint8_t>(1u << wg);
+
+    for (int tile = tile_begin; tile < tile_end; ++tile) {
+        if (tile > tile_begin) __syncthreads();
+        const int t_start = tile << 4;
+        if (tid < 32) {
+            uint32_t qm = 0u;
+            if (tid < 16) {
+                int si = t_start + tid;
+                qm = (si < n_sched) ? static_cast<uint32_t>(mla_unpack_sched_qmask(load_sched(si))) : 0u;
+                sm.s_tile_qmask[tid] = static_cast<uint8_t>(qm);
+            }
+            qm |= __shfl_xor_sync(0xFFFFFFFFu, qm, 8);
+            qm |= __shfl_xor_sync(0xFFFFFFFFu, qm, 4);
+            qm |= __shfl_xor_sync(0xFFFFFFFFu, qm, 2);
+            qm |= __shfl_xor_sync(0xFFFFFFFFu, qm, 1);
+            if (tid == 0) sm.s_tile_or_mask = qm;
+        }
+        if constexpr (QKV) {
+            int r0 = load_r_sub;
+            int r1 = 8 + load_r_sub;
+            int si0 = t_start + r0;
+            int si1 = t_start + r1;
+            uint4* dst4_0 = reinterpret_cast<uint4*>(sm.work.s_kv[r0]);
+            uint4* dst4_1 = reinterpret_cast<uint4*>(sm.work.s_kv[r1]);
+            if (si0 < n_sched && si1 < n_sched) {
+                uint32_t pk0 = load_sched(si0);
+                uint32_t pk1 = load_sched(si1);
+                int32_t kv0 = mla_unpack_sched_kv(pk0);
+                int32_t kv1 = mla_unpack_sched_kv(pk1);
+                int s0 = sm.s_q_slot[mla_unpack_sched_owner(pk0)];
+                int s1 = sm.s_q_slot[mla_unpack_sched_owner(pk1)];
+                if (kv0 >= window_size && kv1 >= window_size) {
+                    int c0 = kv0 - window_size;
+                    int c1 = kv1 - window_size;
+                    size_t pidx0 = (comp_page_table != nullptr)
+                        ? ((static_cast<size_t>(__ldg(comp_page_table + static_cast<size_t>(s0) * comp_max_pages + (c0 >> DS_KV_PAGE_SHIFT))) << DS_KV_PAGE_SHIFT) + (c0 & DS_KV_PAGE_MASK))
+                        : (static_cast<size_t>(s0) * max_comp_len + c0);
+                    size_t pidx1 = (comp_page_table != nullptr)
+                        ? ((static_cast<size_t>(__ldg(comp_page_table + static_cast<size_t>(s1) * comp_max_pages + (c1 >> DS_KV_PAGE_SHIFT))) << DS_KV_PAGE_SHIFT) + (c1 & DS_KV_PAGE_MASK))
+                        : (static_cast<size_t>(s1) * max_comp_len + c1);
+                    const uint8_t* p0 = comp_u8 + pidx0 * DS_COMP_KV_BYTES;
+                    const uint8_t* p1 = comp_u8 + pidx1 * DS_COMP_KV_BYTES;
+                    uint32_t d0 = __ldg(reinterpret_cast<const uint32_t*>(p0 + load_c4 * 4));
+                    uint8_t sf0 = __ldg(p0 + 256 + (load_c4 >> 1));
+                    uint32_t d1 = __ldg(reinterpret_cast<const uint32_t*>(p1 + load_c4 * 4));
+                    uint8_t sf1 = __ldg(p1 + 256 + (load_c4 >> 1));
+                    dst4_0[load_c4] = mla_dequant_comp_fp4_bf16x8(d0, sf0);
+                    dst4_1[load_c4] = mla_dequant_comp_fp4_bf16x8(d1, sf1);
+                } else if (kv0 < window_size && kv1 < window_size) {
+                    const uint8_t* p0 = kv_u8 + (static_cast<size_t>(s0) * window_size + kv0) * DS_WIN_KV_BYTES;
+                    const uint8_t* p1 = kv_u8 + (static_cast<size_t>(s1) * window_size + kv1) * DS_WIN_KV_BYTES;
+                    uint2 d0 = __ldg(reinterpret_cast<const uint2*>(p0 + load_c4 * 8));
+                    uint8_t sf0 = __ldg(p0 + 512 + (load_c4 >> 2));
+                    uint2 d1 = __ldg(reinterpret_cast<const uint2*>(p1 + load_c4 * 8));
+                    uint8_t sf1 = __ldg(p1 + 512 + (load_c4 >> 2));
+                    dst4_0[load_c4] = mla_dequant_win_mxfp8_bf16x8(d0, sf0);
+                    dst4_1[load_c4] = mla_dequant_win_mxfp8_bf16x8(d1, sf1);
+                } else {
+                    auto load_one_qkv = [&](int32_t kv_i, int s_slot, uint4* dst4) {
+                        if (kv_i < window_size) {
+                            const uint8_t* win_row = kv_u8 + (static_cast<size_t>(s_slot) * window_size + kv_i) * DS_WIN_KV_BYTES;
+                            dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(win_row, load_c4);
+                        } else {
+                            int c = kv_i - window_size;
+                            size_t pidx = (comp_page_table != nullptr)
+                                ? ((static_cast<size_t>(__ldg(comp_page_table + static_cast<size_t>(s_slot) * comp_max_pages + (c >> DS_KV_PAGE_SHIFT))) << DS_KV_PAGE_SHIFT) + (c & DS_KV_PAGE_MASK))
+                                : (static_cast<size_t>(s_slot) * max_comp_len + c);
+                            dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(comp_u8 + pidx * DS_COMP_KV_BYTES, load_c4);
+                        }
+                    };
+                    load_one_qkv(kv0, s0, dst4_0);
+                    load_one_qkv(kv1, s1, dst4_1);
+                }
+            } else {
+                auto load_si_qkv = [&](int si, uint4* dst4) {
+                    if (si < n_sched) {
+                        uint32_t pk = load_sched(si);
+                        int32_t kv_i = mla_unpack_sched_kv(pk);
+                        int s_slot = sm.s_q_slot[mla_unpack_sched_owner(pk)];
+                        if (kv_i < window_size) {
+                            const uint8_t* win_row = kv_u8 + (static_cast<size_t>(s_slot) * window_size + kv_i) * DS_WIN_KV_BYTES;
+                            dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(win_row, load_c4);
+                        } else {
+                            int c = kv_i - window_size;
+                            size_t pidx = (comp_page_table != nullptr)
+                                ? ((static_cast<size_t>(__ldg(comp_page_table + static_cast<size_t>(s_slot) * comp_max_pages + (c >> DS_KV_PAGE_SHIFT))) << DS_KV_PAGE_SHIFT) + (c & DS_KV_PAGE_MASK))
+                                : (static_cast<size_t>(s_slot) * max_comp_len + c);
+                            dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(comp_u8 + pidx * DS_COMP_KV_BYTES, load_c4);
+                        }
+                    } else {
+                        dst4[load_c4] = zero4;
+                    }
+                };
+                load_si_qkv(si0, dst4_0);
+                load_si_qkv(si1, dst4_1);
+            }
+        } else {
+#pragma unroll
+            for (int rb = 0; rb < 16; rb += 8) {
+                int r = rb + load_r_sub;
+                int si = t_start + r;
+                uint4* dst4 = reinterpret_cast<uint4*>(sm.work.s_kv[r]);
+                if (si < n_sched) {
+                    uint32_t pk = load_sched(si);
+                    int32_t kv_i = mla_unpack_sched_kv(pk);
+                    int owner_q = mla_unpack_sched_owner(pk);
+                    int s_slot = sm.s_q_slot[owner_q];
+                    const uint16_t* kv_ptr = (kv_i < window_size)
+                        ? (kv_bf16 + (static_cast<size_t>(s_slot) * window_size + kv_i) * 512)
+                        : (comp_kv_base + (static_cast<size_t>(s_slot) * max_comp_len + (kv_i - window_size)) * 512);
+                    dst4[load_c4] = __ldg(reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
+                } else {
+                    dst4[load_c4] = zero4;
+                }
+            }
+        }
+        __syncthreads();
+
+        const bool my_tile_active = q_active && ((sm.s_tile_or_mask & static_cast<uint32_t>(my_bit)) != 0u);
+        if (my_tile_active) {
+            const uint32_t (*kv_cur)[260] = sm.work.s_kv;
+            float s0_0 = 0.0f, s0_1 = 0.0f, s0_2 = 0.0f, s0_3 = 0.0f;
+            float s1_0 = 0.0f, s1_1 = 0.0f, s1_2 = 0.0f, s1_3 = 0.0f;
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                uint32_t kb0_0, kb1_0, kb0_1, kb1_1;
+                mla_ldmatrix_x4(
+                    kb0_0, kb1_0, kb0_1, kb1_1,
+                    &kv_cur[qk_lrow][d_u32_base + ks * 8 + qk_lcol]);
+                mla_mma_m16n8k16_bf16_f32(
+                    s0_0, s0_1, s0_2, s0_3,
+                    qa0[ks], qa1[ks], qa2[ks], qa3[ks],
+                    kb0_0, kb1_0,
+                    s0_0, s0_1, s0_2, s0_3);
+                mla_mma_m16n8k16_bf16_f32(
+                    s1_0, s1_1, s1_2, s1_3,
+                    qa0[ks], qa1[ks], qa2[ks], qa3[ks],
+                    kb0_1, kb1_1,
+                    s1_0, s1_1, s1_2, s1_3);
+            }
+            int swz_st = (gid & 2) << 1;
+            sm.work.s_scores[wg][w_in_g][gid][tid4 ^ swz_st] = make_float2(s0_0, s0_1);
+            sm.work.s_scores[wg][w_in_g][gid + 8][tid4 ^ swz_st] = make_float2(s0_2, s0_3);
+            sm.work.s_scores[wg][w_in_g][gid][(4 + tid4) ^ swz_st] = make_float2(s1_0, s1_1);
+            sm.work.s_scores[wg][w_in_g][gid + 8][(4 + tid4) ^ swz_st] = make_float2(s1_2, s1_3);
+        }
+        __syncthreads();
+
+        if (my_tile_active) {
+            bool v0 = (sm.s_tile_qmask[sj] & my_bit) != 0u;
+            bool v1 = (sm.s_tile_qmask[sj + 1] & my_bit) != 0u;
+            int c2_swz = (tid & 7) ^ ((sh & 2) << 1);
+            float2 sv0 = sm.work.s_scores[wg][0][sh][c2_swz];
+            float2 sv1 = sm.work.s_scores[wg][1][sh][c2_swz];
+            float2 sv2 = sm.work.s_scores[wg][2][sh][c2_swz];
+            float2 sv3 = sm.work.s_scores[wg][3][sh][c2_swz];
+            float sc0 = v0 ? ((sv0.x + sv1.x + sv2.x + sv3.x) * softmax_scale) : -1e30f;
+            float sc1 = v1 ? ((sv0.y + sv1.y + sv2.y + sv3.y) * softmax_scale) : -1e30f;
+            float tmax = fmaxf(sc0, sc1);
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1));
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2));
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4));
+
+            float old_m = ((tid & 7) == 0) ? sm.s_max[wg][sh] : 0.0f;
+            old_m = __shfl_sync(0xFFFFFFFFu, old_m, lane & ~7);
+            float new_m = fmaxf(old_m, tmax);
+            float sp_prev = (old_m > -1e29f) ? __expf(old_m - new_m) : 0.0f;
+            float p0 = v0 ? __expf(sc0 - new_m) : 0.0f;
+            float p1 = v1 ? __expf(sc1 - new_m) : 0.0f;
+            float tsum = p0 + p1;
+            tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 1);
+            tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 2);
+            tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 4);
+
+            __nv_bfloat162 p2 = __floats2bfloat162_rn(p0, p1);
+            sm.work.s_p[wg][sh][(tid & 7) ^ (sh & 4)] = *reinterpret_cast<const uint32_t*>(&p2);
+            if ((tid & 7) == 0) {
+                sm.s_scale_prev[wg][sh] = sp_prev;
+                sm.s_max[wg][sh] = new_m;
+                sm.s_sum[wg][sh] = sm.s_sum[wg][sh] * sp_prev + tsum;
+            }
+        }
+        __syncthreads();
+
+        if (my_tile_active) {
+            const uint32_t (*kv_cur)[260] = sm.work.s_kv;
+            if (tile > tile_begin) {
+                float sc_lo = sm.s_scale_prev[wg][gid];
+                float sc_hi = sm.s_scale_prev[wg][gid + 8];
+#pragma unroll
+                for (int dt = 0; dt < 16; ++dt) {
+                    acc_lo[dt][0] *= sc_lo; acc_lo[dt][1] *= sc_lo;
+                    acc_hi[dt][0] *= sc_hi; acc_hi[dt][1] *= sc_hi;
+                }
+            }
+            int p_swz = gid & 4;
+            uint32_t pa0 = sm.work.s_p[wg][gid][tid4 ^ p_swz];
+            uint32_t pa1 = sm.work.s_p[wg][gid + 8][tid4 ^ p_swz];
+            uint32_t pa2 = sm.work.s_p[wg][gid][(4 + tid4) ^ p_swz];
+            uint32_t pa3 = sm.work.s_p[wg][gid + 8][(4 + tid4) ^ p_swz];
+
+#pragma unroll
+            for (int dp = 0; dp < 8; ++dp) {
+                int dt0 = dp * 2;
+                int dt1 = dt0 + 1;
+                uint32_t vb0_0, vb1_0, vb0_1, vb1_1;
+                mla_ldmatrix_x4_trans(
+                    vb0_0, vb1_0, vb0_1, vb1_1,
+                    &kv_cur[pv_lrow][d_u32_base + dp * 8 + pv_lcol]);
+                mla_mma_m16n8k16_bf16_f32(
+                    acc_lo[dt0][0], acc_lo[dt0][1], acc_hi[dt0][0], acc_hi[dt0][1],
+                    pa0, pa1, pa2, pa3,
+                    vb0_0, vb1_0,
+                    acc_lo[dt0][0], acc_lo[dt0][1], acc_hi[dt0][0], acc_hi[dt0][1]);
+                mla_mma_m16n8k16_bf16_f32(
+                    acc_lo[dt1][0], acc_lo[dt1][1], acc_hi[dt1][0], acc_hi[dt1][1],
+                    pa0, pa1, pa2, pa3,
+                    vb0_1, vb1_1,
+                    acc_lo[dt1][0], acc_lo[dt1][1], acc_hi[dt1][0], acc_hi[dt1][1]);
+            }
+        }
+    }
+
+    if (q_active) {
+        size_t sp_slot = static_cast<size_t>(my_m) * num_splits + sp;
+        if (sm.s_sum[wg][gid] > 0.0f || sm.s_sum[wg][gid + 8] > 0.0f) {
+            float* dst_lo = split_o + (sp_slot * n_heads + h_lo) * 512 + d_warp_base;
+            float* dst_hi = split_o + (sp_slot * n_heads + h_hi) * 512 + d_warp_base;
+#pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                int off = dt * 8 + tid4 * 2;
+                *reinterpret_cast<float2*>(dst_lo + off) = make_float2(acc_lo[dt][0], acc_lo[dt][1]);
+                *reinterpret_cast<float2*>(dst_hi + off) = make_float2(acc_hi[dt][0], acc_hi[dt][1]);
+            }
+        }
+        if ((tid & 127) < 16) {
+            int hh = tid & 15;
+            split_ml[sp_slot * n_heads + h_base + hh] = make_float2(sm.s_max[wg][hh], sm.s_sum[wg][hh]);
+        }
+    }
+    __syncthreads();
+    ds_pdl_trigger();
+}
+
+// Wave 44B: Opt-in zero-spill 4-tile-SMEM-cached 8-Query Narrow-TP `16h` GroupQ Split-KV (`SAGE_MLA_GROUPQ_16H_8Q=1`).
+// Packs 21-bit `kv` (up to 2M ctx) + 3-bit `owner_q` + 8-bit `qmask`, caches <=4 full BF16 KV tiles in SMEM once for
+// all 8 queries (2 passes of 4 queries, 0 register spills), and reuses the dead 20 KiB schedule region for `s_scores`/`s_p`!
+static constexpr int MLA_GROUPQ_8Q_MAX_SCHED = 5120; // 8 * 640 max entries -> 100% overflow-free!
+
+__device__ __forceinline__ uint32_t mla_pack_sched_entry_8q(int32_t kv, int owner_q, uint8_t qmask) {
+    return (static_cast<uint32_t>(kv) & 0x001FFFFFu)
+         | (static_cast<uint32_t>(owner_q & 7) << 21)
+         | (static_cast<uint32_t>(qmask) << 24);
+}
+
+__device__ __forceinline__ int32_t mla_unpack_sched_kv_8q(uint32_t p) {
+    return static_cast<int32_t>(p & 0x001FFFFFu);
+}
+
+__device__ __forceinline__ int mla_unpack_sched_owner_8q(uint32_t p) {
+    return static_cast<int>((p >> 21) & 7u);
+}
+
+__device__ __forceinline__ uint8_t mla_unpack_sched_qmask_8q(uint32_t p) {
+    return static_cast<uint8_t>(p >> 24);
+}
+
+struct MlaGroupQDetBuild8 {
+    int32_t  s_tmp[8][640];         // 20,480 B
+    int32_t  s_c[8][512];           // 16,384 B
+    uint8_t  s_c_qmask[8][512];     //  4,096 B
+    uint32_t s_win_mask_u32[8][64]; //  2,048 B (8 canonical slots x 256 window slots x 8-bit qmask)
+    int      s_c_len[8];
+    int      s_warp_cnt[4][4];
+    int      s_c_warp_cnt[8][4];    // Wave 46B: Step 1 contiguity stats (disjoint from s_warp_cnt!)
+    int      s_c_warp_min_t[8][4];
+    int      s_c_warp_max_t[8][4];
+    int      s_c_warp_min_b[8][4];
+    int      s_c_warp_max_b[8][4];
+    int      s_scan_warp[16];
+    int      s_sorted;
+    int      s_win_dup_in_row;
+};                                  // ~43.9 KiB
+
+struct alignas(16) MlaGroupQSplitKv16h8qSmem {
+    union {
+        MlaGroupQDetBuild8 build;                           // 43,904 B (Phase 1 only)
+        struct {
+            alignas(16) uint32_t s_kv[4][16][260];          // 66,560 B (Cached mode: <=4 tiles!)
+        } cached;
+        struct {
+            alignas(16) uint32_t s_kv[16][260];             // 16,640 B (Streaming mode: >4 tiles!)
+            alignas(16) float2   s_scores[4][4][16][8];     // 16,384 B
+            uint32_t s_p[4][16][8];                         //  2,048 B
+        } stream;                                           // 35,072 B
+    };
+    union {
+        uint32_t s_sched_packed[MLA_GROUPQ_8Q_MAX_SCHED];   // 20,480 B (Phase 1, Phase 2 load, & Streaming)
+        struct {
+            alignas(16) float2   s_scores[4][4][16][8];     // 16,384 B (Cached Phase 3 ONLY!)
+            uint32_t s_p[4][16][8];                         //  2,048 B
+        } cached_sp;                                        // 18,432 B <= 20,480 B
+    };
+    uint8_t  s_tile_qmask[4][16];                           //     64 B
+    uint32_t s_tile_or_mask[4];                             //     16 B
+    uint32_t s_split_or_mask;
+    float    s_max[4][16];
+    float    s_sum[4][16];
+    float    s_scale_prev[4][16];
+    int32_t  s_q_slot[8];
+    int32_t  s_q_pos[8];
+    int      s_canon_q[8];
+    int      s_same_slot;
+    int      s_n_sched;
+};                                                          // ~88.0 KiB (<= 99 KiB SM120 opt-in)
+
+__device__ __forceinline__ void mla_groupq_build_det_sched_8q(
+    MlaGroupQDetBuild8& b,
+    uint32_t* s_sched_packed,
+    int32_t* s_q_slot,
+    int32_t* s_q_pos,
+    int* s_canon_q,
+    int& s_same_slot,
+    int& s_n_sched,
+    const int32_t* __restrict__ seq_slots,
+    const int32_t* __restrict__ pos_ids,
+    const int32_t* __restrict__ topk_idxs,
+    const void* __restrict__ comp_kv_base_raw,
+    const int32_t* __restrict__ comp_page_table,
+    int comp_max_pages,
+    int q_base,
+    int q_count,
+    int window_size,
+    int topk,
+    bool fast_contig = true) {
+    const int tid = threadIdx.x;
+    const int wg = tid >> 7;
+    const int w_in_g = (tid >> 5) & 3;
+    const int lid = tid & 127;
+    const int lane = tid & 31;
+
+    // Wave 46B: Single-barrier init (merges seq_slot load + canonicalization into tid == 0!).
+    b.s_win_mask_u32[tid >> 6][tid & 63] = 0u;
+    if (tid < 8) {
+        s_q_pos[tid] = (tid < q_count) ? __ldg(pos_ids + q_base + tid) : 0;
+    }
+    if (tid == 0) {
+        s_n_sched = 0;
+        b.s_sorted = 1;
+        b.s_win_dup_in_row = 0;
+        int same = 1;
+        int s0 = __ldg(seq_slots + q_base);
+        for (int q = 0; q < q_count; ++q) {
+            int sq = (q == 0) ? s0 : __ldg(seq_slots + q_base + q);
+            s_q_slot[q] = sq;
+            if (sq != s0) same = 0;
+            int cg = q;
+            for (int p = 0; p < q; ++p) {
+                if (s_q_slot[p] == sq) {
+                    cg = p;
+                    break;
+                }
+            }
+            s_canon_q[q] = cg;
+            b.s_c_len[q] = 0;
+        }
+        for (int q = q_count; q < 8; ++q) {
+            s_q_slot[q] = 0;
+            s_canon_q[q] = q;
+            b.s_c_len[q] = 0;
+        }
+        s_same_slot = same;
+    }
+    __syncthreads();
+
+    int my_has_comp = 0;
+    for (int qb = 0; qb < 2; ++qb) {
+        const int q = qb * 4 + wg;
+        int my_comp_cnt = 0;
+        int my_min_t = topk;
+        int my_max_t = -1;
+        int my_min_b = 0x3FFFFFFF;
+        int my_max_b = -0x3FFFFFFF;
+        if (q < q_count) {
+            const int32_t* my_row = topk_idxs + static_cast<size_t>(q_base + q) * topk;
+            const int my_cg = s_canon_q[q];
+            const uint32_t my_qbit = 1u << q;
+            for (int t = lid; t < topk; t += 128) {
+                int32_t kv = __ldg(my_row + t);
+                b.s_tmp[q][t] = kv;
+                if (kv >= 0) {
+                    if (kv < window_size) {
+                        uint32_t add_bit = my_qbit << ((kv & 3) * 8);
+                        uint32_t old = atomicOr(&b.s_win_mask_u32[my_cg][kv >> 2], add_bit);
+                        if ((old & add_bit) != 0u) {
+                            atomicExch(&b.s_win_dup_in_row, 1);
+                        }
+                    } else {
+                        my_has_comp = 1;
+                        if (fast_contig) {
+                            ++my_comp_cnt;
+                            if (t < my_min_t) my_min_t = t;
+                            if (t > my_max_t) my_max_t = t;
+                            int c_rel = kv - window_size;
+                            int base = (c_rel <= t) ? (t - c_rel) : -1;
+                            if (base < my_min_b) my_min_b = base;
+                            if (base > my_max_b) my_max_b = base;
+                        }
+                    }
+                }
+            }
+        }
+        if (fast_contig) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                my_comp_cnt += __shfl_xor_sync(0xFFFFFFFFu, my_comp_cnt, off);
+                my_min_t = min(my_min_t, __shfl_xor_sync(0xFFFFFFFFu, my_min_t, off));
+                my_max_t = max(my_max_t, __shfl_xor_sync(0xFFFFFFFFu, my_max_t, off));
+                my_min_b = min(my_min_b, __shfl_xor_sync(0xFFFFFFFFu, my_min_b, off));
+                my_max_b = max(my_max_b, __shfl_xor_sync(0xFFFFFFFFu, my_max_b, off));
+            }
+            if (lane == 0) {
+                b.s_c_warp_cnt[q][w_in_g] = my_comp_cnt;
+                b.s_c_warp_min_t[q][w_in_g] = my_min_t;
+                b.s_c_warp_max_t[q][w_in_g] = my_max_t;
+                b.s_c_warp_min_b[q][w_in_g] = my_min_b;
+                b.s_c_warp_max_b[q][w_in_g] = my_max_b;
+            }
+        }
+    }
+    const bool has_comp = (comp_kv_base_raw != nullptr) && (__syncthreads_or(my_has_comp) != 0);
+
+    bool fast_contig_comp = false;
+    int fast_c_len[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int fast_cg_len[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int fast_cg_off[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int fast_tot_c = 0;
+    if (fast_contig && has_comp) {
+        bool all_ok = true;
+        if (s_same_slot == 0) {
+            for (int q = 1; q < q_count; ++q) {
+                if (s_canon_q[q] < q && s_q_slot[q] != s_q_slot[q - 1]) {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if (all_ok) {
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                if (q < q_count) {
+                    int cnt = 0;
+                    int mn_t = topk;
+                    int mx_t = -1;
+                    int mn_b = 0x3FFFFFFF;
+                    int mx_b = -0x3FFFFFFF;
+#pragma unroll
+                    for (int ww = 0; ww < 4; ++ww) {
+                        cnt += b.s_c_warp_cnt[q][ww];
+                        mn_t = min(mn_t, b.s_c_warp_min_t[q][ww]);
+                        mx_t = max(mx_t, b.s_c_warp_max_t[q][ww]);
+                        mn_b = min(mn_b, b.s_c_warp_min_b[q][ww]);
+                        mx_b = max(mx_b, b.s_c_warp_max_b[q][ww]);
+                    }
+                    if (cnt > 512 || (cnt > 0 && (mn_b != mx_b || mn_b != mn_t || (mx_t - mn_t + 1) != cnt))) {
+                        all_ok = false;
+                    }
+                    fast_c_len[q] = cnt;
+                    int cg = s_canon_q[q];
+                    if (cnt > fast_cg_len[cg]) fast_cg_len[cg] = cnt;
+                }
+            }
+        }
+        if (all_ok && s_same_slot == 0 && comp_page_table != nullptr && comp_max_pages > 0) {
+            for (int p = 0; p < q_count && all_ok; ++p) {
+                if (s_canon_q[p] != p || fast_cg_len[p] == 0) continue;
+                for (int r = p + 1; r < q_count && all_ok; ++r) {
+                    if (s_canon_q[r] != r || fast_cg_len[r] == 0) continue;
+                    int n_pg = (min(fast_cg_len[p], fast_cg_len[r]) + DS_KV_PAGE_MASK) >> DS_KV_PAGE_SHIFT;
+                    if (n_pg > comp_max_pages) {
+                        all_ok = false;
+                        break;
+                    }
+                    int sp_slot = s_q_slot[p];
+                    int sr_slot = s_q_slot[r];
+                    for (int pg = 0; pg < n_pg; ++pg) {
+                        int pp = __ldg(comp_page_table + static_cast<size_t>(sp_slot) * comp_max_pages + pg);
+                        int rp = __ldg(comp_page_table + static_cast<size_t>(sr_slot) * comp_max_pages + pg);
+                        if (pp >= 0 && pp == rp) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (all_ok) {
+            int off = 0;
+#pragma unroll
+            for (int cg = 0; cg < 8; ++cg) {
+                fast_cg_off[cg] = off;
+                if (cg < q_count && s_canon_q[cg] == cg) {
+                    off += fast_cg_len[cg];
+                }
+            }
+            fast_tot_c = off;
+            fast_contig_comp = true;
+        }
+    }
+
+    if (has_comp && !fast_contig_comp) {
+        for (int qb = 0; qb < 2; ++qb) {
+            const int q = qb * 4 + wg;
+            const bool qa = (q < q_count);
+            int32_t my_cv[5];
+            int my_ccnt = 0;
+            if (qa) {
+                int tb = lid * 5;
+#pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    int t = tb + j;
+                    if (t < topk) {
+                        int32_t kv = b.s_tmp[q][t];
+                        if (kv >= window_size) my_cv[my_ccnt++] = kv;
+                    }
+                }
+            }
+            int w_inc = my_ccnt;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                int n = __shfl_up_sync(0xFFFFFFFFu, w_inc, off);
+                if (lane >= off) w_inc += n;
+            }
+            if (lane == 31) b.s_warp_cnt[wg][w_in_g] = w_inc;
+            __syncthreads();
+
+            if (qa) {
+                int wg_pre = 0;
+#pragma unroll
+                for (int ww = 0; ww < 4; ++ww) {
+                    if (ww < w_in_g) wg_pre += b.s_warp_cnt[wg][ww];
+                }
+                int my_out = wg_pre + (w_inc - my_ccnt);
+                for (int j = 0; j < my_ccnt; ++j) {
+                    if (my_out + j < 512) b.s_c[q][my_out + j] = my_cv[j];
+                }
+                if (lid == 127) {
+                    int total_c = wg_pre + w_inc;
+                    b.s_c_len[q] = min(total_c, 512);
+                    if (total_c > 512) atomicExch(&b.s_sorted, 0);
+                }
+            }
+            __syncthreads();
+
+            if (qa) {
+                int clen = b.s_c_len[q];
+                for (int i = lid; i + 1 < clen; i += 128) {
+                    if (b.s_c[q][i + 1] <= b.s_c[q][i]) {
+                        atomicExch(&b.s_sorted, 0);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    auto scan512 = [&](int val, int& out_total) -> int {
+        int inc = val;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            int n = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+            if (lane >= off) inc += n;
+        }
+        if (lane == 31) b.s_scan_warp[tid >> 5] = inc;
+        __syncthreads();
+        int exc_w = 0;
+        int tot = 0;
+        int my_w = tid >> 5;
+#pragma unroll
+        for (int ww = 0; ww < 16; ++ww) {
+            int wv = b.s_scan_warp[ww];
+            if (ww < my_w) exc_w += wv;
+            tot += wv;
+        }
+        __syncthreads();
+        out_total = tot;
+        return exc_w + (inc - val);
+    };
+
+    int n_out = 0;
+    if (fast_contig && s_same_slot != 0 && b.s_win_dup_in_row == 0 && window_size <= 256) {
+        if (tid < 32) {
+            uint32_t w0 = b.s_win_mask_u32[0][lane * 2];
+            uint32_t w1 = b.s_win_mask_u32[0][lane * 2 + 1];
+            int my_cnt = mla_count_nz_bytes_u32(w0) + mla_count_nz_bytes_u32(w1);
+            int w_inc = my_cnt;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                int n = __shfl_up_sync(0xFFFFFFFFu, w_inc, off);
+                if (lane >= off) w_inc += n;
+            }
+            n_out = __shfl_sync(0xFFFFFFFFu, w_inc, 31);
+            int pos_out = w_inc - my_cnt;
+            int base_slot = lane * 8;
+            if (w0 != 0u) {
+#pragma unroll
+                for (int bi = 0; bi < 4; ++bi) {
+                    uint8_t qm = static_cast<uint8_t>((w0 >> (bi * 8)) & 0xFFu);
+                    if (qm != 0u) {
+                        if (pos_out < MLA_GROUPQ_8Q_MAX_SCHED) {
+                            s_sched_packed[pos_out] = mla_pack_sched_entry_8q(base_slot + bi, 0, qm);
+                        }
+                        ++pos_out;
+                    }
+                }
+            }
+            if (w1 != 0u) {
+#pragma unroll
+                for (int bi = 0; bi < 4; ++bi) {
+                    uint8_t qm = static_cast<uint8_t>((w1 >> (bi * 8)) & 0xFFu);
+                    if (qm != 0u) {
+                        if (pos_out < MLA_GROUPQ_8Q_MAX_SCHED) {
+                            s_sched_packed[pos_out] = mla_pack_sched_entry_8q(base_slot + 4 + bi, 0, qm);
+                        }
+                        ++pos_out;
+                    }
+                }
+            }
+        } else {
+            uint32_t w0 = b.s_win_mask_u32[0][lane];
+            uint32_t w1 = b.s_win_mask_u32[0][lane + 32];
+            int my_cnt = mla_count_nz_bytes_u32(w0) + mla_count_nz_bytes_u32(w1);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                my_cnt += __shfl_xor_sync(0xFFFFFFFFu, my_cnt, off);
+            }
+            n_out = my_cnt;
+        }
+    } else if (b.s_win_dup_in_row == 0 && window_size <= 256) {
+        const int n_win_qb = (s_same_slot != 0 || q_count <= 4) ? 1 : 2;
+        for (int qb = 0; qb < n_win_qb; ++qb) {
+            const int cg = qb * 4 + wg;
+            uint8_t qm0 = 0u;
+            uint8_t qm1 = 0u;
+            const int s0 = lid * 2;
+            const int s1 = s0 + 1;
+            if (cg < q_count && s_canon_q[cg] == cg) {
+                if (s0 < window_size) {
+                    uint32_t word = b.s_win_mask_u32[cg][s0 >> 2];
+                    qm0 = static_cast<uint8_t>((word >> ((s0 & 3) * 8)) & 0xFFu);
+                }
+                if (s1 < window_size) {
+                    uint32_t word = b.s_win_mask_u32[cg][s1 >> 2];
+                    qm1 = static_cast<uint8_t>((word >> ((s1 & 3) * 8)) & 0xFFu);
+                }
+            }
+            int my_wout = (qm0 != 0u ? 1 : 0) + (qm1 != 0u ? 1 : 0);
+            int add_tot = 0;
+            int exc = scan512(my_wout, add_tot);
+            if (my_wout > 0) {
+                int pos_out = n_out + exc;
+                if (qm0 != 0u) {
+                    if (pos_out < MLA_GROUPQ_8Q_MAX_SCHED) {
+                        s_sched_packed[pos_out] = mla_pack_sched_entry_8q(s0, cg, qm0);
+                    }
+                    ++pos_out;
+                }
+                if (qm1 != 0u) {
+                    if (pos_out < MLA_GROUPQ_8Q_MAX_SCHED) {
+                        s_sched_packed[pos_out] = mla_pack_sched_entry_8q(s1, cg, qm1);
+                    }
+                }
+            }
+            n_out += add_tot;
+        }
+    } else {
+        for (int qb = 0; qb < 2; ++qb) {
+            const int q = qb * 4 + wg;
+            const bool qa = (q < q_count);
+            int32_t my_wv[5];
+            int my_wcnt = 0;
+            if (qa) {
+                int tb = lid * 5;
+#pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    int t = tb + j;
+                    if (t < topk) {
+                        int32_t kv = b.s_tmp[q][t];
+                        if (kv >= 0 && kv < window_size) my_wv[my_wcnt++] = kv;
+                    }
+                }
+            }
+            int add_tot = 0;
+            int exc = scan512(my_wcnt, add_tot);
+            if (qa) {
+                uint8_t qm = static_cast<uint8_t>(1u << q);
+                for (int j = 0; j < my_wcnt; ++j) {
+                    int pos_out = n_out + exc + j;
+                    if (pos_out < MLA_GROUPQ_8Q_MAX_SCHED) {
+                        s_sched_packed[pos_out] = mla_pack_sched_entry_8q(my_wv[j], q, qm);
+                    }
+                }
+            }
+            n_out += add_tot;
+        }
+    }
+
+    if (has_comp) {
+        if (fast_contig_comp) {
+            if (s_same_slot != 0) {
+                const int max_c = fast_cg_len[0];
+                for (int c = tid; c < max_c; c += 512) {
+                    uint8_t qm = static_cast<uint8_t>(
+                        ((c < fast_c_len[0]) ? 1u : 0u)
+                        | ((c < fast_c_len[1]) ? 2u : 0u)
+                        | ((c < fast_c_len[2]) ? 4u : 0u)
+                        | ((c < fast_c_len[3]) ? 8u : 0u)
+                        | ((c < fast_c_len[4]) ? 16u : 0u)
+                        | ((c < fast_c_len[5]) ? 32u : 0u)
+                        | ((c < fast_c_len[6]) ? 64u : 0u)
+                        | ((c < fast_c_len[7]) ? 128u : 0u));
+                    int pos_out = n_out + c;
+                    if (pos_out < MLA_GROUPQ_8Q_MAX_SCHED) {
+                        s_sched_packed[pos_out] = mla_pack_sched_entry_8q(window_size + c, 0, qm);
+                    }
+                }
+                n_out += max_c;
+            } else {
+                for (int idx = tid; idx < fast_tot_c; idx += 512) {
+                    int cg = 0;
+#pragma unroll
+                    for (int g = 7; g >= 0; --g) {
+                        if (g < q_count && s_canon_q[g] == g && fast_cg_len[g] > 0 && idx >= fast_cg_off[g]) {
+                            cg = g;
+                            break;
+                        }
+                    }
+                    int c = idx - fast_cg_off[cg];
+                    uint8_t qm = 0u;
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        if (q < q_count && s_canon_q[q] == cg && c < fast_c_len[q]) {
+                            qm |= static_cast<uint8_t>(1u << q);
+                        }
+                    }
+                    int pos_out = n_out + idx;
+                    if (pos_out < MLA_GROUPQ_8Q_MAX_SCHED) {
+                        s_sched_packed[pos_out] = mla_pack_sched_entry_8q(window_size + c, cg, qm);
+                    }
+                }
+                n_out += fast_tot_c;
+            }
+        } else if (b.s_sorted != 0) {
+            const bool same_slot = (s_same_slot != 0);
+            const bool has_pt = (comp_page_table != nullptr && comp_max_pages > 0);
+            for (int qb = 0; qb < 2; ++qb) {
+                const int q = qb * 4 + wg;
+                if (q < q_count) {
+                    const int my_clen = b.s_c_len[q];
+                    const int my_slot = s_q_slot[q];
+                    for (int i = lid; i < my_clen; i += 128) {
+                        int32_t kv = b.s_c[q][i];
+                        int c = kv - window_size;
+                        int pg = c >> DS_KV_PAGE_SHIFT;
+                        int my_phys = (!same_slot && has_pt)
+                            ? __ldg(comp_page_table + static_cast<size_t>(my_slot) * comp_max_pages + pg)
+                            : 0;
+                        bool dup_earlier = false;
+                        for (int p = 0; p < q; ++p) {
+                            bool share = (s_q_slot[p] == my_slot);
+                            if (!share && has_pt) {
+                                int p_phys = __ldg(comp_page_table + static_cast<size_t>(s_q_slot[p]) * comp_max_pages + pg);
+                                share = (p_phys >= 0 && p_phys == my_phys);
+                            }
+                            if (share && mla_bsearch_sorted_i32(b.s_c[p], b.s_c_len[p], kv)) {
+                                dup_earlier = true;
+                                break;
+                            }
+                        }
+                        uint8_t qm = 0u;
+                        if (!dup_earlier) {
+                            qm = static_cast<uint8_t>(1u << q);
+                            for (int r = q + 1; r < q_count; ++r) {
+                                bool share = (s_q_slot[r] == my_slot);
+                                if (!share && has_pt) {
+                                    int r_phys = __ldg(comp_page_table + static_cast<size_t>(s_q_slot[r]) * comp_max_pages + pg);
+                                    share = (r_phys >= 0 && r_phys == my_phys);
+                                }
+                                if (share && mla_bsearch_sorted_i32(b.s_c[r], b.s_c_len[r], kv)) {
+                                    qm |= static_cast<uint8_t>(1u << r);
+                                }
+                            }
+                        }
+                        b.s_c_qmask[q][i] = qm;
+                    }
+                }
+            }
+            __syncthreads();
+
+            for (int qb = 0; qb < 2; ++qb) {
+                const int q = qb * 4 + wg;
+                const bool qa = (q < q_count);
+                int my_keep = 0;
+                const int my_clen_q = qa ? b.s_c_len[q] : 0;
+                const int ib = lid * 4;
+                if (qa) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if (ib + j < my_clen_q && b.s_c_qmask[q][ib + j] != 0u) ++my_keep;
+                    }
+                }
+                int add_tot = 0;
+                int exc = scan512(my_keep, add_tot);
+                if (qa && my_keep > 0) {
+                    int pos_out = n_out + exc;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if (ib + j < my_clen_q) {
+                            uint8_t qm = b.s_c_qmask[q][ib + j];
+                            if (qm != 0u) {
+                                if (pos_out < MLA_GROUPQ_8Q_MAX_SCHED) {
+                                    s_sched_packed[pos_out] = mla_pack_sched_entry_8q(b.s_c[q][ib + j], q, qm);
+                                }
+                                ++pos_out;
+                            }
+                        }
+                    }
+                }
+                n_out += add_tot;
+            }
+        } else {
+            for (int qb = 0; qb < 2; ++qb) {
+                const int q = qb * 4 + wg;
+                const bool qa = (q < q_count);
+                int32_t my_cv[5];
+                int my_ccnt = 0;
+                if (qa) {
+                    int tb = lid * 5;
+#pragma unroll
+                    for (int j = 0; j < 5; ++j) {
+                        int t = tb + j;
+                        if (t < topk) {
+                            int32_t kv = b.s_tmp[q][t];
+                            if (kv >= window_size) my_cv[my_ccnt++] = kv;
+                        }
+                    }
+                }
+                int add_tot = 0;
+                int exc = scan512(my_ccnt, add_tot);
+                if (qa && my_ccnt > 0) {
+                    uint8_t qm = static_cast<uint8_t>(1u << q);
+                    for (int j = 0; j < my_ccnt; ++j) {
+                        int pos_out = n_out + exc + j;
+                        if (pos_out < MLA_GROUPQ_8Q_MAX_SCHED) {
+                            s_sched_packed[pos_out] = mla_pack_sched_entry_8q(my_cv[j], q, qm);
+                        }
+                    }
+                }
+                n_out += add_tot;
+            }
+        }
+    }
+
+    if (tid == 0) {
+        s_n_sched = min(n_out, MLA_GROUPQ_8Q_MAX_SCHED);
+    }
+    __syncthreads();
+}
+
+template <bool FUSED_ROPE, bool DUAL_KV, bool QKV = false>
+__global__ void __launch_bounds__(512, 1)
+sparse_mla_tc_groupq_splitkv_16h_8q_stage1_kernel(
+    const uint16_t* __restrict__ q_bf16,
+    const void* __restrict__ kv_bf16_raw,
+    const void* __restrict__ comp_kv_base_raw,
+    const int32_t* __restrict__ seq_slots,
+    const int32_t* __restrict__ topk_idxs,
+    const float* __restrict__ cos_sin,
+    const int32_t* __restrict__ pos_ids,
+    float* __restrict__ split_o,
+    float2* __restrict__ split_ml,
+    int m,
+    int n_heads,
+    int rope_dim,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    int num_splits,
+    int q_grp_size,
+    float softmax_scale,
+    const int32_t* __restrict__ comp_page_table = nullptr,
+    int comp_max_pages = 0,
+    bool fast_contig = true) {
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    auto& sm = *reinterpret_cast<MlaGroupQSplitKv16h8qSmem*>(smem_raw);
+
+    const int sp = static_cast<int>(blockIdx.x);
+    const int hblk = static_cast<int>(blockIdx.y);
+    const int q_base = static_cast<int>(blockIdx.z) * q_grp_size;
+    const int q_count = min(q_grp_size, m - q_base);
+    if (q_count <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int wg = tid >> 7;           // 0..3 -> query `q_base + qb * 4 + wg`
+    const int w_in_g = (tid >> 5) & 3; // 0..3 -> D slice [w_in_g * 128 .. +127]
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tid4 = lane & 3;
+    const int h_base = hblk * 16;
+    const int d_warp_base = w_in_g * 128;
+
+    ds_pdl_wait();
+
+    mla_groupq_build_det_sched_8q(
+        sm.build, sm.s_sched_packed, sm.s_q_slot, sm.s_q_pos, sm.s_canon_q,
+        sm.s_same_slot, sm.s_n_sched,
+        seq_slots, pos_ids, topk_idxs, comp_kv_base_raw,
+        comp_page_table, comp_max_pages, q_base, q_count, window_size, topk,
+        fast_contig);
+
+    const int n_sched = sm.s_n_sched;
+    const int n_tiles = (n_sched + 15) >> 4;
+    const int tile_begin = (sp * n_tiles) / num_splits;
+    const int tile_end = ((sp + 1) * n_tiles) / num_splits;
+    const int my_n_tiles = tile_end - tile_begin;
+
+    if (my_n_tiles <= 0) {
+        for (int qb = 0; qb < 2; ++qb) {
+            const int q = qb * 4 + wg;
+            if (q < q_count && (tid & 127) < 16) {
+                size_t sp_slot = static_cast<size_t>(q_base + q) * num_splits + sp;
+                split_ml[sp_slot * n_heads + h_base + (tid & 15)] = make_float2(-1e30f, 0.0f);
+            }
+        }
+        __syncthreads();
+        ds_pdl_trigger();
+        return;
+    }
+
+    const uint16_t* kv_bf16 = reinterpret_cast<const uint16_t*>(kv_bf16_raw);
+    const uint16_t* comp_kv_base = reinterpret_cast<const uint16_t*>(comp_kv_base_raw);
+    const uint8_t* kv_u8 = reinterpret_cast<const uint8_t*>(kv_bf16_raw);
+    const uint8_t* comp_u8 = reinterpret_cast<const uint8_t*>(comp_kv_base_raw);
+    const int load_r_sub = tid >> 6;
+    const int load_c4 = tid & 63;
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+
+    auto load_sched_tile_8q = [&](int t_idx, int buf, uint32_t (*kv_dst)[260]) {
+        const int t_start = t_idx << 4;
+        if (tid < 32) {
+            uint32_t qm = 0u;
+            if (tid < 16) {
+                int si = t_start + tid;
+                qm = (si < n_sched) ? static_cast<uint32_t>(mla_unpack_sched_qmask_8q(sm.s_sched_packed[si])) : 0u;
+                sm.s_tile_qmask[buf][tid] = static_cast<uint8_t>(qm);
+            }
+            qm |= __shfl_xor_sync(0xFFFFFFFFu, qm, 8);
+            qm |= __shfl_xor_sync(0xFFFFFFFFu, qm, 4);
+            qm |= __shfl_xor_sync(0xFFFFFFFFu, qm, 2);
+            qm |= __shfl_xor_sync(0xFFFFFFFFu, qm, 1);
+            if (tid == 0) sm.s_tile_or_mask[buf] = qm;
+        }
+        if constexpr (QKV) {
+            int r0 = load_r_sub;
+            int r1 = 8 + load_r_sub;
+            int si0 = t_start + r0;
+            int si1 = t_start + r1;
+            uint4* dst4_0 = reinterpret_cast<uint4*>(kv_dst[r0]);
+            uint4* dst4_1 = reinterpret_cast<uint4*>(kv_dst[r1]);
+            if (si0 < n_sched && si1 < n_sched) {
+                uint32_t pk0 = sm.s_sched_packed[si0];
+                uint32_t pk1 = sm.s_sched_packed[si1];
+                int32_t kv0 = mla_unpack_sched_kv_8q(pk0);
+                int32_t kv1 = mla_unpack_sched_kv_8q(pk1);
+                int s0 = sm.s_q_slot[mla_unpack_sched_owner_8q(pk0)];
+                int s1 = sm.s_q_slot[mla_unpack_sched_owner_8q(pk1)];
+                if (kv0 >= window_size && kv1 >= window_size) {
+                    int c0 = kv0 - window_size;
+                    int c1 = kv1 - window_size;
+                    size_t pidx0 = (comp_page_table != nullptr)
+                        ? ((static_cast<size_t>(__ldg(comp_page_table + static_cast<size_t>(s0) * comp_max_pages + (c0 >> DS_KV_PAGE_SHIFT))) << DS_KV_PAGE_SHIFT) + (c0 & DS_KV_PAGE_MASK))
+                        : (static_cast<size_t>(s0) * max_comp_len + c0);
+                    size_t pidx1 = (comp_page_table != nullptr)
+                        ? ((static_cast<size_t>(__ldg(comp_page_table + static_cast<size_t>(s1) * comp_max_pages + (c1 >> DS_KV_PAGE_SHIFT))) << DS_KV_PAGE_SHIFT) + (c1 & DS_KV_PAGE_MASK))
+                        : (static_cast<size_t>(s1) * max_comp_len + c1);
+                    const uint8_t* p0 = comp_u8 + pidx0 * DS_COMP_KV_BYTES;
+                    const uint8_t* p1 = comp_u8 + pidx1 * DS_COMP_KV_BYTES;
+                    uint32_t d0 = __ldg(reinterpret_cast<const uint32_t*>(p0 + load_c4 * 4));
+                    uint8_t sf0 = __ldg(p0 + 256 + (load_c4 >> 1));
+                    uint32_t d1 = __ldg(reinterpret_cast<const uint32_t*>(p1 + load_c4 * 4));
+                    uint8_t sf1 = __ldg(p1 + 256 + (load_c4 >> 1));
+                    dst4_0[load_c4] = mla_dequant_comp_fp4_bf16x8(d0, sf0);
+                    dst4_1[load_c4] = mla_dequant_comp_fp4_bf16x8(d1, sf1);
+                } else if (kv0 < window_size && kv1 < window_size) {
+                    const uint8_t* p0 = kv_u8 + (static_cast<size_t>(s0) * window_size + kv0) * DS_WIN_KV_BYTES;
+                    const uint8_t* p1 = kv_u8 + (static_cast<size_t>(s1) * window_size + kv1) * DS_WIN_KV_BYTES;
+                    uint2 d0 = __ldg(reinterpret_cast<const uint2*>(p0 + load_c4 * 8));
+                    uint8_t sf0 = __ldg(p0 + 512 + (load_c4 >> 2));
+                    uint2 d1 = __ldg(reinterpret_cast<const uint2*>(p1 + load_c4 * 8));
+                    uint8_t sf1 = __ldg(p1 + 512 + (load_c4 >> 2));
+                    dst4_0[load_c4] = mla_dequant_win_mxfp8_bf16x8(d0, sf0);
+                    dst4_1[load_c4] = mla_dequant_win_mxfp8_bf16x8(d1, sf1);
+                } else {
+                    auto load_one_8q = [&](int32_t kv_i, int s_slot, uint4* dst4) {
+                        if (kv_i < window_size) {
+                            const uint8_t* win_row = kv_u8 + (static_cast<size_t>(s_slot) * window_size + kv_i) * DS_WIN_KV_BYTES;
+                            dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(win_row, load_c4);
+                        } else {
+                            int c = kv_i - window_size;
+                            size_t pidx = (comp_page_table != nullptr)
+                                ? ((static_cast<size_t>(__ldg(comp_page_table + static_cast<size_t>(s_slot) * comp_max_pages + (c >> DS_KV_PAGE_SHIFT))) << DS_KV_PAGE_SHIFT) + (c & DS_KV_PAGE_MASK))
+                                : (static_cast<size_t>(s_slot) * max_comp_len + c);
+                            dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(comp_u8 + pidx * DS_COMP_KV_BYTES, load_c4);
+                        }
+                    };
+                    load_one_8q(kv0, s0, dst4_0);
+                    load_one_8q(kv1, s1, dst4_1);
+                }
+            } else {
+                auto load_si_8q = [&](int si, uint4* dst4) {
+                    if (si < n_sched) {
+                        uint32_t pk = sm.s_sched_packed[si];
+                        int32_t kv_i = mla_unpack_sched_kv_8q(pk);
+                        int s_slot = sm.s_q_slot[mla_unpack_sched_owner_8q(pk)];
+                        if (kv_i < window_size) {
+                            const uint8_t* win_row = kv_u8 + (static_cast<size_t>(s_slot) * window_size + kv_i) * DS_WIN_KV_BYTES;
+                            dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(win_row, load_c4);
+                        } else {
+                            int c = kv_i - window_size;
+                            size_t pidx = (comp_page_table != nullptr)
+                                ? ((static_cast<size_t>(__ldg(comp_page_table + static_cast<size_t>(s_slot) * comp_max_pages + (c >> DS_KV_PAGE_SHIFT))) << DS_KV_PAGE_SHIFT) + (c & DS_KV_PAGE_MASK))
+                                : (static_cast<size_t>(s_slot) * max_comp_len + c);
+                            dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(comp_u8 + pidx * DS_COMP_KV_BYTES, load_c4);
+                        }
+                    } else {
+                        dst4[load_c4] = zero4;
+                    }
+                };
+                load_si_8q(si0, dst4_0);
+                load_si_8q(si1, dst4_1);
+            }
+        } else {
+#pragma unroll
+            for (int rb = 0; rb < 16; rb += 8) {
+                int r = rb + load_r_sub;
+                int si = t_start + r;
+                uint4* dst4 = reinterpret_cast<uint4*>(kv_dst[r]);
+                if (si < n_sched) {
+                    uint32_t pk = sm.s_sched_packed[si];
+                    int32_t kv_i = mla_unpack_sched_kv_8q(pk);
+                    int owner_q = mla_unpack_sched_owner_8q(pk);
+                    int s_slot = sm.s_q_slot[owner_q];
+                    const uint16_t* kv_ptr = (kv_i < window_size)
+                        ? (kv_bf16 + (static_cast<size_t>(s_slot) * window_size + kv_i) * 512)
+                        : (comp_kv_base + (static_cast<size_t>(s_slot) * max_comp_len + (kv_i - window_size)) * 512);
+                    dst4[load_c4] = __ldg(reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
+                } else {
+                    dst4[load_c4] = zero4;
+                }
+            }
+        }
+    };
+
+    const bool cached_tiles = (my_n_tiles <= 4);
+    if (cached_tiles) {
+        for (int lt = 0; lt < my_n_tiles; ++lt) {
+            load_sched_tile_8q(tile_begin + lt, lt, sm.cached.s_kv[lt]);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t som = 0u;
+            for (int lt = 0; lt < my_n_tiles; ++lt) som |= sm.s_tile_or_mask[lt];
+            sm.s_split_or_mask = som;
+        }
+        __syncthreads();
+    } else {
+        if (tid == 0) {
+            uint32_t som = 0u;
+            int s_end = min(n_sched, tile_end << 4);
+            for (int si = tile_begin << 4; si < s_end; ++si) {
+                som |= static_cast<uint32_t>(mla_unpack_sched_qmask_8q(sm.s_sched_packed[si]));
+            }
+            sm.s_split_or_mask = som;
+        }
+        __syncthreads();
+    }
+
+    const int h_lo = h_base + gid;
+    const int h_hi = h_base + gid + 8;
+    const int sh = (tid >> 3) & 15;
+    const int sj = (tid & 7) * 2;
+    const int d_u32_base = d_warp_base >> 1;
+    const int mat = lane >> 3;
+    const int qk_lrow = (lane & 7) + ((mat >> 1) << 3);
+    const int qk_lcol = (mat & 1) << 2;
+    const int pv_lrow = (lane & 7) + ((mat & 1) << 3);
+    const int pv_lcol = (mat >> 1) << 2;
+
+    auto s_scores_ptr = cached_tiles ? sm.cached_sp.s_scores : sm.stream.s_scores;
+    auto s_p_ptr      = cached_tiles ? sm.cached_sp.s_p      : sm.stream.s_p;
+
+    const int n_qb = (q_count > 4) ? 2 : 1;
+    for (int qb = 0; qb < n_qb; ++qb) {
+        if (qb > 0) __syncthreads();
+        const int my_q = qb * 4 + wg;
+        const bool q_active = (my_q < q_count);
+        const int my_m = q_active ? (q_base + my_q) : (m - 1);
+        const uint8_t my_bit = static_cast<uint8_t>(1u << my_q);
+        const bool q_has_work = q_active && ((sm.s_split_or_mask & static_cast<uint32_t>(my_bit)) != 0u);
+
+        if (tid < 64) {
+            sm.s_max[tid >> 4][tid & 15] = -1e30f;
+            sm.s_sum[tid >> 4][tid & 15] = 0.0f;
+        }
+
+        uint32_t qa0[8], qa1[8], qa2[8], qa3[8];
+        if (q_has_work) {
+            const uint32_t* q_lo_row = reinterpret_cast<const uint32_t*>(
+                q_bf16 + (static_cast<size_t>(my_m) * n_heads + h_lo) * 512 + d_warp_base);
+            const uint32_t* q_hi_row = reinterpret_cast<const uint32_t*>(
+                q_bf16 + (static_cast<size_t>(my_m) * n_heads + h_hi) * 512 + d_warp_base);
+            const float* cs_ptr = nullptr;
+            if constexpr (FUSED_ROPE) {
+                if (w_in_g == 3) {
+                    cs_ptr = cos_sin + static_cast<size_t>(sm.s_q_pos[my_q]) * rope_dim;
+                }
+            }
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                uint32_t a0 = __ldg(q_lo_row + ks * 8 + tid4);
+                uint32_t a2 = __ldg(q_lo_row + ks * 8 + 4 + tid4);
+                uint32_t a1 = __ldg(q_hi_row + ks * 8 + tid4);
+                uint32_t a3 = __ldg(q_hi_row + ks * 8 + 4 + tid4);
+                if constexpr (FUSED_ROPE) {
+                    if (w_in_g == 3 && ks >= 4) {
+                        int p0 = (ks - 4) * 8 + tid4;
+                        int p1 = p0 + 4;
+                        float c0 = __ldg(cs_ptr + p0 * 2);
+                        float s0 = __ldg(cs_ptr + p0 * 2 + 1);
+                        float c1 = __ldg(cs_ptr + p1 * 2);
+                        float s1 = __ldg(cs_ptr + p1 * 2 + 1);
+                        a0 = mla_apply_rope_u32(a0, c0, s0);
+                        a1 = mla_apply_rope_u32(a1, c0, s0);
+                        a2 = mla_apply_rope_u32(a2, c1, s1);
+                        a3 = mla_apply_rope_u32(a3, c1, s1);
+                    }
+                }
+                qa0[ks] = a0; qa1[ks] = a1; qa2[ks] = a2; qa3[ks] = a3;
+            }
+        }
+
+        float acc_lo[16][2], acc_hi[16][2];
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            acc_lo[dt][0] = 0.0f; acc_lo[dt][1] = 0.0f;
+            acc_hi[dt][0] = 0.0f; acc_hi[dt][1] = 0.0f;
+        }
+        __syncthreads();
+
+        const uint32_t qb_mask = 0xFu << (qb * 4);
+        if ((sm.s_split_or_mask & qb_mask) != 0u) {
+            for (int lt = 0; lt < my_n_tiles; ++lt) {
+                int buf_idx = 0;
+                const uint32_t (*kv_cur)[260] = nullptr;
+                if (cached_tiles) {
+                    if ((sm.s_tile_or_mask[lt] & qb_mask) == 0u) continue;
+                    buf_idx = lt;
+                    kv_cur = sm.cached.s_kv[lt];
+                } else {
+                    if (lt > 0) __syncthreads();
+                    load_sched_tile_8q(tile_begin + lt, 0, sm.stream.s_kv);
+                    __syncthreads();
+                    if ((sm.s_tile_or_mask[0] & qb_mask) == 0u) continue;
+                    buf_idx = 0;
+                    kv_cur = sm.stream.s_kv;
+                }
+
+                const bool my_tile_active = q_has_work && ((sm.s_tile_or_mask[buf_idx] & static_cast<uint32_t>(my_bit)) != 0u);
+                if (my_tile_active) {
+                    float s0_0 = 0.0f, s0_1 = 0.0f, s0_2 = 0.0f, s0_3 = 0.0f;
+                    float s1_0 = 0.0f, s1_1 = 0.0f, s1_2 = 0.0f, s1_3 = 0.0f;
+#pragma unroll
+                    for (int ks = 0; ks < 8; ++ks) {
+                        uint32_t kb0_0, kb1_0, kb0_1, kb1_1;
+                        mla_ldmatrix_x4(
+                            kb0_0, kb1_0, kb0_1, kb1_1,
+                            &kv_cur[qk_lrow][d_u32_base + ks * 8 + qk_lcol]);
+                        mla_mma_m16n8k16_bf16_f32(
+                            s0_0, s0_1, s0_2, s0_3,
+                            qa0[ks], qa1[ks], qa2[ks], qa3[ks],
+                            kb0_0, kb1_0,
+                            s0_0, s0_1, s0_2, s0_3);
+                        mla_mma_m16n8k16_bf16_f32(
+                            s1_0, s1_1, s1_2, s1_3,
+                            qa0[ks], qa1[ks], qa2[ks], qa3[ks],
+                            kb0_1, kb1_1,
+                            s1_0, s1_1, s1_2, s1_3);
+                    }
+                    int swz_st = (gid & 2) << 1;
+                    s_scores_ptr[wg][w_in_g][gid][tid4 ^ swz_st] = make_float2(s0_0, s0_1);
+                    s_scores_ptr[wg][w_in_g][gid + 8][tid4 ^ swz_st] = make_float2(s0_2, s0_3);
+                    s_scores_ptr[wg][w_in_g][gid][(4 + tid4) ^ swz_st] = make_float2(s1_0, s1_1);
+                    s_scores_ptr[wg][w_in_g][gid + 8][(4 + tid4) ^ swz_st] = make_float2(s1_2, s1_3);
+                }
+                __syncthreads();
+
+                if (my_tile_active) {
+                    const uint8_t* qmask_cur = sm.s_tile_qmask[buf_idx];
+                    bool v0 = (qmask_cur[sj] & my_bit) != 0u;
+                    bool v1 = (qmask_cur[sj + 1] & my_bit) != 0u;
+                    int c2_swz = (tid & 7) ^ ((sh & 2) << 1);
+                    float2 sv0 = s_scores_ptr[wg][0][sh][c2_swz];
+                    float2 sv1 = s_scores_ptr[wg][1][sh][c2_swz];
+                    float2 sv2 = s_scores_ptr[wg][2][sh][c2_swz];
+                    float2 sv3 = s_scores_ptr[wg][3][sh][c2_swz];
+                    float sc0 = v0 ? ((sv0.x + sv1.x + sv2.x + sv3.x) * softmax_scale) : -1e30f;
+                    float sc1 = v1 ? ((sv0.y + sv1.y + sv2.y + sv3.y) * softmax_scale) : -1e30f;
+                    float tmax = fmaxf(sc0, sc1);
+                    tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1));
+                    tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2));
+                    tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4));
+
+                    float old_m = ((tid & 7) == 0) ? sm.s_max[wg][sh] : 0.0f;
+                    old_m = __shfl_sync(0xFFFFFFFFu, old_m, lane & ~7);
+                    float new_m = fmaxf(old_m, tmax);
+                    float sp_prev = (old_m > -1e29f) ? __expf(old_m - new_m) : 0.0f;
+                    float p0 = v0 ? __expf(sc0 - new_m) : 0.0f;
+                    float p1 = v1 ? __expf(sc1 - new_m) : 0.0f;
+                    float tsum = p0 + p1;
+                    tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 1);
+                    tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 2);
+                    tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 4);
+
+                    __nv_bfloat162 p2 = __floats2bfloat162_rn(p0, p1);
+                    s_p_ptr[wg][sh][(tid & 7) ^ (sh & 4)] = *reinterpret_cast<const uint32_t*>(&p2);
+                    if ((tid & 7) == 0) {
+                        sm.s_scale_prev[wg][sh] = sp_prev;
+                        sm.s_max[wg][sh] = new_m;
+                        sm.s_sum[wg][sh] = sm.s_sum[wg][sh] * sp_prev + tsum;
+                    }
+                }
+                __syncthreads();
+
+                if (my_tile_active) {
+                    if (lt > 0) {
+                        float sc_lo = sm.s_scale_prev[wg][gid];
+                        float sc_hi = sm.s_scale_prev[wg][gid + 8];
+#pragma unroll
+                        for (int dt = 0; dt < 16; ++dt) {
+                            acc_lo[dt][0] *= sc_lo; acc_lo[dt][1] *= sc_lo;
+                            acc_hi[dt][0] *= sc_hi; acc_hi[dt][1] *= sc_hi;
+                        }
+                    }
+                    int p_swz = gid & 4;
+                    uint32_t pa0 = s_p_ptr[wg][gid][tid4 ^ p_swz];
+                    uint32_t pa1 = s_p_ptr[wg][gid + 8][tid4 ^ p_swz];
+                    uint32_t pa2 = s_p_ptr[wg][gid][(4 + tid4) ^ p_swz];
+                    uint32_t pa3 = s_p_ptr[wg][gid + 8][(4 + tid4) ^ p_swz];
+
+#pragma unroll
+                    for (int dp = 0; dp < 8; ++dp) {
+                        int dt0 = dp * 2;
+                        int dt1 = dt0 + 1;
+                        uint32_t vb0_0, vb1_0, vb0_1, vb1_1;
+                        mla_ldmatrix_x4_trans(
+                            vb0_0, vb1_0, vb0_1, vb1_1,
+                            &kv_cur[pv_lrow][d_u32_base + dp * 8 + pv_lcol]);
+                        mla_mma_m16n8k16_bf16_f32(
+                            acc_lo[dt0][0], acc_lo[dt0][1], acc_hi[dt0][0], acc_hi[dt0][1],
+                            pa0, pa1, pa2, pa3,
+                            vb0_0, vb1_0,
+                            acc_lo[dt0][0], acc_lo[dt0][1], acc_hi[dt0][0], acc_hi[dt0][1]);
+                        mla_mma_m16n8k16_bf16_f32(
+                            acc_lo[dt1][0], acc_lo[dt1][1], acc_hi[dt1][0], acc_hi[dt1][1],
+                            pa0, pa1, pa2, pa3,
+                            vb0_1, vb1_1,
+                            acc_lo[dt1][0], acc_lo[dt1][1], acc_hi[dt1][0], acc_hi[dt1][1]);
+                    }
+                }
+                if (cached_tiles && (lt + 1 < my_n_tiles)) __syncthreads();
+            }
+        }
+
+        if (q_active) {
+            size_t sp_slot = static_cast<size_t>(my_m) * num_splits + sp;
+            if (sm.s_sum[wg][gid] > 0.0f || sm.s_sum[wg][gid + 8] > 0.0f) {
+                float* dst_lo = split_o + (sp_slot * n_heads + h_lo) * 512 + d_warp_base;
+                float* dst_hi = split_o + (sp_slot * n_heads + h_hi) * 512 + d_warp_base;
+#pragma unroll
+                for (int dt = 0; dt < 16; ++dt) {
+                    int off = dt * 8 + tid4 * 2;
+                    *reinterpret_cast<float2*>(dst_lo + off) = make_float2(acc_lo[dt][0], acc_lo[dt][1]);
+                    *reinterpret_cast<float2*>(dst_hi + off) = make_float2(acc_hi[dt][0], acc_hi[dt][1]);
+                }
+            }
+            if ((tid & 127) < 16) {
+                int hh = tid & 15;
+                split_ml[sp_slot * n_heads + h_base + hh] = make_float2(sm.s_max[wg][hh], sm.s_sum[wg][hh]);
+            }
+        }
+    }
+    __syncthreads();
+    ds_pdl_trigger();
+}
+
+static inline int mla_groupq_max_sp_override() {
+    static int cached = -2;
+    if (cached == -2) {
+        cached = -1;
+        if (const char* env = getenv("SAGE_MLA_GROUPQ_MAX_SP")) {
+            int v = atoi(env);
+            if (v >= 1 && v <= 32) cached = v;
+        }
+    }
+    return cached;
+}
+
+static inline bool mla_groupq_16h_use_8q() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("SAGE_MLA_GROUPQ_16H_8Q");
+        cached = (env && env[0] == '1') ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+static inline int choose_mla_groupq_splits_8q(int sub_m, int topk) {
+    const int n_tiles = (topk + 15) >> 4;
+    const int split_budget = (sub_m <= 32) ? 512 : MLA_MAX_TOTAL_SPLITS;
+    int max_sp = min(32, split_budget / max(1, sub_m));
+    const int sp_override = mla_groupq_max_sp_override();
+    if (sp_override > 0) {
+        return max(1, min(max_sp, sp_override));
+    }
+    // Keep <= 4 tiles/CTA so all KV tiles stay cached in SMEM across both 4-query passes;
+    // prefer multiple-of-4 (`12` at topk=640) so `merge` hits the 4x-unrolled float4 fast path!
+    const int min_cache_sp = max(1, (n_tiles + 3) >> 2);
+    int sp = min(max_sp, min_cache_sp);
+    if (sp > 8 && (sp & 3) != 0) {
+        int sp_up = (sp + 3) & ~3;
+        if (sp_up <= max_sp) sp = sp_up;
+    }
+    return max(1, sp);
+}
+
+static inline int choose_mla_groupq_splits(int sub_m, int n_heads, int topk, int& out_q_grp) {
+    const int n_tiles = (topk + 15) >> 4;
+    out_q_grp = (sub_m % 3 == 0 && (sub_m % 8) != 0 && sub_m <= 24) ? 3 : 4;
+    const int q_groups = (sub_m + out_q_grp - 1) / out_q_grp;
+    const int h_groups = (n_heads == 64) ? 1 : max(1, n_heads >> 4);
+    const int split_budget = (sub_m <= 32) ? 512 : MLA_MAX_TOTAL_SPLITS;
+    int max_sp = min(32, split_budget / max(1, sub_m));
+    const int sp_override = mla_groupq_max_sp_override();
+    if (sp_override > 0) {
+        max_sp = min(max_sp, sp_override);
+    } else if (n_heads < 64) {
+        // Wave 44B: Narrow-TP (16h/32h) GroupQ has no 3-tile SMEM cache (`min_cache_sp = 1`);
+        // launching sp=32 spawns 64 CTAs that each run 512-thread `build_det_sched` for 1.25 tiles
+        // and dump 336 MB/step into `g_mla_split_o`! Cap `sp <= max(1, n_tiles / 4)` (`sp = 8` at topk=640)
+        // for 4x less `split_o` traffic (100% L2-resident), 4x fewer `build_det_sched`, and 4x faster `merge`!
+        const int tile_cap_sp = max(1, n_tiles >> 2);
+        max_sp = min(max_sp, tile_cap_sp);
+    }
+    const int base_ctas = q_groups * h_groups;
+    const int min_cache_sp = (n_heads == 64) ? ((n_tiles + 2) / 3) : 1;
+    int target_sp = max(min_cache_sp, (188 + base_ctas - 1) / base_ctas);
+    int sp = max(1, min(max_sp, target_sp));
+    if (sp_override <= 0 && sp >= 8 && (sp & 3) != 0) {
+        int sp4 = sp & ~3;
+        if (sp4 >= min_cache_sp) sp = sp4;
+    }
+    return sp;
+}
+
+// =============================================================================
 // Wave 35A: Opt-In Native SM120 MXFP8 QxK + Exact BF16 PxV Fused 64-Head MLA (`SAGE_MLA_FP8=1`)
 //   Uses `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0`
 //   for 2x QxK Tensor Core throughput (8 MMAs/warp vs 16 BF16 MMAs/warp) & 2x smaller Q register file
@@ -3784,9 +6974,9 @@ sparse_mla_tc_fused_mxfp8qk_kernel(
             if (comp_kv_base_raw == nullptr && topk == 128) {
                 eff_tiles = max(1, min(n_tiles, active_p_tiles));
                 win_tiles = eff_tiles;
-            } else if (comp_kv_base_raw != nullptr && topk == 640) {
+            } else if (comp_kv_base_raw != nullptr && topk > 128 && (topk & 15) == 0) {
                 win_tiles = min(8, active_p_tiles);
-                int comp_tiles = min(32, active_p_tiles);
+                int comp_tiles = min(n_tiles - 8, active_p_tiles);
                 eff_tiles = max(1, win_tiles + comp_tiles);
                 split_dual = (win_tiles < 8);
             }
@@ -4499,15 +7689,42 @@ sparse_mla_tc_fused_kv32_kernel(
 }
 
 
+static inline int choose_mla_64h_splits(int sub_m, int topk) {
+    const int n_tiles = (topk + 15) >> 4;
+    const int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, sub_m));
+    // Wave 45A: `sparse_mla_tc_splitkv_64h_stage1_kernel` runs strictly 1 CTA/SM (512t, ~96 regs/t).
+    // Fit `sp * sub_m <= 188` (floor, not ceil!) to eliminate the 192-CTA wave-2 straggler tail at
+    // `sub_m in {12, 16, 24, 32, 48}`, keep >= 2 tiles/split when `n_tiles >= 16` to avoid 1-tile
+    // `split_o` blowup, and shrink `sp` to the smallest split count with identical `tiles_per_sp`.
+    const int max_useful_sp = (n_tiles >= 16) ? (n_tiles >> 1) : n_tiles;
+    const int sm_fit_sp = max(1, 188 / max(1, sub_m));
+    const int sp_fit = max(1, min(max_useful_sp, min(max_sp, sm_fit_sp)));
+    const int tiles_per_sp = (n_tiles + sp_fit - 1) / sp_fit;
+    return max(1, (n_tiles + tiles_per_sp - 1) / tiles_per_sp);
+}
+
 static inline int choose_mla_splits(int m, int n_heads, int topk) {
     int n_tiles = (topk + 15) >> 4;
     int n_hgrp = max(1, n_heads >> 4);
     int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, m));
+    if (n_hgrp == 1 && m >= 2 && m <= 16) {
+        int ov = mla_16h_max_sp_override();
+        if (ov > 0) max_sp = min(max_sp, ov);
+    }
     int base_ctas = max(1, m) * n_hgrp;
     if (n_hgrp == 1 || m <= 2) {
         if (n_tiles == 40) {
             static constexpr int kDivs40[] = {40, 20, 10, 8, 5, 4, 2, 1};
             for (int d : kDivs40) {
+                if (d <= max_sp && d * base_ctas <= 188) return d;
+            }
+            return 1;
+        }
+        if (n_tiles == 24) {
+            // Wave 45A: Short-context `topk = 384` (24 tiles on L2..L19 in ctx_bucket 0):
+            // start at `12` (exact 2 tiles/CTA, 4x-unrolled merge) to avoid 1-tile `split_o` overhead.
+            static constexpr int kDivs24[] = {12, 8, 6, 4, 3, 2, 1};
+            for (int d : kDivs24) {
                 if (d <= max_sp && d * base_ctas <= 188) return d;
             }
             return 1;
@@ -4521,8 +7738,10 @@ static inline int choose_mla_splits(int m, int n_heads, int topk) {
         }
     }
     int want_sp = (188 + base_ctas - 1) / base_ctas;
-    int sp = min(n_tiles, min(max_sp, want_sp));
-    return max(1, sp);
+    int max_useful_sp = (n_tiles >= 16) ? (n_tiles >> 1) : n_tiles;
+    int sp = max(1, min(max_useful_sp, min(max_sp, want_sp)));
+    int tiles_per_sp = (n_tiles + sp - 1) / sp;
+    return max(1, (n_tiles + tiles_per_sp - 1) / tiles_per_sp);
 }
 
 #ifdef DS_ENABLE_TCGEN05
@@ -5308,7 +8527,7 @@ static inline int sparse_mla_attn_rope_dual_bf16_impl(
                 comp_page_table, comp_max_pages);
             return static_cast<int>(cudaGetLastError());
         }
-        if (m >= 64) {
+        if (m > 64 || (m == 64 && n_heads >= 64)) {
             return launch_mla_fused_dispatch<true, false, true, QKV>(
                 q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, max_comp_len, topk, softmax_scale, st,
@@ -5318,10 +8537,117 @@ static inline int sparse_mla_attn_rope_dual_bf16_impl(
         for (int m0 = 0; m0 < m; m0 += MLA_MAX_TOTAL_SPLITS) {
             int sub_m = min(MLA_MAX_TOTAL_SPLITS, m - m0);
             int n_tiles = (topk + 15) >> 4;
-            if (n_heads == 64 && sub_m < 64 && comp_kv_base != nullptr && n_tiles >= 8) {
-                int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, sub_m));
-                int sp = max(1, min(n_tiles, min(max_sp, (188 + sub_m - 1) / sub_m)));
-                if (sub_m == 6 && n_tiles == 40) sp = 20;
+            const bool can_groupq_split = mla_use_groupq_splitkv(sub_m, n_heads, max_comp_len)
+                && sub_m >= 2 && (sub_m < 64 || (sub_m == 64 && n_heads < 64))
+                && comp_kv_base != nullptr && n_tiles >= 8
+                && topk <= 640 && window_size <= 256
+                && (window_size + max_comp_len) < (1 << 26)
+                && seq_slots != nullptr && pos_ids != nullptr
+                && (n_heads == 64 || n_heads == 32 || n_heads == 16);
+            if (can_groupq_split && n_heads == 64) {
+                int q_grp = 4;
+                int sp = choose_mla_groupq_splits(sub_m, n_heads, topk, q_grp);
+                int q_groups = (sub_m + q_grp - 1) / q_grp;
+                const bool fast_contig = mla_groupq_fast_contig();
+                const MlaGroupQPreSchedEntry* ps_ptr = nullptr;
+                if (mla_groupq_presched_enabled() && sp >= 4 && max_comp_len > 512
+                    && q_groups <= MLA_GROUPQ_MAX_PRESCHED_GROUPS) {
+                    ps_ptr = g_mla_groupq_presched;
+                    if constexpr (sizeof(MlaGroupQPreSchedSmem) > 49152) {
+                        ensure_mla_smem_attr(reinterpret_cast<const void*>(mla_groupq_presched_kernel), sizeof(MlaGroupQPreSchedSmem));
+                    }
+                    ds_launch_pdl(
+                        mla_groupq_presched_kernel, dim3(q_groups), 512, sizeof(MlaGroupQPreSchedSmem), st,
+                        seq_slots + m0, pos_ids + m0,
+                        topk_idxs + static_cast<size_t>(m0) * topk,
+                        comp_kv_base, comp_page_table,
+                        g_mla_groupq_presched, sub_m, window_size, topk, q_grp, comp_max_pages, fast_contig);
+                }
+                auto kgq64 = sparse_mla_tc_groupq_splitkv_64h_stage1_kernel<true, true, QKV>;
+                ensure_mla_smem_attr(reinterpret_cast<const void*>(kgq64), sizeof(MlaGroupQSplitKv64hSmem));
+                const size_t smem_64h = (ps_ptr != nullptr)
+                    ? offsetof(MlaGroupQSplitKv64hSmem, s_sched_packed)
+                    : sizeof(MlaGroupQSplitKv64hSmem);
+                dim3 g1(sp, q_groups);
+                ds_launch_pdl(
+                    kgq64, g1, 512, smem_64h, st,
+                    q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
+                    win_kv_base, comp_kv_base, seq_slots + m0,
+                    topk_idxs + static_cast<size_t>(m0) * topk,
+                    cos_sin, pos_ids + m0,
+                    g_mla_split_o, g_mla_split_ml, sub_m, n_heads, rope_dim, window_size, max_comp_len,
+                    topk, sp, q_grp, softmax_scale, comp_page_table, comp_max_pages, ps_ptr, fast_contig);
+                dim3 g2(sub_m, n_heads, 2);
+                ds_launch_pdl(
+                    sparse_mla_tc_splitkv_merge_kernel<true, false>, g2, 64, 0, st,
+                    g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, o_bf16,
+                    nullptr, nullptr, m, m0, n_heads, rope_dim, 1, sp);
+            } else if (can_groupq_split && n_heads == 16 && mla_groupq_16h_use_8q()
+                       && ((sub_m >= 5 && sub_m <= 8) || (sub_m <= 32 && (sub_m & 7) == 0))
+                       && (window_size + max_comp_len) < (1 << 21)) {
+                int q_grp = 8;
+                int sp = choose_mla_groupq_splits_8q(sub_m, topk);
+                int q_groups = (sub_m + q_grp - 1) / q_grp;
+                const bool fast_contig = mla_groupq_fast_contig();
+                auto kgq16_8q = sparse_mla_tc_groupq_splitkv_16h_8q_stage1_kernel<true, true, QKV>;
+                ensure_mla_smem_attr(reinterpret_cast<const void*>(kgq16_8q), sizeof(MlaGroupQSplitKv16h8qSmem));
+                dim3 g1(sp, n_heads >> 4, q_groups);
+                ds_launch_pdl(
+                    kgq16_8q, g1, 512, sizeof(MlaGroupQSplitKv16h8qSmem), st,
+                    q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
+                    win_kv_base, comp_kv_base, seq_slots + m0,
+                    topk_idxs + static_cast<size_t>(m0) * topk,
+                    cos_sin, pos_ids + m0,
+                    g_mla_split_o, g_mla_split_ml, sub_m, n_heads, rope_dim, window_size, max_comp_len,
+                    topk, sp, q_grp, softmax_scale, comp_page_table, comp_max_pages, fast_contig);
+                dim3 g2(sub_m, n_heads, 2);
+                ds_launch_pdl(
+                    sparse_mla_tc_splitkv_merge_kernel<true, false>, g2, 64, 0, st,
+                    g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, o_bf16,
+                    nullptr, nullptr, m, m0, n_heads, rope_dim, 1, sp);
+            } else if (can_groupq_split) {
+                int q_grp = 4;
+                int sp = choose_mla_groupq_splits(sub_m, n_heads, topk, q_grp);
+                int q_groups = (sub_m + q_grp - 1) / q_grp;
+                const int h_groups = max(1, n_heads >> 4);
+                const bool fast_contig = mla_groupq_fast_contig();
+                const MlaGroupQPreSchedEntry* ps_ptr = nullptr;
+                if (mla_groupq_presched_enabled() && (sp * h_groups) >= 4 && max_comp_len > 512
+                    && q_groups <= MLA_GROUPQ_MAX_PRESCHED_GROUPS) {
+                    ps_ptr = g_mla_groupq_presched;
+                    if constexpr (sizeof(MlaGroupQPreSchedSmem) > 49152) {
+                        ensure_mla_smem_attr(reinterpret_cast<const void*>(mla_groupq_presched_kernel), sizeof(MlaGroupQPreSchedSmem));
+                    }
+                    ds_launch_pdl(
+                        mla_groupq_presched_kernel, dim3(q_groups), 512, sizeof(MlaGroupQPreSchedSmem), st,
+                        seq_slots + m0, pos_ids + m0,
+                        topk_idxs + static_cast<size_t>(m0) * topk,
+                        comp_kv_base, comp_page_table,
+                        g_mla_groupq_presched, sub_m, window_size, topk, q_grp, comp_max_pages, fast_contig);
+                }
+                auto kgq16 = sparse_mla_tc_groupq_splitkv_16h_stage1_kernel<true, true, QKV>;
+                if constexpr (sizeof(MlaGroupQSplitKv16hSmem) > 49152) {
+                    ensure_mla_smem_attr(reinterpret_cast<const void*>(kgq16), sizeof(MlaGroupQSplitKv16hSmem));
+                }
+                const size_t smem_16h = (ps_ptr != nullptr)
+                    ? offsetof(MlaGroupQSplitKv16hSmem, s_sched_packed)
+                    : sizeof(MlaGroupQSplitKv16hSmem);
+                dim3 g1(sp, h_groups, q_groups);
+                ds_launch_pdl(
+                    kgq16, g1, 512, smem_16h, st,
+                    q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
+                    win_kv_base, comp_kv_base, seq_slots + m0,
+                    topk_idxs + static_cast<size_t>(m0) * topk,
+                    cos_sin, pos_ids + m0,
+                    g_mla_split_o, g_mla_split_ml, sub_m, n_heads, rope_dim, window_size, max_comp_len,
+                    topk, sp, q_grp, softmax_scale, comp_page_table, comp_max_pages, ps_ptr, fast_contig);
+                dim3 g2(sub_m, n_heads, 2);
+                ds_launch_pdl(
+                    sparse_mla_tc_splitkv_merge_kernel<true, false>, g2, 64, 0, st,
+                    g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, o_bf16,
+                    nullptr, nullptr, m, m0, n_heads, rope_dim, 1, sp);
+            } else if (n_heads == 64 && sub_m < 64 && comp_kv_base != nullptr && n_tiles >= 8) {
+                int sp = choose_mla_64h_splits(sub_m, topk);
                 constexpr size_t SMEM_64H = sizeof(MlaWgSmem<4, QKV ? 1 : 2>);
                 auto k64 = sparse_mla_tc_splitkv_64h_stage1_kernel<true, true, QKV>;
                 if constexpr (SMEM_64H > 49152) {
@@ -5418,13 +8744,31 @@ static inline int sparse_mla_attn_rope_dual_mxfp8_impl(
                 nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, topk, softmax_scale, min_win_pos);
             return static_cast<int>(cudaGetLastError());
         }
+        // Wave 47D: Single-pass 16-head shared-KV causal sliding-window kernel for Narrow-TP4
+        // `c1` / `ctx128k` speculative decode (`m in 2..=8`, `n_heads == 16`, 20 window-only layers):
+        // loads & MXFP8-dequantizes the 128 window tokens 1x instead of `m`x, writes 0 bytes to
+        // `g_mla_split_o`, and eliminates 20 Stage-2 merge launches! Falls back automatically for
+        // non-contiguous / YOCO-masked batches inside the kernel.
+        if (mla_decode_causal_win_enabled() && comp_kv_base == nullptr && !is_bounded
+            && m >= 2 && m <= 8 && n_heads == 16 && topk == 128 && window_size >= topk + 15
+            && seq_slots != nullptr && pos_ids != nullptr) {
+            dim3 g(n_heads, 1);
+            ds_launch_pdl(
+                sparse_mla_tc_causal_window_kernel<true, true, QKV>, g, 128, 0, st,
+                q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
+                nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, topk, softmax_scale, min_win_pos);
+            return static_cast<int>(cudaGetLastError());
+        }
         // Wave 34A: Packed 2-Wave YOCO SWA prefill (`L0..L1`: comp_kv_base == nullptr, WINDOW_RING_CAP == 256,
         // topk == 128, is_bounded == false, m >= 128, n_heads == 64):
         // Complementary tile-predicated dual launch dispatches contiguous 16-Q single-seq tiles onto the
         // 16-Q shared-window 4-head Tensor Core kernel (57x fewer KV reads) and non-contiguous decode /
         // sequence-straddling tiles onto the 64-head fused Tensor Core kernel (zero scalar fallback,
         // zero cross-sequence attention corruption, 100% CUDA-Graph safe!).
-        if (comp_kv_base == nullptr && !is_bounded && m >= 128 && (n_heads & 63) == 0 &&
+        // Wave 34A / Wave 49: Gate dual `4h_kernel` + `fused` launch to `m >= 256` (2-Wave YOCO
+        // prefill with >=64 contiguous tokens/seq), avoiding 20 wasted empty `4h_kernel` launches
+        // on `c64` `K=7` decode (`m == 128`, 8 tokens/seq < 16)!
+        if (comp_kv_base == nullptr && !is_bounded && m >= 256 && (n_heads & 63) == 0 &&
             o_groups * 8 == n_heads && topk >= 32 && window_size >= topk + 15 &&
             seq_slots != nullptr && pos_ids != nullptr) {
             auto k4h = sparse_mla_tc_causal_window_4h_kernel<true, true, QKV, true>;
@@ -5455,7 +8799,7 @@ static inline int sparse_mla_attn_rope_dual_mxfp8_impl(
                 comp_page_table, comp_max_pages);
             return static_cast<int>(cudaGetLastError());
         }
-        if (m >= 64) {
+        if (m > 64 || (m == 64 && n_heads >= 64)) {
             return launch_mla_fused_dispatch<true, true, true, QKV>(
                 q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, st,
@@ -5466,10 +8810,117 @@ static inline int sparse_mla_attn_rope_dual_mxfp8_impl(
             int sub_m = min(MLA_MAX_TOTAL_SPLITS, m - m0);
             int n_tiles = (topk + 15) >> 4;
             int sp;
-            if (n_heads == 64 && sub_m < 64 && comp_kv_base != nullptr && n_tiles >= 8) {
-                int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, sub_m));
-                sp = max(1, min(n_tiles, min(max_sp, (188 + sub_m - 1) / sub_m)));
-                if (sub_m == 6 && n_tiles == 40) sp = 20;
+            const bool can_groupq_split = mla_use_groupq_splitkv(sub_m, n_heads, max_comp_len)
+                && sub_m >= 2 && (sub_m < 64 || (sub_m == 64 && n_heads < 64))
+                && comp_kv_base != nullptr && n_tiles >= 8
+                && topk <= 640 && window_size <= 256
+                && (window_size + max_comp_len) < (1 << 26)
+                && seq_slots != nullptr && pos_ids != nullptr
+                && (n_heads == 64 || n_heads == 32 || n_heads == 16);
+            if (can_groupq_split && n_heads == 64) {
+                int q_grp = 4;
+                sp = choose_mla_groupq_splits(sub_m, n_heads, topk, q_grp);
+                int q_groups = (sub_m + q_grp - 1) / q_grp;
+                const bool fast_contig = mla_groupq_fast_contig();
+                const MlaGroupQPreSchedEntry* ps_ptr = nullptr;
+                if (mla_groupq_presched_enabled() && sp >= 4 && max_comp_len > 512
+                    && q_groups <= MLA_GROUPQ_MAX_PRESCHED_GROUPS) {
+                    ps_ptr = g_mla_groupq_presched;
+                    if constexpr (sizeof(MlaGroupQPreSchedSmem) > 49152) {
+                        ensure_mla_smem_attr(reinterpret_cast<const void*>(mla_groupq_presched_kernel), sizeof(MlaGroupQPreSchedSmem));
+                    }
+                    ds_launch_pdl(
+                        mla_groupq_presched_kernel, dim3(q_groups), 512, sizeof(MlaGroupQPreSchedSmem), st,
+                        seq_slots + m0, pos_ids + m0,
+                        topk_idxs + static_cast<size_t>(m0) * topk,
+                        comp_kv_base, comp_page_table,
+                        g_mla_groupq_presched, sub_m, window_size, topk, q_grp, comp_max_pages, fast_contig);
+                }
+                auto kgq64 = sparse_mla_tc_groupq_splitkv_64h_stage1_kernel<true, true, QKV>;
+                ensure_mla_smem_attr(reinterpret_cast<const void*>(kgq64), sizeof(MlaGroupQSplitKv64hSmem));
+                const size_t smem_64h = (ps_ptr != nullptr)
+                    ? offsetof(MlaGroupQSplitKv64hSmem, s_sched_packed)
+                    : sizeof(MlaGroupQSplitKv64hSmem);
+                dim3 g1(sp, q_groups);
+                ds_launch_pdl(
+                    kgq64, g1, 512, smem_64h, st,
+                    q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
+                    win_kv_base, comp_kv_base, seq_slots + m0,
+                    topk_idxs + static_cast<size_t>(m0) * topk,
+                    cos_sin, pos_ids + m0,
+                    g_mla_split_o, g_mla_split_ml, sub_m, n_heads, rope_dim, window_size, max_comp_len,
+                    topk, sp, q_grp, softmax_scale, comp_page_table, comp_max_pages, ps_ptr, fast_contig);
+                dim3 g2(sub_m, n_heads, 2);
+                ds_launch_pdl(
+                    sparse_mla_tc_splitkv_merge_kernel<true, true>, g2, 64, 0, st,
+                    g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, nullptr,
+                    dst_fp8, dst_sf, m, m0, n_heads, rope_dim, o_groups, sp);
+            } else if (can_groupq_split && n_heads == 16 && mla_groupq_16h_use_8q()
+                       && ((sub_m >= 5 && sub_m <= 8) || (sub_m <= 32 && (sub_m & 7) == 0))
+                       && (window_size + max_comp_len) < (1 << 21)) {
+                int q_grp = 8;
+                sp = choose_mla_groupq_splits_8q(sub_m, topk);
+                int q_groups = (sub_m + q_grp - 1) / q_grp;
+                const bool fast_contig = mla_groupq_fast_contig();
+                auto kgq16_8q = sparse_mla_tc_groupq_splitkv_16h_8q_stage1_kernel<true, true, QKV>;
+                ensure_mla_smem_attr(reinterpret_cast<const void*>(kgq16_8q), sizeof(MlaGroupQSplitKv16h8qSmem));
+                dim3 g1(sp, n_heads >> 4, q_groups);
+                ds_launch_pdl(
+                    kgq16_8q, g1, 512, sizeof(MlaGroupQSplitKv16h8qSmem), st,
+                    q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
+                    win_kv_base, comp_kv_base, seq_slots + m0,
+                    topk_idxs + static_cast<size_t>(m0) * topk,
+                    cos_sin, pos_ids + m0,
+                    g_mla_split_o, g_mla_split_ml, sub_m, n_heads, rope_dim, window_size, max_comp_len,
+                    topk, sp, q_grp, softmax_scale, comp_page_table, comp_max_pages, fast_contig);
+                dim3 g2(sub_m, n_heads, 2);
+                ds_launch_pdl(
+                    sparse_mla_tc_splitkv_merge_kernel<true, true>, g2, 64, 0, st,
+                    g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, nullptr,
+                    dst_fp8, dst_sf, m, m0, n_heads, rope_dim, o_groups, sp);
+            } else if (can_groupq_split) {
+                int q_grp = 4;
+                sp = choose_mla_groupq_splits(sub_m, n_heads, topk, q_grp);
+                int q_groups = (sub_m + q_grp - 1) / q_grp;
+                const int h_groups = max(1, n_heads >> 4);
+                const bool fast_contig = mla_groupq_fast_contig();
+                const MlaGroupQPreSchedEntry* ps_ptr = nullptr;
+                if (mla_groupq_presched_enabled() && (sp * h_groups) >= 4 && max_comp_len > 512
+                    && q_groups <= MLA_GROUPQ_MAX_PRESCHED_GROUPS) {
+                    ps_ptr = g_mla_groupq_presched;
+                    if constexpr (sizeof(MlaGroupQPreSchedSmem) > 49152) {
+                        ensure_mla_smem_attr(reinterpret_cast<const void*>(mla_groupq_presched_kernel), sizeof(MlaGroupQPreSchedSmem));
+                    }
+                    ds_launch_pdl(
+                        mla_groupq_presched_kernel, dim3(q_groups), 512, sizeof(MlaGroupQPreSchedSmem), st,
+                        seq_slots + m0, pos_ids + m0,
+                        topk_idxs + static_cast<size_t>(m0) * topk,
+                        comp_kv_base, comp_page_table,
+                        g_mla_groupq_presched, sub_m, window_size, topk, q_grp, comp_max_pages, fast_contig);
+                }
+                auto kgq16 = sparse_mla_tc_groupq_splitkv_16h_stage1_kernel<true, true, QKV>;
+                if constexpr (sizeof(MlaGroupQSplitKv16hSmem) > 49152) {
+                    ensure_mla_smem_attr(reinterpret_cast<const void*>(kgq16), sizeof(MlaGroupQSplitKv16hSmem));
+                }
+                const size_t smem_16h = (ps_ptr != nullptr)
+                    ? offsetof(MlaGroupQSplitKv16hSmem, s_sched_packed)
+                    : sizeof(MlaGroupQSplitKv16hSmem);
+                dim3 g1(sp, h_groups, q_groups);
+                ds_launch_pdl(
+                    kgq16, g1, 512, smem_16h, st,
+                    q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
+                    win_kv_base, comp_kv_base, seq_slots + m0,
+                    topk_idxs + static_cast<size_t>(m0) * topk,
+                    cos_sin, pos_ids + m0,
+                    g_mla_split_o, g_mla_split_ml, sub_m, n_heads, rope_dim, window_size, max_comp_len,
+                    topk, sp, q_grp, softmax_scale, comp_page_table, comp_max_pages, ps_ptr, fast_contig);
+                dim3 g2(sub_m, n_heads, 2);
+                ds_launch_pdl(
+                    sparse_mla_tc_splitkv_merge_kernel<true, true>, g2, 64, 0, st,
+                    g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, nullptr,
+                    dst_fp8, dst_sf, m, m0, n_heads, rope_dim, o_groups, sp);
+            } else if (n_heads == 64 && sub_m < 64 && comp_kv_base != nullptr && n_tiles >= 8) {
+                sp = choose_mla_64h_splits(sub_m, topk);
                 constexpr size_t SMEM_64H = sizeof(MlaWgSmem<4, QKV ? 1 : 2>);
                 auto k64 = sparse_mla_tc_splitkv_64h_stage1_kernel<true, true, QKV>;
                 if constexpr (SMEM_64H > 49152) {

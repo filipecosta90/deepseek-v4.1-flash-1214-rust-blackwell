@@ -81,6 +81,42 @@ fn cp_phase_profile_enabled() -> bool {
     })
 }
 
+/// Returns `true` unless `SAGE_IDX_SHORT_CTX_FAST` is explicitly disabled (`"0"` or `"false"`).
+/// Must stay in lockstep with `idx_use_short_ctx_fast()` in `ds_norm_rope.cu`.
+#[inline]
+fn idx_short_ctx_fast_env_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_IDX_SHORT_CTX_FAST")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// Transposes coalesced `[lid][bounce_slot]` `WindowBlock` staging into `[bounce_slot][lid]` primary layout.
+fn transpose_coalesced_win_blocks(
+    window_kv: &mut [u8],
+    win_stage_off: usize,
+    n_blks: usize,
+    enc_layers: usize,
+    blk_bytes: usize,
+    win_blk_bytes: usize,
+) {
+    use rayon::prelude::*;
+    let (primary, stage) = window_kv.split_at_mut(win_stage_off);
+    let layer_stride = MAX_WIN_BOUNCE_SLOTS * blk_bytes;
+    primary[..n_blks * win_blk_bytes]
+        .par_chunks_exact_mut(win_blk_bytes)
+        .enumerate()
+        .for_each(|(bounce_slot, dst_blk)| {
+            for lid in 0..enc_layers {
+                let src_off = lid * layer_stride + bounce_slot * blk_bytes;
+                let dst_off = lid * blk_bytes;
+                dst_blk[dst_off..dst_off + blk_bytes]
+                    .copy_from_slice(&stage[src_off..src_off + blk_bytes]);
+            }
+        });
+}
+
 /// Per-(layer, strip) GPU timing checkpoints for `SAGE_PHASE_PROFILE=1` in `CP4`.
 struct CpProfSlice {
     ev: [CudaEvent; 13],
@@ -437,7 +473,7 @@ impl Gb300ModelRunner {
                 )
             };
 
-            // 2. Sliced grouped wo_a + K-sliced wo_b
+            // 2. Sliced grouped wo_a + K-sliced wo_b (boot-time `wo_b_tp` when materialized).
             let _ = unsafe {
                 ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
                     l0.wo_a.weight.as_ptr().add(wo_a_w_off),
@@ -450,43 +486,59 @@ impl Gb300ModelRunner {
                     s,
                 )
             };
-            let wo_b_sf_bytes = unsafe {
-                ffi::ds_fp8_swizzled_scale_bytes(count_i32(l0.wo_b.n), count_i32(wo_b_k_len))
-            };
-            if let Ok((w_tmp, sf_tmp)) = carve_q_tail_fp8_slice(
-                q_base,
-                q_bytes,
-                ps.o_lora.as_ptr().cast(),
-                ps.o_lora.len() * std::mem::size_of::<u16>(),
-                l0.wo_b.n * wo_b_k_len,
-                wo_b_sf_bytes,
-                "warm_tp_wo_b",
-            ) {
-                let _ = unsafe {
-                    ffi::ds_extract_fp8_kslice_and_swizzle(
-                        l0.wo_b.weight.as_ptr().cast(),
-                        l0.wo_b.scale.as_ptr().cast(),
-                        w_tmp.cast(),
-                        sf_tmp.cast(),
-                        count_i32(l0.wo_b.n),
-                        count_i32(l0.wo_b.k),
-                        count_i32(wo_b_k_start),
-                        count_i32(wo_b_k_len),
-                        s,
-                    )
-                };
+            if let Some(ref w_tp) = l0.wo_b_tp {
+                // SAFETY: `w_tp` is a live boot-time K-sliced MXFP8 weight matching `[5120, wo_b_k_len]`.
                 let _ = unsafe {
                     ffi::ds_cublaslt_mxfp8_gemm_bf16(
                         ps.o_lora.as_ptr(),
-                        w_tmp,
-                        sf_tmp,
+                        w_tp.weight.as_ptr(),
+                        w_tp.scale_swizzled.as_ptr(),
                         ps.sub_out.as_ptr().cast_mut(),
                         sm,
-                        count_i32(l0.wo_b.n),
-                        count_i32(wo_b_k_len),
+                        count_i32(w_tp.n),
+                        count_i32(w_tp.k),
                         s,
                     )
                 };
+            } else {
+                let wo_b_sf_bytes = unsafe {
+                    ffi::ds_fp8_swizzled_scale_bytes(count_i32(l0.wo_b.n), count_i32(wo_b_k_len))
+                };
+                if let Ok((w_tmp, sf_tmp)) = carve_q_tail_fp8_slice(
+                    q_base,
+                    q_bytes,
+                    ps.o_lora.as_ptr().cast(),
+                    ps.o_lora.len() * std::mem::size_of::<u16>(),
+                    l0.wo_b.n * wo_b_k_len,
+                    wo_b_sf_bytes,
+                    "warm_tp_wo_b",
+                ) {
+                    let _ = unsafe {
+                        ffi::ds_extract_fp8_kslice_and_swizzle(
+                            l0.wo_b.weight.as_ptr().cast(),
+                            l0.wo_b.scale.as_ptr().cast(),
+                            w_tmp.cast(),
+                            sf_tmp.cast(),
+                            count_i32(l0.wo_b.n),
+                            count_i32(l0.wo_b.k),
+                            count_i32(wo_b_k_start),
+                            count_i32(wo_b_k_len),
+                            s,
+                        )
+                    };
+                    let _ = unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                            ps.o_lora.as_ptr(),
+                            w_tmp,
+                            sf_tmp,
+                            ps.sub_out.as_ptr().cast_mut(),
+                            sm,
+                            count_i32(l0.wo_b.n),
+                            count_i32(wo_b_k_len),
+                            s,
+                        )
+                    };
+                }
             }
 
             // 3. Sliced shared expert (boot-time `shared_w{13,2}_tp` when available, else on-the-fly extract).
@@ -856,21 +908,37 @@ impl Gb300ModelRunner {
                         s,
                     )
                 };
-                let _ = unsafe {
-                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-                        ps.qr.as_ptr(),
-                        qr_kv_stride,
-                        l0.q_norm.as_ptr(),
-                        idx.wq_b.weight.as_ptr(),
-                        idx.wq_b.scale_swizzled.as_ptr(),
-                        ps.idx_q_bf16.as_ptr().cast_mut(),
-                        sm,
-                        count_i32(idx.wq_b.n),
-                        count_i32(idx.wq_b.k),
-                        ds41::RMS_NORM_EPS,
-                        s,
-                    )
-                };
+                if idx.wq_b.k == ds41::Q_LORA_RANK {
+                    // SAFETY: `l0.wq_b` warmup populated `act_fp8/act_sf`; pre-warms prequant `idx.wq_b` plan.
+                    let _ = unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                            idx.wq_b.weight.as_ptr(),
+                            idx.wq_b.scale_swizzled.as_ptr(),
+                            ps.idx_q_bf16.as_ptr().cast_mut(),
+                            sm,
+                            count_i32(idx.wq_b.n),
+                            count_i32(idx.wq_b.k),
+                            s,
+                        )
+                    };
+                } else {
+                    // SAFETY: fallback warmup when `idx.wq_b.k != Q_LORA_RANK`.
+                    let _ = unsafe {
+                        ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                            ps.qr.as_ptr(),
+                            qr_kv_stride,
+                            l0.q_norm.as_ptr(),
+                            idx.wq_b.weight.as_ptr(),
+                            idx.wq_b.scale_swizzled.as_ptr(),
+                            ps.idx_q_bf16.as_ptr().cast_mut(),
+                            sm,
+                            count_i32(idx.wq_b.n),
+                            count_i32(idx.wq_b.k),
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    };
+                }
             }
             self.warmed_cp_prefill_m.insert(wm);
         }
@@ -1254,10 +1322,12 @@ impl Gb300ModelRunner {
                 CudaEvent::new_timed()?,
                 CudaEvent::new_timed()?,
                 CudaEvent::new_timed()?,
+                CudaEvent::new_timed()?,
             ))
         } else {
             None
         };
+        let mut cp_win_d2h_done_ev: Option<CudaEvent> = None;
         if use_cp_prefill {
             let cp_layer_end = if cp_decoder {
                 yoco.active_layers
@@ -1265,7 +1335,7 @@ impl Gb300ModelRunner {
                 yoco.active_layers.min(ENC_SWA_LAYERS)
             };
             cp_prof_layers = cp_layer_end;
-            if let Some((ref ev_start, _, _)) = cp_prof_chunk_evs {
+            if let Some((ref ev_start, _, _, _)) = cp_prof_chunk_evs {
                 cp_prof_slices.reserve(cp_layer_end * cp_strips.len());
                 ev_start.record(&self.stream)?;
             }
@@ -2061,84 +2131,7 @@ impl Gb300ModelRunner {
                         if is_dead {
                             continue;
                         }
-                        if my_k > 0 {
-                            check_cuda(
-                                unsafe {
-                                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-                                        prefill.qr.as_ptr(),
-                                        qr_kv_stride,
-                                        layer.q_norm.as_ptr(),
-                                        layer.wq_b.weight.as_ptr(),
-                                        layer.wq_b.scale_swizzled.as_ptr(),
-                                        prefill.q_bf16_ptr(),
-                                        sm,
-                                        count_i32(layer.wq_b.n),
-                                        count_i32(ds41::Q_LORA_RANK),
-                                        ds41::RMS_NORM_EPS,
-                                        s,
-                                    )
-                                },
-                                "cp_prefill_wq_b_full",
-                            )?;
-                            check_cuda(
-                                unsafe {
-                                    ffi::ds_cublaslt_bf16_gemm_f32(
-                                        h_norm_local,
-                                        idx.weights_proj.as_ptr(),
-                                        prefill.idx_w_f32.as_ptr().cast_mut(),
-                                        sm,
-                                        count_i32(ds41::INDEX_N_HEADS),
-                                        d,
-                                        s,
-                                    )
-                                },
-                                "cp_prefill_indexer_weights_proj",
-                            )?;
-                            check_cuda(
-                                unsafe {
-                                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-                                        prefill.qr.as_ptr(),
-                                        qr_kv_stride,
-                                        layer.q_norm.as_ptr(),
-                                        idx.wq_b.weight.as_ptr(),
-                                        idx.wq_b.scale_swizzled.as_ptr(),
-                                        prefill.idx_q_bf16.as_ptr().cast_mut(),
-                                        sm,
-                                        count_i32(idx.wq_b.n),
-                                        count_i32(idx.wq_b.k),
-                                        ds41::RMS_NORM_EPS,
-                                        s,
-                                    )
-                                },
-                                "cp_prefill_indexer_wq_b",
-                            )?;
-                            check_cuda(
-                                unsafe {
-                                    ffi::ds_rope_bf16(
-                                        prefill.idx_q_bf16.as_ptr().cast_mut(),
-                                        rope_ptr,
-                                        pos_s,
-                                        sm,
-                                        count_i32(ds41::INDEX_N_HEADS),
-                                        count_i32(ds41::INDEX_HEAD_DIM),
-                                        count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                        0,
-                                        s,
-                                    )
-                                },
-                                "cp_prefill_indexer_rope_q",
-                            )?;
-                        }
-                        if let Some(pi) = prof_idx {
-                            cp_prof_slices[pi].ev[4].record(&self.stream)?;
-                        }
-                        if paged_kv_ag_pending {
-                            self.ev_fork_shared.wait_on(&self.stream)?;
-                        }
-                        if let Some(pi) = prof_idx {
-                            cp_prof_slices[pi].ev[5].record(&self.stream)?;
-                        }
-                        if my_k > 0 {
+                        let comp_idx_plan = if my_k > 0 {
                             let cand_mode = match lid {
                                 ds41::CANDIDATE_SOURCE_LAYER_ID => 1,
                                 layer_id if layer_id > ds41::CANDIDATE_SOURCE_LAYER_ID => 2,
@@ -2160,6 +2153,129 @@ impl Gb300ModelRunner {
                                     prefill.idx_score_scratch.len(),
                                     prefill.cand_block_scores.len(),
                                 );
+                            Some((
+                                cand_mode,
+                                max_cand_blocks,
+                                score_stride,
+                                cand_block_stride,
+                                idx_batch,
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some((_, _, score_stride, _, _)) = comp_idx_plan {
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                        prefill.qr.as_ptr(),
+                                        qr_kv_stride,
+                                        layer.q_norm.as_ptr(),
+                                        layer.wq_b.weight.as_ptr(),
+                                        layer.wq_b.scale_swizzled.as_ptr(),
+                                        prefill.q_bf16_ptr(),
+                                        sm,
+                                        count_i32(layer.wq_b.n),
+                                        count_i32(ds41::Q_LORA_RANK),
+                                        ds41::RMS_NORM_EPS,
+                                        s,
+                                    )
+                                },
+                                "cp_prefill_wq_b_full",
+                            )?;
+                            // Wave 43C-2: Skip `idx.wq_b + weights_proj + idx_rope` when
+                            // `score_stride <= INDEX_TOPK` (all compressed keys selected exact!).
+                            let skip_idx_proj = idx_short_ctx_fast_env_enabled()
+                                && score_stride <= ds41::INDEX_TOPK;
+                            if !skip_idx_proj {
+                                // Wave 43B-3: Reuse `rmsnorm(qr, q_norm)` MXFP8 activations left hot in
+                                // `lt_ctx().act_fp8/act_sf` by `wq_b_full` (100% bit-exact, skips redundant norm!).
+                                if idx.wq_b.k == ds41::Q_LORA_RANK {
+                                    check_cuda(
+                                        // SAFETY: `wq_b_full` immediately above wrote exact MXFP8 `rmsnorm(qr, q_norm)`
+                                        // for `sm` rows x `Q_LORA_RANK` into main `act_fp8/act_sf` on `s`.
+                                        unsafe {
+                                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                                                idx.wq_b.weight.as_ptr(),
+                                                idx.wq_b.scale_swizzled.as_ptr(),
+                                                prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                                sm,
+                                                count_i32(idx.wq_b.n),
+                                                count_i32(idx.wq_b.k),
+                                                s,
+                                            )
+                                        },
+                                        "cp_prefill_indexer_wq_b_prequant",
+                                    )?;
+                                } else {
+                                    check_cuda(
+                                        // SAFETY: fallback when `idx.wq_b.k != Q_LORA_RANK`.
+                                        unsafe {
+                                            ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                                prefill.qr.as_ptr(),
+                                                qr_kv_stride,
+                                                layer.q_norm.as_ptr(),
+                                                idx.wq_b.weight.as_ptr(),
+                                                idx.wq_b.scale_swizzled.as_ptr(),
+                                                prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                                sm,
+                                                count_i32(idx.wq_b.n),
+                                                count_i32(idx.wq_b.k),
+                                                ds41::RMS_NORM_EPS,
+                                                s,
+                                            )
+                                        },
+                                        "cp_prefill_indexer_wq_b",
+                                    )?;
+                                }
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_cublaslt_bf16_gemm_f32(
+                                            h_norm_local,
+                                            idx.weights_proj.as_ptr(),
+                                            prefill.idx_w_f32.as_ptr().cast_mut(),
+                                            sm,
+                                            count_i32(ds41::INDEX_N_HEADS),
+                                            d,
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_indexer_weights_proj",
+                                )?;
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_rope_bf16(
+                                            prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                            rope_ptr,
+                                            pos_s,
+                                            sm,
+                                            count_i32(ds41::INDEX_N_HEADS),
+                                            count_i32(ds41::INDEX_HEAD_DIM),
+                                            count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                            0,
+                                            s,
+                                        )
+                                    },
+                                    "cp_prefill_indexer_rope_q",
+                                )?;
+                            }
+                        }
+                        if let Some(pi) = prof_idx {
+                            cp_prof_slices[pi].ev[4].record(&self.stream)?;
+                        }
+                        if paged_kv_ag_pending {
+                            self.ev_fork_shared.wait_on(&self.stream)?;
+                        }
+                        if let Some(pi) = prof_idx {
+                            cp_prof_slices[pi].ev[5].record(&self.stream)?;
+                        }
+                        if let Some((
+                            cand_mode,
+                            max_cand_blocks,
+                            score_stride,
+                            cand_block_stride,
+                            idx_batch,
+                        )) = comp_idx_plan
+                        {
                             let mut off = 0usize;
                             while off < my_k {
                                 let sub = (my_k - off).min(idx_batch);
@@ -2254,54 +2370,6 @@ impl Gb300ModelRunner {
                         }
                         if !is_dead && my_k > 0 {
                             if let Some(ref idx) = layer.indexer {
-                                check_cuda(
-                                    unsafe {
-                                        ffi::ds_cublaslt_bf16_gemm_f32(
-                                            h_norm_local,
-                                            idx.weights_proj.as_ptr(),
-                                            prefill.idx_w_f32.as_ptr().cast_mut(),
-                                            sm,
-                                            count_i32(ds41::INDEX_N_HEADS),
-                                            d,
-                                            s,
-                                        )
-                                    },
-                                    "cp_prefill_indexer_weights_proj",
-                                )?;
-                                check_cuda(
-                                    unsafe {
-                                        ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-                                            prefill.qr.as_ptr(),
-                                            qr_kv_stride,
-                                            layer.q_norm.as_ptr(),
-                                            idx.wq_b.weight.as_ptr(),
-                                            idx.wq_b.scale_swizzled.as_ptr(),
-                                            prefill.idx_q_bf16.as_ptr().cast_mut(),
-                                            sm,
-                                            count_i32(idx.wq_b.n),
-                                            count_i32(idx.wq_b.k),
-                                            ds41::RMS_NORM_EPS,
-                                            s,
-                                        )
-                                    },
-                                    "cp_prefill_indexer_wq_b",
-                                )?;
-                                check_cuda(
-                                    unsafe {
-                                        ffi::ds_rope_bf16(
-                                            prefill.idx_q_bf16.as_ptr().cast_mut(),
-                                            rope_ptr,
-                                            pos_s,
-                                            sm,
-                                            count_i32(ds41::INDEX_N_HEADS),
-                                            count_i32(ds41::INDEX_HEAD_DIM),
-                                            count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                            0,
-                                            s,
-                                        )
-                                    },
-                                    "cp_prefill_indexer_rope_q",
-                                )?;
                                 let cand_mode = match lid {
                                     ds41::CANDIDATE_SOURCE_LAYER_ID => 1,
                                     layer_id if layer_id > ds41::CANDIDATE_SOURCE_LAYER_ID => 2,
@@ -2323,6 +2391,80 @@ impl Gb300ModelRunner {
                                         prefill.idx_score_scratch.len(),
                                         prefill.cand_block_scores.len(),
                                     );
+                                let skip_idx_proj = idx_short_ctx_fast_env_enabled()
+                                    && score_stride <= ds41::INDEX_TOPK;
+                                if !skip_idx_proj {
+                                    // Wave 43B-3: Reuse `rmsnorm(qr, q_norm)` MXFP8 activations left hot in
+                                    // `lt_ctx().act_fp8/act_sf` by `wq_b_full` above (100% bit-exact!).
+                                    if idx.wq_b.k == ds41::Q_LORA_RANK {
+                                        check_cuda(
+                                            // SAFETY: `wq_b_full` immediately above wrote exact MXFP8 `rmsnorm(qr, q_norm)`
+                                            // for `sm` rows x `Q_LORA_RANK` into main `act_fp8/act_sf` on `s`.
+                                            unsafe {
+                                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                                                    idx.wq_b.weight.as_ptr(),
+                                                    idx.wq_b.scale_swizzled.as_ptr(),
+                                                    prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                                    sm,
+                                                    count_i32(idx.wq_b.n),
+                                                    count_i32(idx.wq_b.k),
+                                                    s,
+                                                )
+                                            },
+                                            "cp_prefill_indexer_wq_b_prequant",
+                                        )?;
+                                    } else {
+                                        check_cuda(
+                                            // SAFETY: fallback when `idx.wq_b.k != Q_LORA_RANK`.
+                                            unsafe {
+                                                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                                    prefill.qr.as_ptr(),
+                                                    qr_kv_stride,
+                                                    layer.q_norm.as_ptr(),
+                                                    idx.wq_b.weight.as_ptr(),
+                                                    idx.wq_b.scale_swizzled.as_ptr(),
+                                                    prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                                    sm,
+                                                    count_i32(idx.wq_b.n),
+                                                    count_i32(idx.wq_b.k),
+                                                    ds41::RMS_NORM_EPS,
+                                                    s,
+                                                )
+                                            },
+                                            "cp_prefill_indexer_wq_b",
+                                        )?;
+                                    }
+                                    check_cuda(
+                                        unsafe {
+                                            ffi::ds_cublaslt_bf16_gemm_f32(
+                                                h_norm_local,
+                                                idx.weights_proj.as_ptr(),
+                                                prefill.idx_w_f32.as_ptr().cast_mut(),
+                                                sm,
+                                                count_i32(ds41::INDEX_N_HEADS),
+                                                d,
+                                                s,
+                                            )
+                                        },
+                                        "cp_prefill_indexer_weights_proj",
+                                    )?;
+                                    check_cuda(
+                                        unsafe {
+                                            ffi::ds_rope_bf16(
+                                                prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                                rope_ptr,
+                                                pos_s,
+                                                sm,
+                                                count_i32(ds41::INDEX_N_HEADS),
+                                                count_i32(ds41::INDEX_HEAD_DIM),
+                                                count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                                0,
+                                                s,
+                                            )
+                                        },
+                                        "cp_prefill_indexer_rope_q",
+                                    )?;
+                                }
                                 let mut off = 0usize;
                                 while off < my_k {
                                     let sub = (my_k - off).min(idx_batch);
@@ -2719,7 +2861,8 @@ impl Gb300ModelRunner {
                         cp_prof_slices[pi].ev[9].record(&self.stream)?;
                     }
 
-                    // Carve `moe_act_ptr` from the unused upper tail of `prefill.h_hc`
+                    // Carve `moe_act_ptr` (and disjoint `nvf4_routed_dst` for Wave 43B-3 tiled-signal
+                    // `NVFP4 W2 || Ring-Tiled Q8-RS`) from the unused upper tail of `prefill.h_hc`
                     // (strictly disjoint from live `h_a[0..cp_total_my_k)`!).
                     let moe_act_need_bytes = (strip_k
                         * ds41::NUM_EXPERTS_PER_TOK
@@ -2727,8 +2870,19 @@ impl Gb300ModelRunner {
                         .next_multiple_of(256);
                     let local_routed_need_bytes =
                         (my_k * d_u * std::mem::size_of::<u16>()).next_multiple_of(256);
+                    // SAFETY: host-side static lookup returning device control pointer owned by P2P subsystem.
+                    let nvf4_w2_ctrl = unsafe { ffi::ds_p2p_get_w2_ctrl_ptr(count_i32(rank)) };
+                    let use_nvf4_tiled_w2_rs = !use_4slice_w2_rs
+                        && prefill_nvf4 != 0
+                        && d_u == 5120
+                        && self.dp_scratch.is_some()
+                        && !nvf4_w2_ctrl.is_null()
+                        && live_h_a_bytes + moe_act_need_bytes + local_routed_need_bytes
+                            <= h_hc_bytes;
                     let tail_need_bytes = if use_4slice_w2_rs {
                         moe_act_need_bytes
+                    } else if use_nvf4_tiled_w2_rs {
+                        moe_act_need_bytes + local_routed_need_bytes
                     } else {
                         moe_act_need_bytes.max(local_routed_need_bytes)
                     };
@@ -2736,14 +2890,30 @@ impl Gb300ModelRunner {
                         live_h_a_bytes + tail_need_bytes <= h_hc_bytes,
                         "cp_prefill h_hc tail carve overflow: live={live_h_a_bytes} + tail={tail_need_bytes} > {h_hc_bytes}"
                     );
+                    let moe_act_off = (h_hc_bytes - tail_need_bytes) & !255;
                     let moe_act_ptr = unsafe {
                         prefill
                             .h_hc
                             .as_ptr()
                             .cast_mut()
                             .cast::<u8>()
-                            .add((h_hc_bytes - tail_need_bytes) & !255)
+                            .add(moe_act_off)
                             .cast::<u16>()
+                    };
+                    let nvf4_routed_dst = if use_nvf4_tiled_w2_rs {
+                        // SAFETY: `moe_act_off + moe_act_need_bytes + local_routed_need_bytes <= h_hc_bytes`
+                        // and `moe_act_need_bytes` is 256B-aligned, strictly disjoint from `moe_act_ptr` and `h_a`.
+                        unsafe {
+                            prefill
+                                .h_hc
+                                .as_ptr()
+                                .cast_mut()
+                                .cast::<u8>()
+                                .add(moe_act_off + moe_act_need_bytes)
+                                .cast::<u16>()
+                        }
+                    } else {
+                        moe_act_ptr
                     };
                     let partials = prefill.q_or_shared.as_ptr().cast_mut();
                     let topk_e = count_i32(ds41::NUM_EXPERTS_PER_TOK);
@@ -2828,6 +2998,142 @@ impl Gb300ModelRunner {
                         dp.ev_rs_done.record(&self.swap_stream)?;
                         dp.ev_rs_done.wait_on(&self.stream)?;
                         dst
+                    } else if use_nvf4_tiled_w2_rs {
+                        // Wave 43B-3: Overlapped 4/2-slice Tiled-Signal `NVFP4 W2 || Ring-Tiled Q8-RS`!
+                        // `aux_stream` zeros `prefill.sub_out` behind `W13` and runs `hc_ffn_mixes`;
+                        // single slice-major `NVFP4 W2` launch signals `w2_ctrl[24..]` per slice while
+                        // `swap_stream` concurrently runs Ring-Tiled Q8-RS into disjoint `nvf4_routed_dst`!
+                        self.ev_fork_attn.record(&self.stream)?;
+                        self.ev_fork_attn.wait_on(&self.aux_stream)?;
+                        check_cuda(
+                            // SAFETY: `prefill.sub_out` is sized for `>= strip_k * d_u` BF16 elements on `aux`.
+                            unsafe {
+                                ffi::ds_cuda_memset_async(
+                                    prefill.sub_out.as_ptr().cast_mut().cast(),
+                                    0,
+                                    strip_k * d_u * std::mem::size_of::<u16>(),
+                                    aux,
+                                )
+                            },
+                            "cp_prefill_zero_rs_work_bf16",
+                        )?;
+                        self.ev_join_ffn.record(&self.aux_stream)?;
+                        if need_hc_ffn_mixes {
+                            check_cuda(
+                                // SAFETY: reads `h_b_strip`, writes `pm_a_s/post_s/comb_s` (disjoint from MoE).
+                                unsafe {
+                                    ffi::ds_hc_mixes_sinkhorn_bf16(
+                                        h_b_strip,
+                                        layer.hc_ffn_fn.as_ptr(),
+                                        layer.hc_ffn_scale.as_ptr(),
+                                        layer.hc_ffn_base.as_ptr(),
+                                        pm_a_s,
+                                        post_s,
+                                        comb_s,
+                                        sm,
+                                        d,
+                                        hc,
+                                        count_i32(ds41::HC_SINKHORN_ITERS),
+                                        ds41::RMS_NORM_EPS,
+                                        ds41::HC_EPS,
+                                        aux,
+                                    )
+                                },
+                                "cp_prefill_hc_ffn_mixes_aux",
+                            )?;
+                            self.ev_join_attn.record(&self.aux_stream)?;
+                        }
+                        check_cuda(
+                            // SAFETY: `moe_act_ptr` and `partials` are disjoint device slices sized for `strip_k`.
+                            unsafe {
+                                ffi::ds_moe_prefill_mxfp4_w13_prequant_mode(
+                                    layer.expert_ptr_table.as_ptr(),
+                                    prefill.moe_indices.as_ptr(),
+                                    prefill.moe_weights.as_ptr(),
+                                    moe_act_ptr,
+                                    partials,
+                                    count_i32(strip_k),
+                                    topk_e,
+                                    count_i32(layer.n_routed_experts),
+                                    d,
+                                    count_i32(self.expert_layout.local_inter),
+                                    ds41::SWIGLU_LIMIT,
+                                    prefill_nvf4,
+                                    prequant_nvfp4,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_moe_w13_prequant",
+                        )?;
+                        if let Some(pi) = prof_idx {
+                            cp_prof_slices[pi].ev[10].record(&self.stream)?;
+                        }
+                        let dp = self
+                            .dp_scratch
+                            .as_ref()
+                            .expect("dp_scratch checked Some for tiled NVFP4 W2||RS");
+                        dp.ev_w2_slice[0].record(&self.stream)?;
+                        dp.ev_w2_slice[0].wait_on(&self.swap_stream)?;
+                        self.ev_join_ffn.wait_on(&self.swap_stream)?;
+                        let n_slices: i32 = if strip_k >= 1024 { 4 } else { 2 };
+                        // SAFETY: host-side static lookup returning device `group_ws` pointer owned by MoE subsystem.
+                        let group_ws = unsafe { ffi::ds_moe_get_group_ws_ptr() };
+                        // SAFETY: pure host-side arithmetic returning exact `gridDim.y` for `w2_tiled_signal_prequant_mode`.
+                        let signals_per_tile = unsafe {
+                            ffi::ds_moe_w2_tiled_signals_per_tile_mode(
+                                count_i32(strip_k),
+                                topk_e,
+                                count_i32(layer.n_routed_experts),
+                                d,
+                                count_i32(self.expert_layout.local_inter),
+                                n_slices,
+                                prefill_nvf4,
+                            )
+                        };
+                        check_cuda(
+                            // SAFETY: `nvf4_w2_ctrl` is non-null `local_ctrl[rank]`; `n_slices in {2, 4}` divides 5120.
+                            unsafe {
+                                ffi::ds_moe_prefill_mxfp4_w2_tiled_signal_prequant_mode(
+                                    layer.expert_ptr_table.as_ptr(),
+                                    moe_act_ptr,
+                                    partials,
+                                    nvf4_w2_ctrl,
+                                    count_i32(strip_k),
+                                    topk_e,
+                                    count_i32(layer.n_routed_experts),
+                                    d,
+                                    count_i32(self.expert_layout.local_inter),
+                                    n_slices,
+                                    prefill_nvf4,
+                                    s,
+                                )
+                            },
+                            "cp_prefill_moe_w2_tiled_signal_nvf4",
+                        )?;
+                        check_cuda(
+                            // SAFETY: `signals_per_tile` matches `w2_tiled_signal_prequant_mode` 100%;
+                            // `nvf4_routed_dst` is strictly disjoint from `moe_act_ptr` and `prefill.sub_out`;
+                            // `blks <= 16` CTAs preserves >= 172 SMs for W2 (deadlock-free).
+                            unsafe {
+                                ffi::ds_p2p_reducescatter_var_ring_tiled_add_f32_to_bf16(
+                                    count_i32(rank),
+                                    prefill.sub_out.as_ptr().cast_mut(),
+                                    partials,
+                                    nvf4_routed_dst,
+                                    st.rank_counts.as_ptr(),
+                                    group_ws,
+                                    d,
+                                    n_slices,
+                                    signals_per_tile,
+                                    0,
+                                    swap,
+                                )
+                            },
+                            "cp_prefill_moe_reducescatter_ring_tiled_nvf4",
+                        )?;
+                        dp.ev_rs_done.record(&self.swap_stream)?;
+                        dp.ev_rs_done.wait_on(&self.stream)?;
+                        nvf4_routed_dst
                     } else {
                         // Fallback for `SAGE_PREFILL_NVFP4_ACT != 0` (or non-DP): overlap `memset(sub_out)`
                         // + `hc_ffn_mixes` on `aux_stream` behind `W13 + W2`, then run full Q8 RS!
@@ -3023,11 +3329,23 @@ impl Gb300ModelRunner {
                 }
             }
 
-            if let Some((_, ref ev_loop_end, _)) = cp_prof_chunk_evs {
+            if let Some((_, ref ev_loop_end, _, _)) = cp_prof_chunk_evs {
                 ev_loop_end.record(&self.stream)?;
             }
             if cp_aux_kv_pending {
                 self.ev_join_kv.wait_on(&self.stream)?;
+            }
+            if let Some((_, _, ref ev_dec_start, _)) = cp_prof_chunk_evs {
+                ev_dec_start.record(&self.stream)?;
+            }
+            let will_run_tp_dec = !cp_decoder && yoco.active_layers > ENC_SWA_LAYERS && yoco.dec_k > 0;
+            if cp_used_coalesced_win_d2h && will_run_tp_dec {
+                // Wave 43C-2: All L0..L20 WindowBlock D2Hs into `stage` are already enqueued on `aux_stream`
+                // and `window_kv` is never touched by GPU during L21..L39 + DSpark-5. Record an event so CPU
+                // can run the rayon transpose concurrently while GPU executes L21..L39 + DSpark-5!
+                let ev_d2h = CudaEvent::new()?;
+                ev_d2h.record(&self.aux_stream)?;
+                cp_win_d2h_done_ev = Some(ev_d2h);
             }
 
             // YOCO L20 -> L21 Handoff when `0 < yoco.dec_k < 512` (standard 144-token YOCO tail):
@@ -3754,54 +4072,6 @@ impl Gb300ModelRunner {
 
                     if my_t_cnt > 0 {
                         let tm = count_i32(my_t_cnt);
-                        check_cuda(
-                            unsafe {
-                                ffi::ds_cublaslt_bf16_gemm_f32(
-                                    h_norm_s.add(my_t_start * d_u),
-                                    idx.weights_proj.as_ptr(),
-                                    prefill.idx_w_f32.as_ptr().cast_mut(),
-                                    tm,
-                                    count_i32(ds41::INDEX_N_HEADS),
-                                    d,
-                                    s,
-                                )
-                            },
-                            "tp_prefill_indexer_weights_proj",
-                        )?;
-                        check_cuda(
-                            unsafe {
-                                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-                                    prefill.qr.as_ptr().add(my_t_start * (ds41::Q_LORA_RANK + ds41::HEAD_DIM)),
-                                    qr_kv_stride,
-                                    layer.q_norm.as_ptr(),
-                                    idx.wq_b.weight.as_ptr(),
-                                    idx.wq_b.scale_swizzled.as_ptr(),
-                                    prefill.idx_q_bf16.as_ptr().cast_mut(),
-                                    tm,
-                                    count_i32(idx.wq_b.n),
-                                    count_i32(idx.wq_b.k),
-                                    ds41::RMS_NORM_EPS,
-                                    s,
-                                )
-                            },
-                            "tp_prefill_indexer_wq_b",
-                        )?;
-                        check_cuda(
-                            unsafe {
-                                ffi::ds_rope_bf16(
-                                    prefill.idx_q_bf16.as_ptr().cast_mut(),
-                                    rope_ptr,
-                                    pos_strip.add(my_t_start),
-                                    tm,
-                                    count_i32(ds41::INDEX_N_HEADS),
-                                    count_i32(ds41::INDEX_HEAD_DIM),
-                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                    0,
-                                    s,
-                                )
-                            },
-                            "tp_prefill_indexer_rope_q",
-                        )?;
                         let cand_mode = match lid {
                             ds41::CANDIDATE_SOURCE_LAYER_ID => 1,
                             layer_id if layer_id > ds41::CANDIDATE_SOURCE_LAYER_ID => 2,
@@ -3822,6 +4092,60 @@ impl Gb300ModelRunner {
                                 prefill.idx_score_scratch.len(),
                                 prefill.cand_block_scores.len(),
                             );
+                        let skip_idx_proj = idx_short_ctx_fast_env_enabled()
+                            && score_stride <= ds41::INDEX_TOPK;
+                        if !skip_idx_proj {
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_cublaslt_bf16_gemm_f32(
+                                        h_norm_s.add(my_t_start * d_u),
+                                        idx.weights_proj.as_ptr(),
+                                        prefill.idx_w_f32.as_ptr().cast_mut(),
+                                        tm,
+                                        count_i32(ds41::INDEX_N_HEADS),
+                                        d,
+                                        s,
+                                    )
+                                },
+                                "tp_prefill_indexer_weights_proj",
+                            )?;
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                        prefill.qr.as_ptr().add(
+                                            my_t_start * (ds41::Q_LORA_RANK + ds41::HEAD_DIM),
+                                        ),
+                                        qr_kv_stride,
+                                        layer.q_norm.as_ptr(),
+                                        idx.wq_b.weight.as_ptr(),
+                                        idx.wq_b.scale_swizzled.as_ptr(),
+                                        prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                        tm,
+                                        count_i32(idx.wq_b.n),
+                                        count_i32(idx.wq_b.k),
+                                        ds41::RMS_NORM_EPS,
+                                        s,
+                                    )
+                                },
+                                "tp_prefill_indexer_wq_b",
+                            )?;
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_rope_bf16(
+                                        prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                        rope_ptr,
+                                        pos_strip.add(my_t_start),
+                                        tm,
+                                        count_i32(ds41::INDEX_N_HEADS),
+                                        count_i32(ds41::INDEX_HEAD_DIM),
+                                        count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                        0,
+                                        s,
+                                    )
+                                },
+                                "tp_prefill_indexer_rope_q",
+                            )?;
+                        }
                         let mut off = 0usize;
                         while off < my_t_cnt {
                             let sub = (my_t_cnt - off).min(idx_batch);
@@ -4027,52 +4351,73 @@ impl Gb300ModelRunner {
                     "tp_prefill_grouped_wo_a_slice",
                 )?;
 
-                let wo_b_sf_bytes = unsafe {
-                    ffi::ds_fp8_swizzled_scale_bytes(
-                        count_i32(layer.wo_b.n),
-                        count_i32(wo_b_k_len),
-                    )
-                };
-                let (wo_b_w_tmp, wo_b_sf_tmp) = carve_q_tail_fp8_slice(
-                    q_base_u8,
-                    q_total_bytes,
-                    prefill.o_lora.as_ptr().cast(),
-                    prefill.o_lora.len() * std::mem::size_of::<u16>(),
-                    layer.wo_b.n * wo_b_k_len,
-                    wo_b_sf_bytes,
-                    "tp_prefill_wo_b_kslice",
-                )?;
-                check_cuda(
-                    unsafe {
-                        ffi::ds_extract_fp8_kslice_and_swizzle(
-                            layer.wo_b.weight.as_ptr().cast(),
-                            layer.wo_b.scale.as_ptr().cast(),
-                            wo_b_w_tmp.cast(),
-                            wo_b_sf_tmp.cast(),
-                            count_i32(layer.wo_b.n),
-                            count_i32(layer.wo_b.k),
-                            count_i32(wo_b_k_start),
-                            count_i32(wo_b_k_len),
-                            s,
-                        )
-                    },
-                    "tp_prefill_extract_wo_b_kslice",
-                )?;
-                check_cuda(
-                    unsafe {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                            prefill.o_lora.as_ptr(),
-                            wo_b_w_tmp,
-                            wo_b_sf_tmp,
-                            sub_out_s,
-                            sm,
+                // Wave 43C-2: Use boot-time materialized K-sliced `wo_b_tp` directly when present
+                // (eliminates 19x `ds_extract_fp8_kslice_and_swizzle` + 190 MiB HBM copies on YOCO L21..L39!).
+                if let Some(ref w_tp) = layer.wo_b_tp {
+                    check_cuda(
+                        // SAFETY: `w_tp` is a live boot-time K-sliced MXFP8 weight matching `[5120, wo_b_k_len]`.
+                        unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                prefill.o_lora.as_ptr(),
+                                w_tp.weight.as_ptr(),
+                                w_tp.scale_swizzled.as_ptr(),
+                                sub_out_s,
+                                sm,
+                                count_i32(w_tp.n),
+                                count_i32(w_tp.k),
+                                s,
+                            )
+                        },
+                        "tp_prefill_wo_b_tp",
+                    )?;
+                } else {
+                    let wo_b_sf_bytes = unsafe {
+                        ffi::ds_fp8_swizzled_scale_bytes(
                             count_i32(layer.wo_b.n),
                             count_i32(wo_b_k_len),
-                            s,
                         )
-                    },
-                    "tp_prefill_wo_b_slice",
-                )?;
+                    };
+                    let (wo_b_w_tmp, wo_b_sf_tmp) = carve_q_tail_fp8_slice(
+                        q_base_u8,
+                        q_total_bytes,
+                        prefill.o_lora.as_ptr().cast(),
+                        prefill.o_lora.len() * std::mem::size_of::<u16>(),
+                        layer.wo_b.n * wo_b_k_len,
+                        wo_b_sf_bytes,
+                        "tp_prefill_wo_b_kslice",
+                    )?;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_extract_fp8_kslice_and_swizzle(
+                                layer.wo_b.weight.as_ptr().cast(),
+                                layer.wo_b.scale.as_ptr().cast(),
+                                wo_b_w_tmp.cast(),
+                                wo_b_sf_tmp.cast(),
+                                count_i32(layer.wo_b.n),
+                                count_i32(layer.wo_b.k),
+                                count_i32(wo_b_k_start),
+                                count_i32(wo_b_k_len),
+                                s,
+                            )
+                        },
+                        "tp_prefill_extract_wo_b_kslice",
+                    )?;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                prefill.o_lora.as_ptr(),
+                                wo_b_w_tmp,
+                                wo_b_sf_tmp,
+                                sub_out_s,
+                                sm,
+                                count_i32(layer.wo_b.n),
+                                count_i32(wo_b_k_len),
+                                s,
+                            )
+                        },
+                        "tp_prefill_wo_b_slice",
+                    )?;
+                }
 
                 // Overlap `hc_attn_mixes` on `aux_stream` behind `ds_p2p_allreduce_bf16` on `stream`!
                 self.ev_fork_attn.record(&self.stream)?;
@@ -4367,49 +4712,83 @@ impl Gb300ModelRunner {
                     }
                 }
 
-                check_cuda(
-                    unsafe {
-                        ffi::ds_hc_mixes_sinkhorn_bf16(
-                            h_b_strip,
-                            layer.hc_ffn_fn.as_ptr(),
-                            layer.hc_ffn_scale.as_ptr(),
-                            layer.hc_ffn_base.as_ptr(),
-                            pm_a_s,
-                            post_s,
-                            comb_s,
-                            sm,
-                            d,
-                            hc,
-                            count_i32(ds41::HC_SINKHORN_ITERS),
-                            ds41::RMS_NORM_EPS,
-                            ds41::HC_EPS,
-                            s,
-                        )
-                    },
-                    "tp_prefill_hc_ffn_mixes",
-                )?;
+                let defer_hc_ffn_mixes = l_k <= strip_m;
+                if !defer_hc_ffn_mixes && (!is_last || is_final) {
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_hc_mixes_sinkhorn_bf16(
+                                h_b_strip,
+                                layer.hc_ffn_fn.as_ptr(),
+                                layer.hc_ffn_scale.as_ptr(),
+                                layer.hc_ffn_base.as_ptr(),
+                                pm_a_s,
+                                post_s,
+                                comb_s,
+                                sm,
+                                d,
+                                hc,
+                                count_i32(ds41::HC_SINKHORN_ITERS),
+                                ds41::RMS_NORM_EPS,
+                                ds41::HC_EPS,
+                                s,
+                            )
+                        },
+                        "tp_prefill_hc_ffn_mixes",
+                    )?;
+                }
 
                 so += sub_m;
             }
 
-            // Overlap trailing 256-token `window_kv` commit on `aux_stream` behind full-chunk MoE.
-            if need_win_commit {
+            // Wave 43C-2: Overlap trailing 256-token `window_kv` commit AND single-strip `hc_ffn_mixes`
+            // (reads `h_alt_l`, writes `pm_a_l/post_mix/comb_mix` — 100% disjoint from `gate_proj/MoE`!)
+            // on `aux_stream` behind full-chunk Routed MoE!
+            let launch_aux_hc_ffn = l_k <= strip_m && (!is_last || is_final);
+            if need_win_commit || launch_aux_hc_ffn {
                 self.ev_fork_attn.record(&self.stream)?;
                 self.ev_fork_attn.wait_on(&self.aux_stream)?;
-                check_cuda(
-                    unsafe {
-                        ffi::ds_prefill_window_kv_commit_mxfp8(
-                            prefill.prefill_win_kv.as_ptr(),
-                            win_slot_ptr,
-                            count_i32(l_start_pos),
-                            l_m,
-                            count_i32(PREFILL_WIN_RING),
-                            count_i32(WINDOW_RING_CAP),
-                            aux,
-                        )
-                    },
-                    "tp_prefill_win_kv_commit_aux",
-                )?;
+                if need_win_commit {
+                    check_cuda(
+                        // SAFETY: `prefill_win_kv` is fully written before `ev_fork_attn`; `win_slot_ptr` is disjoint from MoE.
+                        unsafe {
+                            ffi::ds_prefill_window_kv_commit_mxfp8(
+                                prefill.prefill_win_kv.as_ptr(),
+                                win_slot_ptr,
+                                count_i32(l_start_pos),
+                                l_m,
+                                count_i32(PREFILL_WIN_RING),
+                                count_i32(WINDOW_RING_CAP),
+                                aux,
+                            )
+                        },
+                        "tp_prefill_win_kv_commit_aux",
+                    )?;
+                }
+                if launch_aux_hc_ffn {
+                    check_cuda(
+                        // SAFETY: `h_alt_l` (`h_hc_alt`) is ready before `ev_fork_attn` and untouched by MoE;
+                        // `pm_a_l`/`post_mix`/`comb_mix` are disjoint from MoE and joined via `ev_join_kv`.
+                        unsafe {
+                            ffi::ds_hc_mixes_sinkhorn_bf16(
+                                h_alt_l,
+                                layer.hc_ffn_fn.as_ptr(),
+                                layer.hc_ffn_scale.as_ptr(),
+                                layer.hc_ffn_base.as_ptr(),
+                                pm_a_l,
+                                prefill.post_mix.as_ptr().cast_mut(),
+                                prefill.comb_mix.as_ptr().cast_mut(),
+                                l_m,
+                                d,
+                                hc,
+                                count_i32(ds41::HC_SINKHORN_ITERS),
+                                ds41::RMS_NORM_EPS,
+                                ds41::HC_EPS,
+                                aux,
+                            )
+                        },
+                        "tp_prefill_hc_ffn_mixes_aux",
+                    )?;
+                }
                 self.ev_join_kv.record(&self.aux_stream)?;
             }
 
@@ -4487,7 +4866,7 @@ impl Gb300ModelRunner {
                 "tp_prefill_ep_moe_forward",
             )?;
 
-            if need_win_commit || aux_d2h_pending {
+            if need_win_commit || aux_d2h_pending || launch_aux_hc_ffn {
                 self.ev_join_kv.wait_on(&self.stream)?;
             }
 
@@ -4777,35 +5156,47 @@ impl Gb300ModelRunner {
             self.set_local_slot_dec_min_win_pos(kv_slot, eff_dec_min);
         }
 
-        if let Some((_, _, ref ev_end)) = cp_prof_chunk_evs {
+        if let Some((_, _, _, ref ev_end)) = cp_prof_chunk_evs {
             ev_end.record(&self.stream)?;
+        }
+        // Wave 43C-2: On final chunks where `L21..L39` ran after `L0..L20`, `L0..L20` WindowBlock D2Hs
+        // finished at `cp_win_d2h_done_ev` while GPU is still busy executing `L21..L39 + lm_head + DSpark-5`.
+        // Sync only `cp_win_d2h_done_ev` and run CPU rayon transpose CONCURRENTLY with GPU `L21..L39`!
+        let mut transposed_overlapped = false;
+        if let Some(ref ev_d2h) = cp_win_d2h_done_ev
+            && cp_used_coalesced_win_d2h
+            && let (Some(bi), Some(pool)) = (wb_bank_idx, self.win_bounce.as_mut())
+        {
+            ev_d2h.sync()?;
+            transpose_coalesced_win_blocks(
+                pool.banks[bi].window_kv.as_mut_slice(),
+                win_stage_off,
+                block_ids.len(),
+                enc_layers,
+                blk_bytes,
+                win_blk_bytes,
+            );
+            transposed_overlapped = true;
         }
         self.stream.sync()?;
         let t_transpose = cp_prof_enabled.then(Instant::now);
-        if cp_used_coalesced_win_d2h
+        if !transposed_overlapped
+            && cp_used_coalesced_win_d2h
             && let (Some(bi), Some(pool)) = (wb_bank_idx, self.win_bounce.as_mut())
         {
-            use rayon::prelude::*;
-            let (primary, stage) = pool.banks[bi]
-                .window_kv
-                .as_mut_slice()
-                .split_at_mut(win_stage_off);
-            let n_blks = block_ids.len();
-            let layer_stride = MAX_WIN_BOUNCE_SLOTS * blk_bytes;
-            primary[..n_blks * win_blk_bytes]
-                .par_chunks_exact_mut(win_blk_bytes)
-                .enumerate()
-                .for_each(|(bounce_slot, dst_blk)| {
-                    for lid in 0..enc_layers {
-                        let src_off = lid * layer_stride + bounce_slot * blk_bytes;
-                        let dst_off = lid * blk_bytes;
-                        dst_blk[dst_off..dst_off + blk_bytes]
-                            .copy_from_slice(&stage[src_off..src_off + blk_bytes]);
-                    }
-                });
+            transpose_coalesced_win_blocks(
+                pool.banks[bi].window_kv.as_mut_slice(),
+                win_stage_off,
+                block_ids.len(),
+                enc_layers,
+                blk_bytes,
+                win_blk_bytes,
+            );
         }
         let win_transpose_ms = t_transpose.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
-        if let Some((ref ev_start, ref ev_loop_end, ref ev_end)) = cp_prof_chunk_evs {
+        if let Some((ref ev_start, ref ev_loop_end, ref ev_dec_start, ref ev_end)) =
+            cp_prof_chunk_evs
+        {
             let (
                 mut attn_gemms_us,
                 mut kv_ag_us,
@@ -4843,8 +5234,9 @@ impl Gb300ModelRunner {
                 w2_rs_us += f64::from(ev[11].elapsed_us(&ev[10]).unwrap_or(0.0));
                 hc_other_us += f64::from(ev[12].elapsed_us(&ev[11]).unwrap_or(0.0));
             }
-            let d2h_sync_ms =
-                f64::from(ev_end.elapsed_us(ev_loop_end).unwrap_or(0.0)) * 1e-3 + win_transpose_ms;
+            let d2h_sync_ms = f64::from(ev_dec_start.elapsed_us(ev_loop_end).unwrap_or(0.0)) * 1e-3
+                + win_transpose_ms;
+            let yoco_dec_ms = f64::from(ev_end.elapsed_us(ev_dec_start).unwrap_or(0.0)) * 1e-3;
             let tot_ms = f64::from(ev_end.elapsed_us(ev_start).unwrap_or(0.0)) * 1e-3
                 + win_transpose_ms
                 + cp_prof_engram_wait_ms;
@@ -4861,6 +5253,7 @@ impl Gb300ModelRunner {
                 w13 = format_args!("{:.2}", w13_us * 1e-3),
                 w2_rs = format_args!("{:.2}", w2_rs_us * 1e-3),
                 hc_other = format_args!("{:.2}", hc_other_us * 1e-3),
+                yoco_dec = format_args!("{yoco_dec_ms:.2}"),
                 d2h_sync = format_args!("{d2h_sync_ms:.2}"),
                 "SAGE_PHASE_PROFILE CP4"
             );
