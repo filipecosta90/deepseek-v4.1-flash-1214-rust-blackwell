@@ -4501,11 +4501,26 @@ sparse_mla_tc_fused_kv32_kernel(
 
 static inline int choose_mla_splits(int m, int n_heads, int topk) {
     int n_tiles = (topk + 15) >> 4;
-    int n_hgrp = n_heads >> 4;
+    int n_hgrp = max(1, n_heads >> 4);
     int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, m));
-    int want_sp = (188 + m * n_hgrp - 1) / (m * n_hgrp);
-    if (m == 1 && n_tiles == 40) want_sp = 20; // exact 2 tiles/CTA, 80 CTAs, zero wave tail
-    if (m == 2 && n_tiles == 40) want_sp = 10; // exact 4 tiles/CTA, 80 CTAs
+    int base_ctas = max(1, m) * n_hgrp;
+    if (n_hgrp == 1 || m <= 2) {
+        if (n_tiles == 40) {
+            static constexpr int kDivs40[] = {40, 20, 10, 8, 5, 4, 2, 1};
+            for (int d : kDivs40) {
+                if (d <= max_sp && d * base_ctas <= 188) return d;
+            }
+            return 1;
+        }
+        if (n_tiles == 8) {
+            static constexpr int kDivs8[] = {8, 4, 2, 1};
+            for (int d : kDivs8) {
+                if (d <= max_sp && d * base_ctas <= 188) return d;
+            }
+            return 1;
+        }
+    }
+    int want_sp = (188 + base_ctas - 1) / base_ctas;
     int sp = min(n_tiles, min(max_sp, want_sp));
     return max(1, sp);
 }
@@ -5282,7 +5297,7 @@ static inline int sparse_mla_attn_rope_dual_bf16_impl(
                 o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, topk, softmax_scale);
             return static_cast<int>(cudaGetLastError());
         }
-        if (mla_use_cascade() && m >= 2 && (n_heads == 16 || n_heads == 32)
+        if (mla_use_cascade() && m >= 2 && (n_heads == 16 || n_heads == 32 || n_heads == 64)
             && topk <= 640 && window_size <= 256 && seq_slots != nullptr && pos_ids != nullptr) {
             auto kgq = sparse_mla_tc_groupq_cascade_kernel<true, false, true, QKV>;
             ensure_mla_smem_attr(reinterpret_cast<const void*>(kgq), sizeof(MlaGroupQCascadeSmem));
@@ -5429,7 +5444,7 @@ static inline int sparse_mla_attn_rope_dual_mxfp8_impl(
                 q_bf16, win_kv_base, nullptr, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, st);
         }
-        if (mla_use_cascade() && m >= 2 && (n_heads == 16 || n_heads == 32)
+        if (mla_use_cascade() && m >= 2 && (n_heads == 16 || n_heads == 32 || n_heads == 64)
             && topk <= 640 && window_size <= 256 && seq_slots != nullptr && pos_ids != nullptr) {
             auto kgq = sparse_mla_tc_groupq_cascade_kernel<true, true, true, QKV>;
             ensure_mla_smem_attr(reinterpret_cast<const void*>(kgq), sizeof(MlaGroupQCascadeSmem));
@@ -5478,7 +5493,7 @@ static inline int sparse_mla_attn_rope_dual_mxfp8_impl(
                 sp = choose_mla_splits(sub_m, n_heads, topk);
                 dim3 g1(sp, n_heads >> 4, sub_m);
                 dim3 g2(sub_m, n_heads, 2);
-                if (sub_m <= 8) {
+                if (sub_m <= 16) {
                     ds_launch_pdl(
                         sparse_mla_tc_splitkv_stage1_kernel<true, true, QKV>, g1, 128, 0, st,
                         q_bf16 + static_cast<size_t>(m0) * n_heads * 512,

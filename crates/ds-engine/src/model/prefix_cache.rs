@@ -601,6 +601,20 @@ impl Gb300ModelRunner {
                 u64::try_from(t).unwrap_or(u64::MAX),
             )
         });
+        let prefill_max_m_target = std::env::var("SAGE_PREFILL_MAX_M")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&m| m >= 512)
+            .map_or_else(
+                || {
+                    if hbm_total_bytes > 0 && hbm_total_bytes < 110 * 1024 * 1024 * 1024 {
+                        4096
+                    } else {
+                        super::PREFILL_MAX_M
+                    }
+                },
+                |m| m.min(super::PREFILL_MAX_M),
+            );
         let node1_cpu_spill_after_load_bytes =
             ds_cuda::read_numa_node_meminfo(1).map_or(0, |n| n.cpu_spill_bytes());
         crate::metrics::BootDiagnostics {
@@ -613,7 +627,7 @@ impl Gb300ModelRunner {
             dspark_total_experts,
             dspark_confidence_head,
             prefill_max_m,
-            prefill_max_m_target: super::PREFILL_MAX_M,
+            prefill_max_m_target,
             vision_enabled: self.vision.is_some(),
             grammar_compiler_enabled: false,
             hbm_free_after_load_bytes,
@@ -1048,7 +1062,8 @@ impl Gb300ModelRunner {
                     }
                 }
             }
-            let mut result = self.ensure_local_writable_batch(&per_rank_pos[0], &per_rank_slots[0]);
+            let mut result =
+                self.ensure_local_kv_pages_writable_batch(&per_rank_pos[0], &per_rank_slots[0]);
             // Join every dispatched worker even if a local or earlier worker copy failed.
             if let Some(ref pool) = self.ep_pool {
                 for r in 1..ep_n {
@@ -1059,7 +1074,7 @@ impl Gb300ModelRunner {
             }
             return result;
         }
-        self.ensure_local_writable_batch(pos_ids, seq_slots)?;
+        self.ensure_local_kv_pages_writable_batch(pos_ids, seq_slots)?;
         if let Some(ref mut pool) = self.ep_pool {
             let pos_vec = pos_ids.to_vec();
             let slot_vec = seq_slots.to_vec();
@@ -1071,8 +1086,17 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
-    fn ensure_local_writable_batch(&mut self, pos_ids: &[i32], seq_slots: &[i32]) -> Result<()> {
-        for (&pos_i, &slot_i) in pos_ids.iter().zip(seq_slots.iter()) {
+    /// Ensures writable KV pages on THIS rank's local slot indices (`local_slots`) without
+    /// remapping through `dp_slot_owner` or dispatching to `ep_pool`.
+    pub(super) fn ensure_local_kv_pages_writable_batch(
+        &mut self,
+        pos_ids: &[i32],
+        local_slots: &[i32],
+    ) -> Result<()> {
+        if self.scratch.paged_kv.is_empty() {
+            return Ok(());
+        }
+        for (&pos_i, &slot_i) in pos_ids.iter().zip(local_slots.iter()) {
             if pos_i < 0 || slot_i < 0 {
                 continue;
             }
@@ -1203,6 +1227,7 @@ impl Gb300ModelRunner {
     #[inline]
     pub fn release_idle_slot_kv_if_held(&mut self, seq_slot: usize) {
         if self.dp_attn_enabled && self.ep_rank == 0 {
+            self.release_narrow_mirror_for_slot(seq_slot);
             let (owner, _) = self.dp_slot_owner(seq_slot);
             if owner > 0 {
                 self.reset_slot_prefix_blocks(seq_slot);
@@ -1253,6 +1278,7 @@ impl Gb300ModelRunner {
     /// Propagates worker-rank dispatch errors in `DP=N` mode.
     pub fn set_slot_dec_min_win_pos(&mut self, seq_slot: usize, pos: usize) -> Result<()> {
         if self.dp_attn_enabled && self.ep_rank == 0 {
+            self.release_narrow_mirror_for_slot(seq_slot);
             let (owner, local_slot) = self.dp_slot_owner(seq_slot);
             if owner > 0 {
                 if let Some(ref mut pool) = self.ep_pool {
@@ -1316,6 +1342,7 @@ impl Gb300ModelRunner {
     #[inline]
     pub fn reset_slot_prefix_blocks(&mut self, seq_slot: usize) {
         if self.dp_attn_enabled && self.ep_rank == 0 {
+            self.release_narrow_mirror_for_slot(seq_slot);
             let (owner, local_slot) = self.dp_slot_owner(seq_slot);
             if owner > 0 {
                 if let Some(ref mut pool) = self.ep_pool {
@@ -1400,8 +1427,13 @@ impl Gb300ModelRunner {
         let max_b = self.scratch.max_batch;
         let ring_bytes = WINDOW_RING_CAP * WIN_KV_BYTES;
         let blk_bytes = PREFIX_WIN_BLOCK * WIN_KV_BYTES;
-        // Block 0, 2, 4... live in ring slots [0..128); block 1, 3, 5... live in [128..256).
-        let ring_half_off = (block_idx & 1) * blk_bytes;
+        // Split across ring wraparound so any `WINDOW_RING_CAP >= PREFIX_WIN_BLOCK` (e.g. 160 or 256)
+        // copies the exact 128 chronological rows in 1 or 2 D2H calls without reading past `seq_slot`.
+        let ring_start = (block_idx * PREFIX_WIN_BLOCK) % WINDOW_RING_CAP;
+        let n1 = (WINDOW_RING_CAP - ring_start).min(PREFIX_WIN_BLOCK);
+        let b1 = n1 * WIN_KV_BYTES;
+        let b2 = (PREFIX_WIN_BLOCK - n1) * WIN_KV_BYTES;
+        let r0_off = ring_start * WIN_KV_BYTES;
         let s = self.stream.raw();
         let win_dst = self
             .win_bounce
@@ -1411,24 +1443,42 @@ impl Gb300ModelRunner {
             .window_kv
             .as_ptr().cast_mut();
         for lid in 0..n_layers {
-            let src_off = (lid * max_b + seq_slot) * ring_bytes + ring_half_off;
+            let slot_base = (lid * max_b + seq_slot) * ring_bytes;
             let dst_off = lid * blk_bytes;
             check_cuda(
                 #[expect(
                     clippy::multiple_unsafe_ops_per_block,
                     reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
                 )]
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                // SAFETY: `r0_off + b1 <= ring_bytes` and `dst_off + b1 <= win_dst.len()`.
                 unsafe {
                     ffi::ds_cuda_memcpy_d2h(
                         win_dst.add(dst_off).cast(),
-                        self.scratch.window_kv.as_ptr().add(src_off).cast(),
-                        blk_bytes,
+                        self.scratch.window_kv.as_ptr().add(slot_base + r0_off).cast(),
+                        b1,
                         s,
                     )
                 },
                 "prefix_blk_save_win_kv",
             )?;
+            if b2 > 0 {
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
+                    )]
+                    // SAFETY: wrapped tail `[0..b2)` stays strictly inside `seq_slot`'s ring.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2h(
+                            win_dst.add(dst_off + b1).cast(),
+                            self.scratch.window_kv.as_ptr().add(slot_base).cast(),
+                            b2,
+                            s,
+                        )
+                    },
+                    "prefix_blk_save_win_kv_wrap",
+                )?;
+            }
         }
         let has_mtp = capture_mtp && self.dspark.is_some();
         if has_mtp {
@@ -1441,24 +1491,42 @@ impl Gb300ModelRunner {
                 .mtp_window_kv
                 .as_ptr().cast_mut();
             for m_lid in 0..ds41::NUM_MTP_LAYERS {
-                let src_off = (m_lid * max_b + seq_slot) * ring_bytes + ring_half_off;
+                let slot_base = (m_lid * max_b + seq_slot) * ring_bytes;
                 let dst_off = m_lid * blk_bytes;
                 check_cuda(
                     #[expect(
                         clippy::multiple_unsafe_ops_per_block,
                         reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
                     )]
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    // SAFETY: `r0_off + b1 <= ring_bytes` and `dst_off + b1 <= mtp_dst.len()`.
                     unsafe {
                         ffi::ds_cuda_memcpy_d2h(
                             mtp_dst.add(dst_off).cast(),
-                            dsp.window_kv.as_ptr().add(src_off).cast(),
-                            blk_bytes,
+                            dsp.window_kv.as_ptr().add(slot_base + r0_off).cast(),
+                            b1,
                             s,
                         )
                     },
                     "prefix_blk_save_mtp_win_kv",
                 )?;
+                if b2 > 0 {
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
+                        )]
+                        // SAFETY: wrapped tail `[0..b2)` stays strictly inside `seq_slot`'s ring.
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2h(
+                                mtp_dst.add(dst_off + b1).cast(),
+                                dsp.window_kv.as_ptr().add(slot_base).cast(),
+                                b2,
+                                s,
+                            )
+                        },
+                        "prefix_blk_save_mtp_win_kv_wrap",
+                    )?;
+                }
             }
         }
         let bank = &mut self
@@ -1793,6 +1861,15 @@ impl Gb300ModelRunner {
         if self.ep_rank != 0 {
             return self.restore_prefix_snapshots_local_batch(items);
         }
+        let mut to_release = Vec::new();
+        for &(seq_slot, _, _) in items {
+            if let Some(ms) = self.narrow_mirrors.release(seq_slot) {
+                to_release.push(ms);
+            }
+        }
+        if !to_release.is_empty() {
+            self.release_narrow_mirrors_all_ranks(&to_release);
+        }
         // Flush any Rank-0 pending prefix save once so `hot_l2` is immediately visible to all ranks.
         if !self.is_probe_mode {
             let _ = self.flush_pending_prefix_save()?;
@@ -1991,6 +2068,7 @@ impl Gb300ModelRunner {
             return Ok(None);
         }
         if self.dp_attn_enabled && self.ep_rank == 0 {
+            self.release_narrow_mirror_for_slot(seq_slot);
             // Flush any Rank-0 pending prefix save first so `hot_l2` is immediately visible to workers!
             if !self.is_probe_mode {
                 let _ = self.flush_pending_prefix_save()?;
@@ -2645,9 +2723,11 @@ impl Gb300ModelRunner {
                 while cur_p < best_len {
                     let b_idx = cur_p / PREFIX_WIN_BLOCK;
                     let b_end = ((b_idx + 1) * PREFIX_WIN_BLOCK).min(best_len);
-                    let n_tok = b_end - cur_p;
                     let src_tok_off = cur_p % PREFIX_WIN_BLOCK;
                     let dst_ring_off = cur_p % WINDOW_RING_CAP;
+                    // Split at both block boundary AND `WINDOW_RING_CAP` wrap boundary so non-multiple
+                    // rings (e.g. `WINDOW_RING_CAP = 160` with `PREFIX_WIN_BLOCK = 128`) never overflow!
+                    let n_tok = (b_end - cur_p).min(WINDOW_RING_CAP - dst_ring_off);
                     let copy_bytes = n_tok * WIN_KV_BYTES;
                     let blk = &snap.window_blocks[b_idx];
 
@@ -2721,7 +2801,7 @@ impl Gb300ModelRunner {
                     } else {
                         dspark_restored = false;
                     }
-                    cur_p = b_end;
+                    cur_p += n_tok;
                 }
                 if let Some(bctx) = batch.as_deref_mut() {
                     bctx.stream_dirty = true;
@@ -3191,6 +3271,7 @@ impl Gb300ModelRunner {
         jump: super::cacheslide::CacheSlidePendingJump,
     ) -> Result<()> {
         if self.dp_attn_enabled && self.ep_rank == 0 {
+            self.release_narrow_mirror_for_slot(seq_slot);
             let (owner, local_slot) = self.dp_slot_owner(seq_slot);
             if owner > 0 {
                 if let Some(ref mut pool) = self.ep_pool {
@@ -3433,12 +3514,13 @@ impl Gb300ModelRunner {
             .map_or(2, |h| h.pad_compressed_id());
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         let max_b = self.scratch.max_batch.min(16);
+        let dspark_max_k = crate::dspark_control::dspark_max_k_env();
         self.in_warmup = true;
         let warmup_res: Result<()> = (|| {
             if self.dp_attn_enabled {
-                // Pre-capture B=1, DSpark-5 draft (greedy + prob), and B={2,3,4,5,6} verify CUDA
-                // graphs across EVERY DP rank (`slot = 0..ep_size`) so the first C=1 requests
-                // never pay a ~350 ms cold capture or poison `DsparkController::costs_us`!
+                // Pre-capture B=1, DSpark draft (greedy + prob), and B={2,3,4,5,6} (+ B=8 when K=7)
+                // verify CUDA graphs across EVERY DP rank (`slot = 0..ep_size`) so the first C=1
+                // requests never pay a ~350 ms cold capture or poison `DsparkController::costs_us`!
                 for owner in 0..self.ep_size {
                     let slot = count_i32(owner);
                     let _ = self.forward_real_step(
@@ -3481,6 +3563,47 @@ impl Gb300ModelRunner {
                                 &top_ps[..b_w],
                                 &mut rng,
                             )?;
+                        }
+                        for k_w in [7usize, 9, 11] {
+                            let b_w = k_w + 1;
+                            if dspark_max_k >= k_w && max_b >= b_w {
+                                let tids = vec![ds41::BOS_TOKEN_ID; b_w];
+                                let pos: Vec<i32> = (1..=b_w).map(count_i32).collect();
+                                let slots = vec![slot; b_w];
+                                let hists = vec![[pad, pad, pad]; b_w];
+                                let temps = vec![0.0f32; b_w];
+                                let top_ps = vec![1.0f32; b_w];
+                                let _ = self.dspark_draft_k(slot, 0, ds41::BOS_TOKEN_ID, k_w)?;
+                                let _ = self.dspark_draft_k_prob(
+                                    slot,
+                                    0,
+                                    ds41::BOS_TOKEN_ID,
+                                    0.6,
+                                    0.95,
+                                    &mut rng,
+                                    k_w,
+                                    None,
+                                )?;
+                                let _ = self.forward_real_verify_prob_k(
+                                    k_w,
+                                    &tids,
+                                    &pos,
+                                    &slots,
+                                    &hists,
+                                    1.0,
+                                    1.0,
+                                    &mut rng,
+                                )?;
+                                let _ = self.forward_real_step(
+                                    &tids,
+                                    &pos,
+                                    &slots,
+                                    &hists,
+                                    &temps,
+                                    &top_ps,
+                                    &mut rng,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -3539,6 +3662,48 @@ impl Gb300ModelRunner {
                         &[1.0; 6],
                         &mut rng,
                     )?;
+                    for k_w in [7usize, 9, 11] {
+                        let b_w = k_w + 1;
+                        if dspark_max_k >= k_w && max_b >= b_w {
+                            let tids = vec![ds41::BOS_TOKEN_ID; b_w];
+                            let pos: Vec<i32> = (1..=b_w).map(count_i32).collect();
+                            let slots = vec![0i32; b_w];
+                            let hists = vec![[pad, pad, pad]; b_w];
+                            let temps = vec![0.0f32; b_w];
+                            let top_ps = vec![1.0f32; b_w];
+                            self.dspark_seed_kv(0, 0, b_w)?;
+                            let _ = self.dspark_draft_k(0, 0, ds41::BOS_TOKEN_ID, k_w)?;
+                            let _ = self.dspark_draft_k_prob(
+                                0,
+                                0,
+                                ds41::BOS_TOKEN_ID,
+                                0.6,
+                                0.95,
+                                &mut rng,
+                                k_w,
+                                None,
+                            )?;
+                            let _ = self.forward_real_verify_prob_k(
+                                k_w,
+                                &tids,
+                                &pos,
+                                &slots,
+                                &hists,
+                                1.0,
+                                1.0,
+                                &mut rng,
+                            )?;
+                            let _ = self.forward_real_step(
+                                &tids,
+                                &pos,
+                                &slots,
+                                &hists,
+                                &temps,
+                                &top_ps,
+                                &mut rng,
+                            )?;
+                        }
+                    }
                 }
             }
             Ok(())
@@ -3568,9 +3733,9 @@ impl Gb300ModelRunner {
             self.stream.sync()?;
             return Ok(());
         }
-        if self.dspark.is_some() {
+        if let Some(ref dsp) = self.dspark {
             for &sb in &[2usize, 3, 4, 5, 8, 16] {
-                if sb <= max_b {
+                if sb <= max_b && !dsp.seed_graphs.contains_key(&sb) {
                     self.idle_warmup_queue
                         .push_back(IdleWarmupTask::DsparkSeed(sb));
                 }
@@ -3942,7 +4107,7 @@ impl Gb300ModelRunner {
                 count_i32(ds41::NUM_EXPERTS_PER_TOK),
                 n_loaded,
                 d,
-                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                count_i32(self.expert_layout.local_inter),
                 ds41::SWIGLU_LIMIT,
                 s,
             )

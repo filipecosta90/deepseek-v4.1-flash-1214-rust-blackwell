@@ -10,7 +10,7 @@ use crate::nums::{    addr_ptr, addr_ptr_mut, byte_u8, count_i32, dim_usize, id_
 };
 
 use super::{
-    Context, DsparkBatchItem, ENC_SWA_LAYERS, EXP_STRIDE, FlightGuard, FlightPhase,
+    Context, DsparkBatchItem, ENC_SWA_LAYERS, FlightGuard, FlightPhase,
     FlightSubop, Gb300ModelRunner, Instant, MAX_MTP_BOUNCE_SLOTS, MAX_PREFILL_GROUP,
     MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, Ordering, PREFILL_DSPARK_TAIL_M,
     PREFILL_STAGE_MAX_PER_BANK, PREFILL_WIN_RING, PREFIX_WIN_BLOCK, PendingWinBlock,
@@ -19,6 +19,87 @@ use super::{
     prefill_chunk_needs_dspark_seed, prefill_completed_window_blocks, prefill_indexer_compact_plan,
     prefill_yoco_decoder_window, schedule_dspark_varlen_by_confidence, size_f32,
 };
+
+/// Reads the `SAGE_CHAINED_SA` environment toggle once (opt-in default `false`; `1`/`true` enables).
+#[must_use]
+pub(crate) fn chained_sa_env_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_CHAINED_SA").is_ok_and(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        })
+    })
+}
+
+/// Reads the `SAGE_ECHO_WATERFILL` environment toggle once (opt-in default `false`; `1`/`true` enables).
+#[must_use]
+pub(crate) fn echo_waterfill_env_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_ECHO_WATERFILL").is_ok_and(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        })
+    })
+}
+
+/// Parallelizes CPU `hash_and_gather_dequant_bf16` across 4–8 contiguous token slices (keeping
+/// every slice `>= 505` tokens so `ds-engram` stays on its lock-free L3-bypass fast path).
+/// Callers MUST compute `hists` sequentially with exact `cur_h` continuity before calling so
+/// the output is 100% bit-exact.
+fn gather_engram_layer_parallel(
+    hasher: &ds_engram::EngramHasher,
+    eng_idx: usize,
+    tokens: &[u32],
+    hists: &[[i64; 3]],
+    w_bytes: &[u8],
+    s_bytes: &[u8],
+    out_bf16: &mut [bf16],
+) -> Result<()> {
+    const TOK_ELEMS: usize = ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+    let n = tokens.len();
+    let n_slices = (n / 512).clamp(1, 8);
+    if n_slices <= 1 {
+        return hasher.hash_and_gather_dequant_bf16(
+            eng_idx, tokens, hists, w_bytes, s_bytes, out_bf16,
+        );
+    }
+    let slice_toks = n.div_ceil(n_slices);
+    let first_err: parking_lot::Mutex<Option<anyhow::Error>> = parking_lot::Mutex::new(None);
+    std::thread::scope(|scope| {
+        let mut rem_out = out_bf16;
+        let mut off = 0usize;
+        while off < n {
+            let cnt = (n - off).min(slice_toks);
+            let (out_chunk, rest) = rem_out.split_at_mut(cnt * TOK_ELEMS);
+            rem_out = rest;
+            let tok_chunk = &tokens[off..off + cnt];
+            let hist_chunk = &hists[off..off + cnt];
+            let err_ref = &first_err;
+            scope.spawn(move || {
+                if let Err(e) = hasher.hash_and_gather_dequant_bf16(
+                    eng_idx,
+                    tok_chunk,
+                    hist_chunk,
+                    w_bytes,
+                    s_bytes,
+                    out_chunk,
+                ) {
+                    let mut g = err_ref.lock();
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                }
+            });
+            off += cnt;
+        }
+    });
+    if let Some(e) = first_err.into_inner() {
+        return Err(e);
+    }
+    Ok(())
+}
 
 impl Gb300ModelRunner {
     /// Maximum prompt prefill chunk size supported by this runner (`8192` with `PrefillScratch`, else `<= 16`).
@@ -352,9 +433,12 @@ impl Gb300ModelRunner {
             }
         }
 
+        let use_tp_prefill = self.can_use_tp_prefill(global_slot_u, start_pos);
+
         // Claim the next reusable pinned bounce bank and drain ONLY its older DMA (already finished
         // from 2 chunks ago -> plain Grace Vec<u16> copy, ZERO per-block cudaHostAlloc / stream.sync!).
-        let wb_bank_idx = if block_ids.is_empty() {
+        // When `use_tp_prefill` is active, `forward_tp_prefill_large_body` owns `win_bounce` draining.
+        let wb_bank_idx = if use_tp_prefill || block_ids.is_empty() {
             None
         } else if let Some(ref mut pool) = self.win_bounce {
             let b_idx = pool.next_bank;
@@ -460,6 +544,272 @@ impl Gb300ModelRunner {
             Ok(())
         };
 
+        // Wave 36A + 38A/38B: `CP4 / TP=N` Cold Prefill with Wave 38A dedicated Narrow Mirror slot
+        // retention (`0.00 ms` Cold Prefill -> Narrow TP=2/4 Decode handoff!).
+        if use_tp_prefill {
+            let narrow_mirror_slot = if self.narrow_max_slots > 0
+                && super::narrow_tp_env_enabled()
+                && !self.in_warmup
+                && !self.is_probe_mode
+            {
+                if start_pos == 0 {
+                    self.release_narrow_mirror_for_slot(global_slot_u);
+                    if let Some(ms) = self.narrow_mirrors.alloc(global_slot_u) {
+                        Some(ms)
+                    } else {
+                        let to_rel = self.narrow_mirrors.evict_idle_for(&[global_slot_u], 1);
+                        self.release_narrow_mirrors_all_ranks(&to_rel);
+                        self.narrow_mirrors.alloc(global_slot_u)
+                    }
+                } else {
+                    self.narrow_mirrors
+                        .get(global_slot_u)
+                        .filter(|e| e.synced_pos == start_pos)
+                        .map(|e| self.narrow_mirror_base + e.mirror_idx)
+                }
+            } else {
+                None
+            };
+            super::tp_prefill::set_active_tp_prefill_mirror_slot(narrow_mirror_slot);
+
+            let ready_addr = ptr_usize(engram_ready.as_ptr());
+            if let Some((nb_idx, true, _, _, _)) = next_prefetch_plan
+                && let Some(ref mut ps) = self.prefill_scratch
+            {
+                ps.input_banks[nb_idx].done_ev.sync()?;
+                ps.input_banks[nb_idx].in_flight = false;
+            }
+            let imgs_vec: Vec<crate::vision::EncodedImage> =
+                encoded_images.map_or_else(Vec::new, |s| s.to_vec());
+            let in_warm = self.in_warmup;
+            let is_probe = self.is_probe_mode;
+            if let Some(ref mut pool) = self.ep_pool {
+                pool.dispatch(|_| super::ep_mesh::EpCommand::DpTpPrefillLarge {
+                    owner_rank: dp_owner_rank,
+                    global_slot: global_slot_u,
+                    dp_local_slot,
+                    start_pos,
+                    tokens: tokens.to_vec(),
+                    is_final,
+                    prompt_len,
+                    shared_target,
+                    engram_ptrs: engram_dst_addrs,
+                    engram_ready_ptr: ready_addr,
+                    in_warmup: in_warm,
+                    is_probe_mode: is_probe,
+                    enc_min_win_pos,
+                    dec_min_win_pos,
+                    encoded_images: imgs_vec.clone(),
+                });
+            }
+            let hists_sl = &hists[..k];
+            let eng_hasher_owned = self.engram_hasher.clone();
+            let tp_res = std::thread::scope(|scope| -> Result<()> {
+                if let (Some(ptrs), Some(hasher)) = (engram_table_ptrs, &eng_hasher_owned)
+                    && (!cur_engram_done || next_prefetch_plan.is_some())
+                {
+                    let ready_ref = &engram_ready;
+                    let err_ref = &engram_err;
+                    let next_ok_ref = &next_prefetched_ok;
+                    let hasher_ref = hasher.as_ref();
+                    let next_job = next_prefetch_plan.map(|(_, _, n_ptrs, nt, _)| (n_ptrs, nt, cur_h));
+                    scope.spawn(move || {
+                        let mut cur_failed = false;
+                        if !cur_engram_done {
+                            for eng_idx in 0..2 {
+                                let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+                                // SAFETY: immutable mmap backed by `self.store` for the full lifetime of `self`.
+                                let (w_bytes, s_bytes) = unsafe {
+                                    (
+                                        std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                                        std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
+                                    )
+                                };
+                                // SAFETY: live portable pinned Engram staging buffer for `in_bank_idx`.
+                                let out_bf16: &mut [bf16] = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        addr_ptr_mut::<u16>(engram_dst_addrs[eng_idx]).cast::<bf16>(),
+                                        engram_elems,
+                                    )
+                                };
+                                if let Err(e) = gather_engram_layer_parallel(
+                                    hasher_ref,
+                                    eng_idx,
+                                    tokens,
+                                    hists_sl,
+                                    w_bytes,
+                                    s_bytes,
+                                    out_bf16,
+                                ) {
+                                    *err_ref.lock() = Some(e);
+                                    cur_failed = true;
+                                }
+                                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                                ready_ref[eng_idx].store(true, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                        if !cur_failed
+                            && let Some((n_ptrs, nt, init_nh)) = next_job
+                        {
+                            let nk = nt.len();
+                            let mut nhists = Vec::with_capacity(nk);
+                            let mut ch = init_nh;
+                            for &tid in nt {
+                                nhists.push(ch);
+                                let cid = hasher_ref.compress_id(tid);
+                                ch = [ch[1], ch[2], cid];
+                            }
+                            let n_elems = nk * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+                            let mut ok = true;
+                            for eng_idx in 0..2 {
+                                let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+                                // SAFETY: immutable mmap backed by `self.store` for the full lifetime of `self`.
+                                let (w_bytes, s_bytes) = unsafe {
+                                    (
+                                        std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                                        std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
+                                    )
+                                };
+                                // SAFETY: alternate pinned Engram staging buffer `nb_idx` is idle (synced above).
+                                let out_bf16: &mut [bf16] = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        addr_ptr_mut::<u16>(n_ptrs[eng_idx]).cast::<bf16>(),
+                                        n_elems,
+                                    )
+                                };
+                                if gather_engram_layer_parallel(
+                                    hasher_ref,
+                                    eng_idx,
+                                    nt,
+                                    &nhists,
+                                    w_bytes,
+                                    s_bytes,
+                                    out_bf16,
+                                )
+                                .is_err()
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                                next_ok_ref.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                    });
+                }
+                self.forward_tp_prefill_large_body(
+                    dp_owner_rank,
+                    global_slot_u,
+                    dp_local_slot,
+                    start_pos,
+                    tokens,
+                    is_final,
+                    prompt_len,
+                    shared_target,
+                    engram_dst_addrs,
+                    ready_addr,
+                    enc_min_win_pos,
+                    dec_min_win_pos,
+                    &imgs_vec,
+                    Some(in_bank_idx),
+                )?;
+                Ok(())
+            });
+            let wait_res = if let Some(ref pool) = self.ep_pool {
+                pool.wait_all()
+            } else {
+                Ok(())
+            };
+            super::tp_prefill::set_active_tp_prefill_mirror_slot(None);
+            if wait_res.is_err() || tp_res.is_err() {
+                if narrow_mirror_slot.is_some() {
+                    self.release_narrow_mirror_for_slot(global_slot_u);
+                }
+                wait_res?;
+                tp_res?;
+            }
+            if let Some(err) = engram_err.lock().take() {
+                if narrow_mirror_slot.is_some() {
+                    self.release_narrow_mirror_for_slot(global_slot_u);
+                }
+                return Err(err);
+            }
+            if let Some(ref mut ps) = self.prefill_scratch
+                && let Some((nb_idx, _, _, nt, n_hash)) = next_prefetch_plan
+                && next_prefetched_ok.load(std::sync::atomic::Ordering::Acquire)
+            {
+                ps.input_banks[nb_idx].in_flight = false;
+                ps.prefetched_engram = Some(PrefetchedEngram {
+                    bank_idx: nb_idx,
+                    seq_slot,
+                    start_pos: start_pos + k,
+                    len: nt.len(),
+                    init_hist: cur_h,
+                    tokens_hash: n_hash,
+                });
+            }
+            if narrow_mirror_slot.is_some() {
+                let eff_dec_min_win_pos = if !encoder_only_chunk
+                    && dec_min_win_pos > 0
+                    && start_pos + k >= dec_min_win_pos + ds41::SLIDING_WINDOW
+                {
+                    0
+                } else {
+                    dec_min_win_pos
+                };
+                self.narrow_mirrors
+                    .set_synced(global_slot_u, start_pos + k, eff_dec_min_win_pos);
+            }
+            let mask_rows = self.logit_mask_rows;
+            self.logit_mask_rows = 0;
+            let mut pred_tok = 0u32;
+            if is_final && self.head_weight.is_some() {
+                let s_raw = self.stream.raw();
+                if mask_rows > 0 {
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_apply_logit_mask_f32(
+                                self.scratch.logits.as_ptr().cast_mut(),
+                                self.scratch.d_logit_mask.as_ptr(),
+                                1,
+                                count_i32(ds41::VOCAB_SIZE),
+                                s_raw,
+                            )
+                        },
+                        "tp_prefill_apply_logit_mask",
+                    )?;
+                }
+                if temperature > 1e-4 {
+                    let mut tmp = [0u32; 1];
+                    let mut rngs = [*rng_state];
+                    self.sample_logits_on_gpu(1, &[temperature], &[top_p], &mut rngs, &mut tmp)?;
+                    *rng_state = rngs[0];
+                    pred_tok = tmp[0];
+                } else if mask_rows > 0 {
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_argmax_f32(
+                                self.scratch.logits.as_ptr(),
+                                self.scratch.out_ids.as_ptr().cast_mut(),
+                                1,
+                                count_i32(ds41::VOCAB_SIZE),
+                                s_raw,
+                            )
+                        },
+                        "tp_prefill_argmax_masked_last_tok",
+                    )?;
+                    self.stream.sync()?;
+                    pred_tok = self.scratch.out_ids.as_slice()[0];
+                } else {
+                    pred_tok = self.scratch.out_ids.as_slice()[0];
+                }
+            }
+            self.step_arena.reset();
+            return Ok((pred_tok, cur_h));
+        }
+
         // Dispatch lockstep large prefill to Ranks 1..N-1 BEFORE entering the layer loop so all N GPUs
         // run Layer 0..active_layers concurrently and meet at every P2P collective with zero deadlock!
         if self.ep_pool.is_some() {
@@ -530,7 +880,8 @@ impl Gb300ModelRunner {
                                     engram_elems,
                                 )
                             };
-                            if let Err(e) = hasher_ref.hash_and_gather_dequant_bf16(
+                            if let Err(e) = gather_engram_layer_parallel(
+                                hasher_ref,
                                 eng_idx,
                                 tokens,
                                 hists_sl,
@@ -677,7 +1028,8 @@ impl Gb300ModelRunner {
                                         engram_elems,
                                     )
                                 };
-                                if let Err(e) = hasher.hash_and_gather_dequant_bf16(
+                                if let Err(e) = gather_engram_layer_parallel(
+                                    hasher,
                                     eng_idx,
                                     tokens,
                                     hists_sl,
@@ -726,16 +1078,16 @@ impl Gb300ModelRunner {
                                         n_elems,
                                     )
                                 };
-                                if hasher
-                                    .hash_and_gather_dequant_bf16(
-                                        eng_idx,
-                                        nt,
-                                        &nhists,
-                                        w_bytes,
-                                        s_bytes,
-                                        out_bf16,
-                                    )
-                                    .is_err()
+                                if gather_engram_layer_parallel(
+                                    hasher,
+                                    eng_idx,
+                                    nt,
+                                    &nhists,
+                                    w_bytes,
+                                    s_bytes,
+                                    out_bf16,
+                                )
+                                .is_err()
                                 {
                                     ok = false;
                                     break;
@@ -1745,10 +2097,16 @@ impl Gb300ModelRunner {
                 // Arbitrary-N EP=N fast path: compute local routed experts into `partials` (`[l_k, 5120]` F32)
                 // with ZERO `ev_routes_ready.sync()` stall when all local experts are GDDR7-resident,
                 // then 1-shot direct PCIe 5.0 P2P AllReduce + shared-expert add into `prefill.sub_out`!
+                let prefill_nvf4 = if self.expert_layout.local_inter.is_multiple_of(128) {
+                    // SAFETY: host-side cached env lookup returning `SAGE_PREFILL_NVFP4_ACT` mode in `0..=2`.
+                    unsafe { ffi::ds_moe_prefill_nvfp4_act_mode() }
+                } else {
+                    0
+                };
                 check_cuda(
                     // SAFETY: `partials` has size `max_m * 6 * 5120 >= l_k * 5120` F32.
                     unsafe {
-                        ffi::ds_moe_prefill_mxfp4_forward(
+                        ffi::ds_moe_prefill_mxfp4_forward_mode(
                             prefill.h_norm.as_ptr(),
                             layer.expert_ptr_table.as_ptr(),
                             layer.expert_hbm_mask.as_ptr(),
@@ -1763,8 +2121,9 @@ impl Gb300ModelRunner {
                             topk,
                             count_i32(layer.n_routed_experts),
                             d,
-                            count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                            count_i32(self.expert_layout.local_inter),
                             ds41::SWIGLU_LIMIT,
+                            prefill_nvf4,
                             s,
                         )
                     },
@@ -1862,7 +2221,7 @@ impl Gb300ModelRunner {
                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
                         count_i32(layer.n_routed_experts),
                         d,
-                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        count_i32(self.expert_layout.local_inter),
                         ds41::SWIGLU_LIMIT,
                         s,
                     )
@@ -1912,17 +2271,18 @@ impl Gb300ModelRunner {
                             if prefill.stage_bank_used[bank].load(Ordering::Relaxed) {
                                 prefill.ev_stage_comp_done[bank].wait_on(&self.swap_stream)?;
                             }
+                            let exp_stride = self.expert_layout.stride;
                             // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                             let bank_base = unsafe {
-                                stage_slab.as_ptr().add(bank * per_bank * EXP_STRIDE)
+                                stage_slab.as_ptr().add(bank * per_bank * exp_stride)
                             };
                             for (j, uva_slot) in uva_slots[..b_len].iter().enumerate() {                                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                                let dst_p = unsafe { bank_base.cast_mut().add(j * EXP_STRIDE) };
+                                let dst_p = unsafe { bank_base.cast_mut().add(j * exp_stride) };
                                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                                 let src_p = unsafe {
                                     uva_slab
                                         .as_ptr()
-                                        .add(dim_usize(*uva_slot) * EXP_STRIDE)
+                                        .add(dim_usize(*uva_slot) * exp_stride)
                                 };
                                 check_cuda(
                                     // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
@@ -1930,7 +2290,7 @@ impl Gb300ModelRunner {
                                         ffi::ds_cuda_memcpy_h2d(
                                             dst_p.cast(),
                                             src_p.cast(),
-                                            EXP_STRIDE,
+                                            exp_stride,
                                             swap_s,
                                         )
                                     },
@@ -1957,7 +2317,7 @@ impl Gb300ModelRunner {
                                         l_m,
                                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                         d,
-                                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                        count_i32(self.expert_layout.local_inter),
                                         ds41::SWIGLU_LIMIT,
                                         s,
                                     )
@@ -1985,7 +2345,7 @@ impl Gb300ModelRunner {
                                         l_m,
                                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                         d,
-                                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                        count_i32(self.expert_layout.local_inter),
                                         ds41::SWIGLU_LIMIT,
                                         s,
                                     )
@@ -2016,7 +2376,7 @@ impl Gb300ModelRunner {
                                 l_m,
                                 count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                 d,
-                                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                count_i32(self.expert_layout.local_inter),
                                 ds41::SWIGLU_LIMIT,
                                 s,
                             )
@@ -3374,9 +3734,15 @@ impl Gb300ModelRunner {
 
             let partials = prefill.q_or_shared.as_ptr().cast_mut();
             let topk = count_i32(ds41::NUM_EXPERTS_PER_TOK);
+            let prefill_nvf4 = if self.expert_layout.local_inter.is_multiple_of(128) {
+                // SAFETY: host-side cached env lookup returning `SAGE_PREFILL_NVFP4_ACT` mode in `0..=2`.
+                unsafe { ffi::ds_moe_prefill_nvfp4_act_mode() }
+            } else {
+                0
+            };
             check_cuda(
                 unsafe {
-                    ffi::ds_moe_prefill_mxfp4_forward(
+                    ffi::ds_moe_prefill_mxfp4_forward_mode(
                         prefill.h_norm.as_ptr(),
                         layer.expert_ptr_table.as_ptr(),
                         layer.expert_hbm_mask.as_ptr(),
@@ -3391,8 +3757,9 @@ impl Gb300ModelRunner {
                         topk,
                         count_i32(layer.n_routed_experts),
                         d,
-                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        count_i32(self.expert_layout.local_inter),
                         ds41::SWIGLU_LIMIT,
+                        prefill_nvf4,
                         s,
                     )
                 },
@@ -5172,7 +5539,7 @@ impl Gb300ModelRunner {
                                 count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                 count_i32(layer.n_routed_experts),
                                 d,
-                                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                count_i32(self.expert_layout.local_inter),
                                 ds41::SWIGLU_LIMIT,
                                 s,
                             )
@@ -5236,17 +5603,18 @@ impl Gb300ModelRunner {
                                 if prefill.stage_bank_used[bank].load(Ordering::Relaxed) {
                                     prefill.ev_stage_comp_done[bank].wait_on(&self.swap_stream)?;
                                 }
-                                // SAFETY: bank * per_bank * EXP_STRIDE stays inside stage_slab.
+                                let exp_stride = self.expert_layout.stride;
+                                // SAFETY: bank * per_bank * exp_stride stays inside stage_slab.
                                 let bank_base = unsafe {
-                                    stage_slab.as_ptr().add(bank * per_bank * EXP_STRIDE)
+                                    stage_slab.as_ptr().add(bank * per_bank * exp_stride)
                                 };
                                 for (j, uva_slot) in uva_slots[..b_len].iter().enumerate() {
                                     // SAFETY: j < per_bank keeps dst_p inside bank_base.
                                     let dst_p =
-                                        unsafe { bank_base.cast_mut().add(j * EXP_STRIDE) };
+                                        unsafe { bank_base.cast_mut().add(j * exp_stride) };
                                     // SAFETY: uva_slot is a valid index in uva_slab.
                                     let src_p = unsafe {
-                                        uva_slab.as_ptr().add(dim_usize(*uva_slot) * EXP_STRIDE)
+                                        uva_slab.as_ptr().add(dim_usize(*uva_slot) * exp_stride)
                                     };
                                     check_cuda(
                                         // SAFETY: live HBM/UVA ranges on swap_stream.
@@ -5254,7 +5622,7 @@ impl Gb300ModelRunner {
                                             ffi::ds_cuda_memcpy_h2d(
                                                 dst_p.cast(),
                                                 src_p.cast(),
-                                                EXP_STRIDE,
+                                                exp_stride,
                                                 swap_s,
                                             )
                                         },
@@ -5293,7 +5661,7 @@ impl Gb300ModelRunner {
                                                     count_i32(l_k),
                                                     count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                                     d,
-                                                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                                    count_i32(self.expert_layout.local_inter),
                                                     ds41::SWIGLU_LIMIT,
                                                     s,
                                                 )
@@ -5333,7 +5701,7 @@ impl Gb300ModelRunner {
                                                     count_i32(l_k),
                                                     count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                                     d,
-                                                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                                    count_i32(self.expert_layout.local_inter),
                                                     ds41::SWIGLU_LIMIT,
                                                     s,
                                                 )
@@ -5374,7 +5742,7 @@ impl Gb300ModelRunner {
                                             count_i32(l_k),
                                             count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                             d,
-                                            count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                            count_i32(self.expert_layout.local_inter),
                                             ds41::SWIGLU_LIMIT,
                                             s,
                                         )
@@ -5802,10 +6170,6 @@ impl Gb300ModelRunner {
     ///
     /// Fails when `DSpark` is not loaded (for a `DSpark` choice) or the row exceeds the runner's
     /// token bounds, and propagates the devic error of the decode launchers.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one linear adaptive B=1 step (plain fallback, CPU PLD/Copy-Draft k<=31, GPU DSpark draft/verify, and controller feedback on one stream)"
-    )]
     pub fn forward_real_dspark_decode_b1_with_copy(
         &mut self,
         item: &mut DsparkBatchItem,
@@ -5813,7 +6177,40 @@ impl Gb300ModelRunner {
         copy_cursor_locked: bool,
         dspark_sync: crate::dspark_control::DsparkAvailability,
     ) -> DsparkDecodeReturn {
+        self.forward_real_dspark_decode_b1_with_copy_and_chain(
+            item,
+            copy_match,
+            copy_cursor_locked,
+            dspark_sync,
+            |_, _, _| None,
+        )
+    }
+
+    /// Track 40C `B = 1` speculative decode step supporting chained `DSpark + SA-16 / FleetCorpusSa`
+    /// continuation (`vlen <= 16`) on both greedy and DP zero-gather sharded stochastic paths
+    /// alongside wide lossless Copy-Draft (`k <= 31`) and plain `B = 1` fallback.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `DSpark` is not loaded (for a `DSpark` choice) or the row exceeds the runner's
+    /// token bounds, and propagates the device error of the decode launchers.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one linear adaptive B=1 step (plain fallback, CPU PLD/Copy-Draft k<=31, GPU DSpark + chained SA draft/verify, and controller feedback on one stream)"
+    )]
+    pub fn forward_real_dspark_decode_b1_with_copy_and_chain<F>(
+        &mut self,
+        item: &mut DsparkBatchItem,
+        copy_match: Option<crate::suffix_draft::CopyDraftMatch>,
+        copy_cursor_locked: bool,
+        dspark_sync: crate::dspark_control::DsparkAvailability,
+        sa_chain_probe: F,
+    ) -> DsparkDecodeReturn
+    where
+        F: Fn(&[u32], usize, f32) -> Option<crate::suffix_draft::CopyDraftMatch>,
+    {
         const MAX_VERIFY_B: usize = crate::suffix_draft::MAX_COPY_DRAFT_K + 1;
+        const MAX_CHAIN_K: usize = crate::dspark_control::MAX_CHAINED_VERIFY_K;
 
         let seq_slot = item.seq_slot;
         let pos = item.pos;
@@ -5823,7 +6220,7 @@ impl Gb300ModelRunner {
         let ignore_eos = item.ignore_eos;
         let temperature = item.temperature;
         let top_p = item.top_p;
-        ensure!(pos > 0 && pos + 6 < self.scratch.max_seq_len);
+        ensure!(pos > 0 && pos + 2 <= self.scratch.max_seq_len);
         self.flush_async_prefill()?;
         self.last_decode_drafter = super::LastDecodeDrafter::PlainOrDspark;
         let stochastic = temperature > 1e-4;
@@ -5851,14 +6248,16 @@ impl Gb300ModelRunner {
         } else {
             crate::dspark_control::DsparkAvailability::Unavailable
         };
+        let allow_stoch_sa16 = stochastic
+            && crate::suffix_draft::sa16_enabled()
+            && self.dp_attn_enabled
+            && self.head_weight.is_some();
         let copy_hint = if stochastic {
             None
         } else {
             copy_match.map(|m| m.hint(copy_cursor_locked))
         };
-        let pld_hint = if stochastic {
-            None
-        } else {
+        let pld_hint = if !stochastic {
             item.pld_match
                 .map(crate::suffix_draft::SuffixMatch::hint)
                 .or_else(|| {
@@ -5867,6 +6266,17 @@ impl Gb300ModelRunner {
                         draft_len: m.len.min(crate::suffix_draft::MAX_PLD_DRAFT_K),
                     })
                 })
+        } else if allow_stoch_sa16 {
+            item.pld_match
+                .map(crate::suffix_draft::SuffixMatch::hint)
+                .or_else(|| {
+                    copy_match.map(|m| crate::dspark_control::PldMatchHint {
+                        ngram_len: m.ngram_len,
+                        draft_len: m.len.min(crate::dspark_control::DSPARK_MAX_K),
+                    })
+                })
+        } else {
+            None
         };
         let max_extra = if copy_hint.is_some() {
             max_copy_extra
@@ -5910,6 +6320,7 @@ impl Gb300ModelRunner {
                 let plain_us = total_u64(t_plain.elapsed().as_micros());
                 drop(flight);
                 self.dspark_controller.observe_plain_step(plain_us);
+                item.lane_accept_ewma = (0.95 * item.lane_accept_ewma + 0.05 * 0.50).clamp(0.0, 1.0);
                 return Ok((vec![preds[0]], after_hist, 0, [0, plain_us, 0]));
             }
             crate::dspark_control::B1DraftChoice::Pld { k } => {
@@ -5934,7 +6345,74 @@ impl Gb300ModelRunner {
             crate::dspark_control::B1DraftChoice::Dspark { k } => (k, None),
         };
 
-        let vlen = chosen_k + 1;
+        let use_b1_dp_sharded_prob = stochastic
+            && self.dp_attn_enabled
+            && self.ep_size > 1
+            && self.head_weight.is_some()
+            && self.dp_prob_dspark_max_streams() >= 1;
+
+        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, chosen_k + 1);
+        let (raw_confs, draft_us) = if pld_ngram_chosen.is_some() {
+            // Zero-GPU-cost CPU suffix / Copy-Draft (`draft_us = 0`)!
+            flight.set_subop(FlightSubop::DsparkVerify);
+            ([0.0f32; crate::dspark_control::DSPARK_MAX_K], 0u64)
+        } else {
+            flight.set_subop(FlightSubop::DsparkDraft);
+            let t0 = Instant::now();
+            let rc = if use_b1_dp_sharded_prob {
+                // Track 40C: Route B=1 DP stochastic drafting through zero-gather sharded
+                // `dspark_draft_batch_k(nb = 1)` so B=1 stochastic eliminates 129K vocab gather
+                // AND unlocks seamless chained `DSpark-5 + SA-10` verification!
+                let (d_batch, rc_batch) =
+                    self.dspark_draft_batch_k(std::slice::from_mut(item), &[chosen_k], chosen_k)?;
+                wide_draft[..chosen_k].copy_from_slice(&d_batch[0][..chosen_k]);
+                rc_batch[0]
+            } else if stochastic {
+                let d = self.dspark_draft_k_prob(
+                    seq_slot,
+                    count_i32(pos - 1),
+                    tok_cur,
+                    temperature,
+                    top_p,
+                    &mut item.rng_state,
+                    chosen_k,
+                    None,
+                )?;
+                wide_draft[..chosen_k].copy_from_slice(&d[..chosen_k]);
+                self.dspark_last_confidences()
+            } else {
+                let d = self.dspark_draft_k(seq_slot, count_i32(pos - 1), tok_cur, chosen_k)?;
+                wide_draft[..chosen_k].copy_from_slice(&d[..chosen_k]);
+                self.dspark_last_confidences()
+            };
+            flight.set_subop(FlightSubop::DsparkVerify);
+            (rc, total_u64(t0.elapsed().as_micros()))
+        };
+
+        // Track 40C: Chain zero-cost `SA-16 / FleetCorpusSa` continuation tokens immediately after
+        // the `chosen_k` neural `DSpark` draft prefix (`total_k <= MAX_CHAINED_VERIFY_K = 15`,
+        // `vlen <= 16`) on both greedy and DP sharded stochastic paths.
+        let mut total_k = chosen_k;
+        if chained_sa_env_enabled()
+            && pld_ngram_chosen.is_none()
+            && (!stochastic || use_b1_dp_sharded_prob)
+        {
+            let sa_room = max_copy_extra
+                .min(MAX_CHAIN_K)
+                .saturating_sub(chosen_k)
+                .min(self.scratch.max_seq_len.saturating_sub(pos + 1 + chosen_k))
+                .min(self.scratch.max_batch.saturating_sub(1 + chosen_k));
+            if sa_room > 0
+                && let Some(cm) = sa_chain_probe(&wide_draft[..chosen_k], sa_room, temperature)
+                && cm.len > 0
+            {
+                let sa_len = cm.len.min(sa_room);
+                wide_draft[chosen_k..chosen_k + sa_len].copy_from_slice(&cm.draft[..sa_len]);
+                total_k = chosen_k + sa_len;
+            }
+        }
+
+        let vlen = total_k + 1;
         ensure!(
             vlen <= MAX_VERIFY_B
                 && vlen <= self.scratch.max_batch
@@ -5943,38 +6421,14 @@ impl Gb300ModelRunner {
             self.scratch.max_batch,
             self.scratch.max_seq_len,
         );
-        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, vlen);
-        let (raw_confs, draft_us) = if pld_ngram_chosen.is_some() {
-            // Zero-GPU-cost CPU suffix / Copy-Draft (`draft_us = 0`)!
-            flight.set_subop(FlightSubop::DsparkVerify);
-            ([0.0f32; 5], 0u64)
-        } else {
-            flight.set_subop(FlightSubop::DsparkDraft);
-            let t0 = Instant::now();
-            let d = if stochastic {
-                self.dspark_draft_5_prob(
-                    seq_slot,
-                    count_i32(pos - 1),
-                    tok_cur,
-                    temperature,
-                    top_p,
-                    &mut item.rng_state,
-                )?
-            } else {
-                self.dspark_draft_5(seq_slot, count_i32(pos - 1), tok_cur)?
-            };
-            wide_draft[..d.len()].copy_from_slice(&d);
-            let rc = self.dspark_last_confidences();
-            flight.set_subop(FlightSubop::DsparkVerify);
-            (rc, total_u64(t0.elapsed().as_micros()))
-        };
+
         let t1 = Instant::now();
         let mut verify_tids = [0u32; MAX_VERIFY_B];
         let mut verify_pos = [0i32; MAX_VERIFY_B];
         let verify_slots = [seq_slot; MAX_VERIFY_B];
         verify_tids[0] = tok_cur;
         verify_pos[0] = count_i32(pos);
-        for i in 0..chosen_k {
+        for i in 0..total_k {
             verify_tids[i + 1] = wide_draft[i];
             verify_pos[i + 1] = count_i32(pos + i + 1);
         }
@@ -5993,22 +6447,103 @@ impl Gb300ModelRunner {
         let mut emitted = Vec::with_capacity(vlen);
         let mut n_accepted = 0usize;
         if stochastic && self.head_weight.is_some() {
-            let mut tids6 = [0u32; 6];
-            tids6.copy_from_slice(&verify_tids[..6]);
-            let mut pos6 = [0i32; 6];
-            pos6.copy_from_slice(&verify_pos[..6]);
-            let slots6 = [seq_slot; 6];
-            let mut hists6 = [[0i64; 3]; 6];
-            hists6.copy_from_slice(&hists[..6]);
-            let (raw_count, raw_tokens) = self.forward_real_verify_prob_b6(
-                &tids6,
-                &pos6,
-                &slots6,
-                &hists6,
-                temperature,
-                top_p,
-                &mut item.rng_state,
-            )?;
+            let (raw_count, raw_tokens) = if pld_ngram_chosen.is_some() {
+                // Wave 37C Zero-Bias `SA-16` Stochastic Verification:
+                // Exact Leviathan/Chen point-mass rejection (`q(d_j) = 1.0`, `dspark_k_limit = 0`)
+                // via sharded zero-gather verifier (`ds_p2p_sharded_reject_verify_chained_top_p_f32`):
+                // accepts `d_j` with exact prob `p(d_j)` and on first rejection draws from exact
+                // residual `p(v)/(1 - p(d_j))` (masking only `d_j`). NEVER greedy argmax!
+                let mut sa_draft_ids = [0u32; MAX_CHAIN_K];
+                sa_draft_ids[..total_k].copy_from_slice(&wide_draft[..total_k]);
+                let verify_stream = super::dp_attn::DpProbVerifyStream {
+                    stream_idx: 0,
+                    row_off: 0,
+                    k_steps: total_k,
+                    draft_slot: usize::MAX,
+                    dspark_k_limit: 0,
+                    draft_ids: sa_draft_ids,
+                    draft_q_probs: [1.0f32; MAX_CHAIN_K],
+                    draft_q_meta: [[0.0f32; 3]; crate::dspark_control::DSPARK_MAX_K],
+                    temperature,
+                    top_p,
+                    rng_seed: super::dp_attn::dp_splitmix64_next(&mut item.rng_state),
+                };
+                let out = self.dp_forward_real_step_sharded_prob_verify(
+                    &verify_tids[..vlen],
+                    &verify_pos[..vlen],
+                    &verify_slots[..vlen],
+                    &hists[..vlen],
+                    &[verify_stream],
+                    0,
+                    top_p < 0.9999,
+                )?;
+                let (toks, cnt) = out[0];
+                let cnt = cnt.clamp(1, vlen);
+                self.validate_output_tokens("dspark_b1_sa_sharded_verify", &toks[..cnt])?;
+                (cnt, toks)
+            } else if use_b1_dp_sharded_prob {
+                // Track 40C Zero-Gather Sharded Chained `DSpark + SA-16` B=1 Verification!
+                let (draft_slots, draft_q_probs, draft_q_meta, draft_block_size, draft_has_top_p) = {
+                    let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+                    dsp.dp_prob_last_valid = false;
+                    (
+                        std::mem::take(&mut dsp.dp_prob_last_draft_slots),
+                        std::mem::take(&mut dsp.dp_prob_last_q_probs),
+                        std::mem::take(&mut dsp.dp_prob_last_q_meta),
+                        dsp.dp_prob_last_block,
+                        dsp.dp_prob_last_has_top_p,
+                    )
+                };
+                let mut s_draft_ids = [0u32; MAX_CHAIN_K];
+                s_draft_ids[..total_k].copy_from_slice(&wide_draft[..total_k]);
+                let mut s_draft_q = [1.0f32; MAX_CHAIN_K];
+                s_draft_q[..chosen_k].copy_from_slice(&draft_q_probs[0][..chosen_k]);
+                let s_draft_meta = draft_q_meta
+                    .first()
+                    .copied()
+                    .unwrap_or([[0.0f32; 3]; crate::dspark_control::DSPARK_MAX_K]);
+                let verify_stream = super::dp_attn::DpProbVerifyStream {
+                    stream_idx: 0,
+                    row_off: 0,
+                    k_steps: total_k,
+                    draft_slot: draft_slots[0],
+                    dspark_k_limit: chosen_k,
+                    draft_ids: s_draft_ids,
+                    draft_q_probs: s_draft_q,
+                    draft_q_meta: s_draft_meta,
+                    temperature,
+                    top_p,
+                    rng_seed: super::dp_attn::dp_splitmix64_next(&mut item.rng_state),
+                };
+                let out = self.dp_forward_real_step_sharded_prob_verify(
+                    &verify_tids[..vlen],
+                    &verify_pos[..vlen],
+                    &verify_slots[..vlen],
+                    &hists[..vlen],
+                    &[verify_stream],
+                    draft_block_size,
+                    draft_has_top_p || top_p < 0.9999,
+                )?;
+                let (toks, cnt) = out[0];
+                let cnt = cnt.clamp(1, vlen);
+                self.validate_output_tokens("dspark_b1_chained_sharded_verify", &toks[..cnt])?;
+                (cnt, toks)
+            } else {
+                let (cnt, single_toks) = self.forward_real_verify_prob_k(
+                    chosen_k,
+                    &verify_tids[..vlen],
+                    &verify_pos[..vlen],
+                    &verify_slots[..vlen],
+                    &hists[..vlen],
+                    temperature,
+                    top_p,
+                    &mut item.rng_state,
+                )?;
+                let mut wide_toks = [0u32; MAX_CHAIN_K + 1];
+                let copy_n = cnt.min(single_toks.len());
+                wide_toks[..copy_n].copy_from_slice(&single_toks[..copy_n]);
+                (copy_n, wide_toks)
+            };
             for (k, &tok) in raw_tokens[..raw_count].iter().enumerate() {
                 emitted.push(tok);
                 let is_eos = !ignore_eos && tok == ds41::EOS_TOKEN_ID;
@@ -6020,8 +6555,8 @@ impl Gb300ModelRunner {
                 }
             }
         } else {
-            // Run graphed B = chosen_k + 1 verify (`B in {2, 3, 4, 6, 16, 32}` — all hit warm
-            // CUDA graphs and overlap DSpark KV seeding on aux_stream behind Layer 39 lm_head).
+            // Run graphed B = total_k + 1 verify (`B in {2..=16, 32}` — all hit warm CUDA graphs
+            // and overlap DSpark KV seeding on aux_stream behind Layer 39 lm_head).
             let zeros_t = [0.0f32; MAX_VERIFY_B];
             let ones_p = [1.0f32; MAX_VERIFY_B];
             let target_preds = self.forward_real_step(
@@ -6040,7 +6575,7 @@ impl Gb300ModelRunner {
             };
             let (greedy_emitted, greedy_acc) = crate::scheduler::verify_greedy_draft_tokens(
                 &target_preds,
-                &wide_draft[..chosen_k],
+                &wide_draft[..total_k],
                 max_emit,
                 eos_policy,
             );
@@ -6052,12 +6587,18 @@ impl Gb300ModelRunner {
             self.dspark_controller
                 .observe_pld_step(ngram_len, chosen_k, n_accepted, verify_us);
         } else {
-            self.dspark_controller.observe_dspark_step(
-                chosen_k,
-                n_accepted,
+            let dk_track = chosen_k.min(crate::dspark_control::DSPARK_MAX_K);
+            self.dspark_controller.observe_dspark_step_mode(
+                sampling_mode,
+                dk_track,
+                n_accepted.min(dk_track),
                 raw_confs,
                 draft_us.saturating_add(verify_us),
             );
+        }
+        if total_k > 0 {
+            let rate = (size_f32(n_accepted.min(total_k)) / size_f32(total_k)).clamp(0.0, 1.0);
+            item.lane_accept_ewma = (0.75 * item.lane_accept_ewma + 0.25 * rate).clamp(0.0, 1.0);
         }
         let consumed = emitted.len();
         // DSpark KV for all accepted positions already seeded on aux_stream behind Layer 39 lm_head!
@@ -6076,15 +6617,35 @@ impl Gb300ModelRunner {
     ///
     /// # Errors
     /// Propagates the devic, allocator, or shape error of the operation described above.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
-    )]
     pub fn forward_real_dspark_decode_batch(
         &mut self,
         items: &mut [DsparkBatchItem],
         dspark_sync: crate::dspark_control::DsparkAvailability,
     ) -> DsparkBatchDecodeReturn {
+        self.forward_real_dspark_decode_batch_with_chain(items, dspark_sync, |_, _, _, _| None)
+    }
+
+    /// Track 40C batched multi-stream speculative decode (`B in 2..=1024` greedy, `2..=256`
+    /// zero-gather sharded stochastic) with chained `DSpark-5 + SA-16 / FleetCorpusSa` continuations
+    /// (`vlen <= 16`) and `ECHO` per-lane CUDA-Graph-bucket waterfill depth allocation.
+    ///
+    /// # Errors
+    /// Propagates the device, allocator, or shape error of the operation described above.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
+    pub fn forward_real_dspark_decode_batch_with_chain<F>(
+        &mut self,
+        items: &mut [DsparkBatchItem],
+        dspark_sync: crate::dspark_control::DsparkAvailability,
+        sa_chain_probe: F,
+    ) -> DsparkBatchDecodeReturn
+    where
+        F: Fn(usize, &[u32], usize, f32) -> Option<crate::suffix_draft::CopyDraftMatch>,
+    {
+        const MAX_K: usize = crate::dspark_control::DSPARK_MAX_K;
+        const MAX_CHAIN_K: usize = crate::dspark_control::MAX_CHAINED_VERIFY_K;
         let nb = items.len();
         let max_nb = if self.dp_attn_enabled {
             super::DSPARK_MAX_BATCH_STREAMS
@@ -6102,17 +6663,24 @@ impl Gb300ModelRunner {
         } else {
             16
         };
-        let total_budget: usize = if self.dp_attn_enabled {
-            let mut seen = [false; 16];
-            let mut active_ranks = 0usize;
-            for it in items.iter() {
-                let (owner, _) = self.dp_slot_owner(idx_usize(it.seq_slot));
-                if owner < 16 && !seen[owner] {
-                    seen[owner] = true;
+        let mut rank_stream_counts = [0usize; 16];
+        let mut active_ranks = 0usize;
+        for it in items.iter() {
+            let (owner, _) = self.dp_slot_owner(idx_usize(it.seq_slot));
+            if owner < 16 {
+                if rank_stream_counts[owner] == 0 {
                     active_ranks += 1;
                 }
+                rank_stream_counts[owner] += 1;
             }
-            (per_rank_cap * active_ranks.max(1)).min(nb * 6)
+        }
+        let max_rank_cnt = rank_stream_counts[..self.ep_size.min(16)]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(nb);
+        let total_budget: usize = if self.dp_attn_enabled {
+            (per_rank_cap * active_ranks.max(1)).min(nb * (MAX_K + 1))
         } else {
             match nb {
                 2 => 12,
@@ -6130,6 +6698,7 @@ impl Gb300ModelRunner {
         let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, total_budget);
 
         let mut max_extra: Vec<usize> = Vec::with_capacity(nb);
+        let mut max_extra_chained: Vec<usize> = Vec::with_capacity(nb);
         for it in items.iter() {
             ensure!(
                 it.pos > 0 && it.pos < self.scratch.max_seq_len,
@@ -6138,11 +6707,18 @@ impl Gb300ModelRunner {
                 self.scratch.max_seq_len
             );
             let room = self.scratch.max_seq_len.saturating_sub(it.pos + 1);
-            let cap = room.min(it.max_emit.saturating_sub(1)).min(5);
-            max_extra.push(cap);
+            let emit_room = room.min(it.max_emit.saturating_sub(1));
+            max_extra.push(emit_room.min(MAX_K));
+            max_extra_chained.push(emit_room.min(MAX_CHAIN_K));
         }
 
         let all_greedy = items.iter().all(|it| it.temperature <= 1e-4);
+        let is_stochastic = !all_greedy;
+        let has_top_p = items
+            .iter()
+            .any(|it| it.temperature > 1e-4 && it.top_p < 0.9999);
+        let avg_pos: usize = items.iter().map(|it| it.pos).sum::<usize>() / nb.max(1);
+        let dp_ctx_b = crate::dspark_control::dp_ctx_bucket(avg_pos);
         let batch_mode = if all_greedy {
             crate::dspark_control::DsparkSamplingMode::Greedy
         } else {
@@ -6155,10 +6731,40 @@ impl Gb300ModelRunner {
         } else {
             crate::dspark_control::DsparkAvailability::Unavailable
         };
-        let pld_hints: Vec<Option<crate::dspark_control::PldMatchHint>> = if all_greedy {
-            items
+        // Wave 38B/40C: Mixed-batch `SA-16` / `FleetCorpusSa` support for BOTH greedy AND stochastic
+        // streams across `C=1..256` (zero-bias Leviathan/Chen point-mass verification via
+        // `dp_forward_real_step_sharded_prob_verify`'s per-lane `dspark_k_limits`).
+        let allow_stoch_sa16 = crate::suffix_draft::sa16_enabled()
+            && self.dp_attn_enabled
+            && self.ep_size > 1
+            && self.head_weight.is_some()
+            && self.dspark.as_ref().is_some_and(|d| d.dp_prob_max_streams >= 1);
+        let valid_pld_matches: Vec<Option<crate::suffix_draft::SuffixMatch>> = items
+            .iter()
+            .enumerate()
+            .map(|(s_idx, it)| {
+                let m = it.pld_match?;
+                if m.len == 0 || max_extra[s_idx] == 0 {
+                    return None;
+                }
+                if it.temperature > 1e-4
+                    && (!allow_stoch_sa16
+                        || m.ngram_len < crate::suffix_draft::sa16_min_match_len(it.temperature))
+                {
+                    return None;
+                }
+                Some(m)
+            })
+            .collect();
+        // Wave 39.2: Only allow whole-batch `BatchDraftChoice::Pld` (which skips DSpark for the
+        // entire batch and sets non-matching streams to `vlen = 1`) on small batches `nb <= 8`.
+        // At `nb > 8` (`C = 16..256`), whole-batch PLD starves non-matching streams and creates
+        // ragged DP buckets; `SA-16`/`FleetCorpusSa` still fires automatically when `dp_k == 0`,
+        // in stochastic `Plain` fallback, and via chained `DSpark + SA-16`!
+        let pld_hints: Vec<Option<crate::dspark_control::PldMatchHint>> = if nb <= 8 {
+            valid_pld_matches
                 .iter()
-                .map(|it| it.pld_match.map(crate::suffix_draft::SuffixMatch::hint))
+                .map(|opt| opt.map(crate::suffix_draft::SuffixMatch::hint))
                 .collect()
         } else {
             vec![None; nb]
@@ -6171,74 +6777,192 @@ impl Gb300ModelRunner {
             total_budget,
         );
 
+        let mut dp_chosen_k: Option<usize> = None;
+        let mut dspark_k_limits = vec![0usize; nb];
         let (all_drafts, raw_confs, mut verify_lens, draft_us, used_pld) = match batch_choice {
             crate::dspark_control::BatchDraftChoice::Pld { verify_lens } => {
                 self.last_decode_drafter = super::LastDecodeDrafter::CpuPld;
-                let drafts: Vec<[u32; 5]> = items
+                let drafts: Vec<[u32; MAX_CHAIN_K]> = items
                     .iter()
-                    .map(|it| it.pld_match.map_or([0u32; 5], |m| m.draft))
+                    .map(|it| {
+                        let mut out = [0u32; MAX_CHAIN_K];
+                        if let Some(m) = it.pld_match {
+                            out[..MAX_K].copy_from_slice(&m.draft);
+                        }
+                        out
+                    })
                     .collect();
-                (drafts, vec![[0.0f32; 5]; nb], verify_lens, 0u64, true)
+                (drafts, vec![[0.0f32; MAX_K]; nb], verify_lens, 0u64, true)
             }
             crate::dspark_control::BatchDraftChoice::Plain => {
-                // Plain greedy/AR verify (`vlen = 1` per stream, `draft_us = 0`).
-                (vec![[0u32; 5]; nb], vec![[0.0f32; 5]; nb], vec![1usize; nb], 0u64, false)
-            }
-            crate::dspark_control::BatchDraftChoice::Dspark => {
-                flight.set_subop(FlightSubop::DsparkDraft);
-                let t0 = Instant::now();
-                let (d, rc) = self.dspark_draft_batch(items, &max_extra)?;
-                let cal_confs: Vec<[f32; 5]> = rc
-                    .iter()
-                    .map(|&c| self.dspark_controller.calibrate_confidences(c))
-                    .collect();
-                let d_us = total_u64(t0.elapsed().as_micros());
-                // Under DP=N, every GPU verifies up to `per_rank_cap` (1024) local tokens in parallel.
-                // Using a single uniform width across all streams locks onto one symmetric CUDA Graph
-                // shape instead of fragmenting across asymmetric shapes:
-                // - `C <= 512`: `k_cap = 5` (`C * 6 <= 3072 <= 4096`)
-                // - `C = 513..=1024`: `k_cap = 3` (`C * 4 <= 4096`)
-                // Per-stream `max_extra[s] == 0` stays `vlen = 1` cleanly.
-                // At high concurrency + long context (`nb >= 32` and `avg_pos >= 8192`), pick the
-                // single throughput-optimal uniform width `k_opt in {2, 3, 5} (<= k_cap)` from
-                // calibrated `cal_confs` so Sparse MLA + Indexer verify doesn't burn 2x latency!
-                let avg_pos: usize = items.iter().map(|it| it.pos).sum::<usize>() / nb.max(1);
-                let uniform_k_cap = (total_budget / nb).saturating_sub(1).min(5);
-                let vl = if self.dp_attn_enabled && uniform_k_cap >= 3 {
-                    if nb >= 32 && avg_pos >= 8192 {
-                        let mut best_k = uniform_k_cap;
-                        let mut best_score = -1.0f64;
-                        // Relative step cost model at long context: fixed draft + base MoE/weight load +
-                        // linear-in-(1+k) Indexer/Sparse-MLA/MoE scaling.
-                        let fixed_equiv = 1.6f64;
-                        for &cand_k in &[2usize, 3usize, 5usize] {
-                            if cand_k > uniform_k_cap {
-                                continue;
-                            }
-                            let mut exp_tok = 0.0f64;
-                            for s_idx in 0..nb {
-                                let lim = max_extra[s_idx].min(cand_k);
-                                let mut cum = 1.0f64;
-                                exp_tok += 1.0;
-                                for d_i in 0..lim {
-                                    cum *= f64::from(cal_confs[s_idx][d_i].clamp(0.0, 1.0));
-                                    exp_tok += cum;
-                                }
-                            }
-                            let score = exp_tok / (fixed_equiv + crate::nums::size_f64(cand_k + 1));
-                            if score > best_score {
-                                best_score = score;
-                                best_k = cand_k;
+                // Plain greedy/AR verify (`vlen = 1` per stream, `draft_us = 0`), except on
+                // stochastic/mixed batches where `choose_batch_strategy` did not evaluate
+                // `pld_hints`: allow matching `SA-16` streams to draft at `draft_us = 0`.
+                let mut drafts = vec![[0u32; MAX_CHAIN_K]; nb];
+                let mut vl = vec![1usize; nb];
+                let mut any_sa = false;
+                if !all_greedy && allow_stoch_sa16 {
+                    for s_idx in 0..nb {
+                        if let Some(m) = valid_pld_matches[s_idx] {
+                            let sa_k = m.len.min(max_extra[s_idx]).min(MAX_K);
+                            if sa_k > 0 {
+                                drafts[s_idx][..sa_k].copy_from_slice(&m.draft[..sa_k]);
+                                vl[s_idx] = 1 + sa_k;
+                                any_sa = true;
                             }
                         }
-                        max_extra.iter().map(|&me| 1 + me.min(best_k)).collect()
-                    } else {
-                        max_extra.iter().map(|&me| 1 + me.min(uniform_k_cap)).collect()
                     }
+                    if any_sa {
+                        self.last_decode_drafter = super::LastDecodeDrafter::CpuPld;
+                    }
+                }
+                (drafts, vec![[0.0f32; MAX_K]; nb], vl, 0u64, any_sa)
+            }
+            crate::dspark_control::BatchDraftChoice::Dspark => {
+                // Wave 36C: Under DP-Attention, select adaptive K in `{0, 1, 2, 3, 5, 7}` BEFORE
+                // drafting using padded-graph bucket cost pricing + online empirical acceptance!
+                // Auto-trims to `K = 0` (plain decode, zero draft overhead) when high-C stochastic
+                // acceptance drops below compute-bound verify breakeven, and unlocks `K = 7` at low C!
+                let max_extra_max = max_extra.iter().copied().max().unwrap_or(0);
+                let dp_k_opt = if self.dp_attn_enabled {
+                    let k = self.dspark_controller.choose_dp_adaptive_dspark_k(
+                        nb,
+                        max_rank_cnt,
+                        self.ep_size.max(1),
+                        per_rank_cap,
+                        max_cap,
+                        dp_ctx_b,
+                        is_stochastic,
+                        has_top_p,
+                        max_extra_max,
+                    );
+                    dp_chosen_k = Some(k);
+                    Some(k)
                 } else {
-                    schedule_dspark_varlen_by_confidence(total_budget, &cal_confs, &max_extra)
+                    None
                 };
-                (d, rc, vl, d_us, false)
+
+                if dp_k_opt == Some(0) {
+                    // Wave 38B: When adaptive DSpark is off (`dp_k == 0`), streams with a valid
+                    // `SA-16` / `FleetCorpusSa` match still draft `sa_k = m.len.min(MAX_K)` at
+                    // `draft_us = 0` with `dspark_k_limit = 0`, while non-matching streams run
+                    // `k_steps = 0` (`vlen = 1`) in the SAME sharded verify pass!
+                    let mut drafts = vec![[0u32; MAX_CHAIN_K]; nb];
+                    let mut vl = vec![1usize; nb];
+                    let mut any_sa = false;
+                    for s_idx in 0..nb {
+                        if let Some(m) = valid_pld_matches[s_idx] {
+                            let sa_k = m.len.min(max_extra[s_idx]).min(MAX_K);
+                            if sa_k > 0 {
+                                drafts[s_idx][..sa_k].copy_from_slice(&m.draft[..sa_k]);
+                                vl[s_idx] = 1 + sa_k;
+                                any_sa = true;
+                            }
+                        }
+                    }
+                    if any_sa {
+                        self.last_decode_drafter = super::LastDecodeDrafter::CpuPld;
+                    }
+                    (drafts, vec![[0.0f32; MAX_K]; nb], vl, 0u64, any_sa)
+                } else {
+                    flight.set_subop(FlightSubop::DsparkDraft);
+                    let draft_k = dp_k_opt.unwrap_or(ds41::DSPARK_BLOCK_SIZE);
+                    let t0 = Instant::now();
+                    let (d, rc) = self.dspark_draft_batch_k(items, &max_extra, draft_k)?;
+                    let cal_confs: Vec<[f32; MAX_K]> = rc
+                        .iter()
+                        .map(|&c| self.dspark_controller.calibrate_confidences(c))
+                        .collect();
+                    let d_us = total_u64(t0.elapsed().as_micros());
+                    let vl_base: Vec<usize> = if let Some(chosen_k) = dp_k_opt {
+                        max_extra.iter().map(|&me| 1 + me.min(chosen_k)).collect()
+                    } else {
+                        schedule_dspark_varlen_by_confidence(total_budget, &cal_confs, &max_extra)
+                    };
+
+                    // Track 40C: Chained `DSpark + SA-16 / FleetCorpusSa` continuation probe +
+                    // `ECHO` per-lane CUDA-Graph-bucket waterfill (`allow_bucket_step_up = false`).
+                    let dp_sharded_prob_ready = self.dp_attn_enabled
+                        && self.ep_size > 1
+                        && self.head_weight.is_some()
+                        && self.dspark.as_ref().is_some_and(|dsp| {
+                            dsp.dp_prob_last_valid && dsp.dp_prob_max_streams >= nb
+                        });
+                    let can_chain_sa =
+                        chained_sa_env_enabled() && (!is_stochastic || dp_sharded_prob_ready);
+                    let mut sa_matches: Vec<Option<crate::suffix_draft::CopyDraftMatch>> =
+                        vec![None; nb];
+                    if can_chain_sa {
+                        for s in 0..nb {
+                            let dk_s = vl_base[s].saturating_sub(1);
+                            let sa_room = max_extra_chained[s].saturating_sub(dk_s);
+                            if dk_s > 0 && sa_room > 0 {
+                                sa_matches[s] =
+                                    sa_chain_probe(s, &d[s][..dk_s], sa_room, items[s].temperature);
+                            }
+                        }
+                    }
+
+                    let mut final_vl = if echo_waterfill_env_enabled() && self.dp_attn_enabled {
+                        let mut echo_lanes = Vec::with_capacity(nb);
+                        for s in 0..nb {
+                            let (dp_rank, _) = self.dp_slot_owner(idx_usize(items[s].seq_slot));
+                            let dk_s = vl_base[s].saturating_sub(1);
+                            let sa_room = max_extra_chained[s].saturating_sub(dk_s);
+                            let (sa_chain_k, sa_ngram_len) = sa_matches[s]
+                                .map_or((0, 0), |m| (m.len.min(sa_room), m.ngram_len));
+                            echo_lanes.push(crate::dspark_control::EchoLaneSpec {
+                                dp_rank,
+                                max_extra: max_extra_chained[s],
+                                dspark_k: dk_s,
+                                sa_chain_k,
+                                sa_ngram_len,
+                                lane_accept_ewma: items[s].lane_accept_ewma,
+                                dspark_confs: cal_confs[s],
+                            });
+                        }
+                        crate::dspark_control::allocate_echo_waterfill_lens(
+                            &echo_lanes,
+                            self.ep_size.max(1),
+                            per_rank_cap,
+                            false,
+                        )
+                    } else if can_chain_sa {
+                        (0..nb)
+                            .map(|s| {
+                                let dk_s = vl_base[s].saturating_sub(1);
+                                let sa_room = max_extra_chained[s].saturating_sub(dk_s);
+                                let sa_len = sa_matches[s].map_or(0, |m| m.len.min(sa_room));
+                                1 + dk_s + sa_len
+                            })
+                            .collect()
+                    } else {
+                        vl_base.clone()
+                    };
+
+                    let mut drafts = vec![[0u32; MAX_CHAIN_K]; nb];
+                    for s in 0..nb {
+                        let dk_avail = vl_base[s].saturating_sub(1);
+                        let k_s = final_vl[s].saturating_sub(1).min(max_extra_chained[s]);
+                        let dk_used = k_s.min(dk_avail);
+                        if dk_used > 0 {
+                            drafts[s][..dk_used].copy_from_slice(&d[s][..dk_used]);
+                        }
+                        let sa_used = k_s.saturating_sub(dk_used);
+                        if sa_used > 0
+                            && let Some(cm) = sa_matches[s]
+                        {
+                            let copy_n = sa_used.min(cm.len);
+                            drafts[s][dk_used..dk_used + copy_n]
+                                .copy_from_slice(&cm.draft[..copy_n]);
+                            final_vl[s] = 1 + dk_used + copy_n;
+                        } else {
+                            final_vl[s] = 1 + dk_used;
+                        }
+                        dspark_k_limits[s] = dk_used;
+                    }
+                    (drafts, rc, final_vl, d_us, false)
+                }
             }
         };
         if self.dp_attn_enabled {
@@ -6265,9 +6989,33 @@ impl Gb300ModelRunner {
                     }
                     if let Some(mi) = max_idx {
                         verify_lens[mi] -= 1;
+                        dspark_k_limits[mi] =
+                            dspark_k_limits[mi].min(verify_lens[mi].saturating_sub(1));
                     } else {
                         break;
                     }
+                }
+            }
+        } else {
+            loop {
+                let sum: usize = verify_lens.iter().sum();
+                if sum <= total_budget {
+                    break;
+                }
+                let mut max_idx = None;
+                let mut max_vl = 1usize;
+                for (s_idx, &vl) in verify_lens.iter().enumerate() {
+                    if vl > max_vl {
+                        max_vl = vl;
+                        max_idx = Some(s_idx);
+                    }
+                }
+                if let Some(mi) = max_idx {
+                    verify_lens[mi] -= 1;
+                    dspark_k_limits[mi] =
+                        dspark_k_limits[mi].min(verify_lens[mi].saturating_sub(1));
+                } else {
+                    break;
                 }
             }
         }
@@ -6322,47 +7070,85 @@ impl Gb300ModelRunner {
             .iter()
             .enumerate()
             .any(|(s_idx, it)| it.temperature > 1e-4 && verify_lens[s_idx] > 1);
+        let any_dspark_verify =
+            (0..nb).any(|s_idx| verify_lens[s_idx] > 1 && dspark_k_limits[s_idx] > 0);
+        // Wave 36B + 38B + 40C: Zero-gather sharded chained reject-verify supports `top_p <= 1.0`,
+        // chained `DSpark + SA-16` (`k_steps <= 15`), pure `SA-16` (`dspark_k_limit == 0`), and `vlen == 1` peers!
         let use_dp_sharded_prob_verify = any_stochastic_reject
             && self.dp_attn_enabled
             && self.ep_size > 1
+            && self.head_weight.is_some()
             && self.dspark.as_ref().is_some_and(|d| {
-                d.dp_prob_last_valid
-                    && d.dp_prob_max_streams >= nb
-                    && d.dp_prob_last_draft_slots.len() == nb
-                    && d.dp_prob_last_q_probs.len() == nb
-            })
-            && items
-                .iter()
-                .all(|it| it.temperature <= 1e-4 || it.top_p >= 0.9999);
+                if any_dspark_verify {
+                    d.dp_prob_last_valid
+                        && d.dp_prob_max_streams >= nb
+                        && d.dp_prob_last_draft_slots.len() == nb
+                        && d.dp_prob_last_q_probs.len() == nb
+                } else {
+                    d.dp_prob_max_streams >= 1
+                }
+            });
 
         let (sharded_verify_out, target_preds) = if use_dp_sharded_prob_verify {
-            let (draft_slots, draft_q_probs) = {
+            let (draft_slots, draft_q_probs, draft_q_meta, draft_block_size, draft_has_top_p) = {
                 let dsp = self.dspark.as_mut().context("dspark not loaded")?;
                 dsp.dp_prob_last_valid = false;
-                (
-                    std::mem::take(&mut dsp.dp_prob_last_draft_slots),
-                    std::mem::take(&mut dsp.dp_prob_last_q_probs),
-                )
+                if any_dspark_verify {
+                    (
+                        std::mem::take(&mut dsp.dp_prob_last_draft_slots),
+                        std::mem::take(&mut dsp.dp_prob_last_q_probs),
+                        std::mem::take(&mut dsp.dp_prob_last_q_meta),
+                        dsp.dp_prob_last_block,
+                        dsp.dp_prob_last_has_top_p,
+                    )
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new(), 0usize, false)
+                }
             };
+            let verify_has_top_p = draft_has_top_p || has_top_p;
             let mut verify_streams = Vec::with_capacity(nb);
             for (s_idx, it) in items.iter_mut().enumerate() {
                 let k_s = verify_lens[s_idx] - 1;
-                let (temp, seed) = if it.temperature > 1e-4 {
+                let dk_s = dspark_k_limits[s_idx].min(k_s);
+                let (temp, tp, seed) = if it.temperature > 1e-4 {
                     (
                         it.temperature,
+                        it.top_p,
                         super::dp_attn::dp_splitmix64_next(&mut it.rng_state),
                     )
                 } else {
-                    (0.0, 0)
+                    (0.0, 1.0, 0)
+                };
+                let (dslot, dq_probs, dq_meta) = if dk_s == 0 {
+                    let q = if k_s > 0 {
+                        [1.0f32; MAX_CHAIN_K]
+                    } else {
+                        [0.0f32; MAX_CHAIN_K]
+                    };
+                    (usize::MAX, q, [[0.0f32; 3]; MAX_K])
+                } else {
+                    let mut q = [1.0f32; MAX_CHAIN_K];
+                    q[..dk_s].copy_from_slice(&draft_q_probs[s_idx][..dk_s]);
+                    (
+                        draft_slots[s_idx],
+                        q,
+                        draft_q_meta
+                            .get(s_idx)
+                            .copied()
+                            .unwrap_or([[0.0f32; 3]; MAX_K]),
+                    )
                 };
                 verify_streams.push(super::dp_attn::DpProbVerifyStream {
                     stream_idx: s_idx,
                     row_off: row_offsets[s_idx],
                     k_steps: k_s,
-                    draft_slot: draft_slots[s_idx],
+                    draft_slot: dslot,
+                    dspark_k_limit: dk_s,
                     draft_ids: all_drafts[s_idx],
-                    draft_q_probs: draft_q_probs[s_idx],
+                    draft_q_probs: dq_probs,
+                    draft_q_meta: dq_meta,
                     temperature: temp,
+                    top_p: tp,
                     rng_seed: seed,
                 });
             }
@@ -6372,6 +7158,8 @@ impl Gb300ModelRunner {
                 &verify_slots,
                 &hists,
                 &verify_streams,
+                draft_block_size,
+                verify_has_top_p,
             )?;
             (Some(out), Vec::new())
         } else {
@@ -6385,13 +7173,13 @@ impl Gb300ModelRunner {
                 for (s_idx, it) in items.iter_mut().enumerate() {
                     let k_s = verify_lens[s_idx] - 1;
                     if it.temperature > 1e-4 && k_s >= 1 {
-                        let base = s_idx * 8;
+                        let base = s_idx * super::DSPARK_REJECT_PARAMS_STRIDE;
                         p[base] = it.temperature;
                         p[base + 1] = it.top_p;
-                        for i in 0..5 {
+                        for i in 0..k_s {
                             p[base + 2 + i] = next_uniform_f32(&mut it.rng_state);
                         }
-                        p[base + 7] = next_uniform_f32(&mut it.rng_state);
+                        p[base + 2 + k_s] = next_uniform_f32(&mut it.rng_state);
                         batch_reject_rows.push(super::decode::BatchRejectRow {
                             stream_idx: s_idx,
                             row_off: row_offsets[s_idx],
@@ -6438,8 +7226,14 @@ impl Gb300ModelRunner {
             (None, preds)
         };
 
+        let any_pm_stream = (0..nb).any(|s_idx| verify_lens[s_idx] > 1 && dspark_k_limits[s_idx] == 0);
         let mut results = Vec::with_capacity(nb);
-        let mut pld_outcomes: Vec<(usize, usize, usize)> = if used_pld {
+        let mut pld_outcomes: Vec<(usize, usize, usize)> = if used_pld || any_pm_stream {
+            Vec::with_capacity(nb)
+        } else {
+            Vec::new()
+        };
+        let mut dp_accepted_batch: Vec<usize> = if dp_chosen_k.is_some_and(|k| k > 0) {
             Vec::with_capacity(nb)
         } else {
             Vec::new()
@@ -6447,6 +7241,7 @@ impl Gb300ModelRunner {
         for (s_idx, it) in items.iter_mut().enumerate() {
             let vlen = verify_lens[s_idx];
             let k_s = vlen - 1;
+            let dk_s = dspark_k_limits[s_idx].min(k_s);
             let row_off = row_offsets[s_idx];
             let mut emitted = Vec::with_capacity(vlen);
             let mut n_accepted = 0usize;
@@ -6468,8 +7263,10 @@ impl Gb300ModelRunner {
                 let (raw_count, raw_tokens) = {
                     let dsp = self.dspark.as_ref().context("dspark not loaded")?;
                     let cnt = id_usize(dsp.d_reject_count.as_slice()[s_idx]).clamp(1, vlen);
-                    let mut toks = [0u32; 6];
-                    toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[s_idx * 6..(s_idx + 1) * 6]);
+                    let mut toks = [0u32; MAX_K + 1];
+                    toks.copy_from_slice(
+                        &dsp.d_reject_tokens.as_slice()[s_idx * (MAX_K + 1)..(s_idx + 1) * (MAX_K + 1)],
+                    );
                     (cnt, toks)
                 };
                 self.validate_output_tokens("dspark_batch_reject", &raw_tokens[..raw_count])?;
@@ -6500,22 +7297,73 @@ impl Gb300ModelRunner {
                 n_accepted = greedy_acc;
             }
             if k_s >= 1 {
-                if used_pld {
+                let rate = (size_f32(n_accepted.min(k_s)) / size_f32(k_s)).clamp(0.0, 1.0);
+                it.lane_accept_ewma = (0.75 * it.lane_accept_ewma + 0.25 * rate).clamp(0.0, 1.0);
+                if used_pld || dk_s == 0 {
                     let ng = it.pld_match.map_or(3, |m| m.ngram_len);
-                    pld_outcomes.push((ng, k_s, n_accepted));
+                    pld_outcomes.push((ng, k_s.min(MAX_K), n_accepted.min(MAX_K)));
+                } else if let Some(chosen_k) = dp_chosen_k {
+                    if dk_s >= chosen_k || n_accepted < dk_s {
+                        dp_accepted_batch.push(n_accepted.min(dk_s));
+                    }
                 } else {
-                    self.dspark_controller
-                        .observe_batch_stream(k_s, n_accepted, raw_confs[s_idx]);
+                    self.dspark_controller.observe_batch_stream_mode(
+                        dk_s,
+                        n_accepted.min(dk_s),
+                        raw_confs[s_idx],
+                        it.temperature > 1e-4,
+                    );
                 }
+            } else {
+                // Trimmed/plain `vlen = 1` lane: gently relax EWMA toward `0.50` so streams
+                // exiting high-entropy `<think>` stretches automatically re-probe `DSpark`.
+                it.lane_accept_ewma = (0.95 * it.lane_accept_ewma + 0.05 * 0.50).clamp(0.0, 1.0);
             }
             let consumed = emitted.len();
             results.push((emitted, after_hists[s_idx][consumed - 1], n_accepted, [draft_us, 0, 0]));
         }
         let verify_us = total_u64(t1.elapsed().as_micros());
-        if used_pld {
+        if let Some(chosen_k) = dp_chosen_k {
+            if chosen_k > 0 && !dp_accepted_batch.is_empty() {
+                self.dspark_controller.observe_dp_batch_acceptance(
+                    chosen_k,
+                    &dp_accepted_batch,
+                    is_stochastic,
+                );
+            }
+            if draft_us > 0 && chosen_k > 0 {
+                let draft_block = super::dspark::dspark_block_for_k(chosen_k);
+                self.dspark_controller.observe_dp_draft_bucket(
+                    max_rank_cnt.saturating_mul(draft_block),
+                    crate::nums::wide_f64(draft_us),
+                );
+            }
+            if verify_us > 0 {
+                let max_local_v = (0..self.ep_size.min(16))
+                    .map(|owner| {
+                        items
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, it)| self.dp_slot_owner(idx_usize(it.seq_slot)).0 == owner)
+                            .map(|(si, _)| verify_lens[si])
+                            .sum::<usize>()
+                    })
+                    .max()
+                    .unwrap_or(1);
+                let b_pad_v =
+                    crate::dspark_control::dp_pad_local_b_shared(max_local_v, per_rank_cap);
+                self.dspark_controller.observe_dp_step_bucket(
+                    b_pad_v,
+                    dp_ctx_b,
+                    crate::nums::wide_f64(verify_us),
+                );
+            }
+        }
+        if used_pld || !pld_outcomes.is_empty() {
             self.dspark_controller
                 .observe_pld_batch_step(nb, &pld_outcomes, verify_us);
-        } else if draft_us > 0 {
+        }
+        if !used_pld && draft_us > 0 {
             self.dspark_controller
                 .observe_dspark_batch_cost(nb, draft_us.saturating_add(verify_us));
         }

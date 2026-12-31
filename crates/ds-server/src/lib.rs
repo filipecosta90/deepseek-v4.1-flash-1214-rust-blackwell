@@ -17,6 +17,7 @@ pub mod sse_fsm;
 pub mod tool_recall;
 pub mod usage;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,7 +32,10 @@ use ds_frontend::{
 };
 use serde_json::{Value, json};
 use std::fmt::{self, Debug};
-use sse_fsm::{SequencedSsePayload, SseEffect, SseInput, SseMachine, TerminalStatus};
+use sse_fsm::{
+    FunctionCallArgsDeltaPayload, OutputTextDeltaPayload, ReasoningTextDeltaPayload,
+    SequencedSsePayload, SseEffect, SseInput, SseMachine, TerminalStatus,
+};
 use tool_recall::ToolCallRecallCache;
 use uuid::Uuid;
 
@@ -457,8 +461,17 @@ pub(crate) fn prepare_generation_inner(
 /// Minimum raw JSON request body size (bytes) that offloads BPE tokenization and request
 /// preparation onto the dedicated tokenizer thread pool instead of running inline on a
 /// Monoio `io_uring` worker thread. Small prompts (`< 512` chars) stay fast inline so `C=1`
-/// TTFT avoids any channel/thread hop.
+/// TTFT avoids any channel/thread hop unless concurrent burst load is active.
 const OFFLOAD_TOKENIZE_MIN_BYTES: usize = 2_048;
+
+/// Active concurrent HTTP request threshold above which even short prompts offload BPE
+/// tokenization onto `tokenizer_offload_pool` so `4,096`-req bursts never stall Monoio
+/// `io_uring` `accept()` or active SSE streaming loops.
+const OFFLOAD_TOKENIZE_MIN_IN_FLIGHT: usize = 32;
+
+/// Live count of active HTTP requests currently inside dispatch or SSE streaming across all
+/// Monoio workers (idle keep-alive connections are excluded).
+pub(crate) static IN_FLIGHT_HTTP_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Bounded queue depth for off-loop prompt tokenization jobs so overload applies clean
 /// async backpressure instead of unbounded memory growth.
@@ -535,7 +548,7 @@ fn tokenizer_offload_pool() -> &'static TokenizerOffloadPool {
         let (tx, rx) = flume::bounded::<TokenizeJob>(TOKENIZER_OFFLOAD_QUEUE_CAP);
         let workers = std::thread::available_parallelism()
             .map_or(4, std::num::NonZeroUsize::get)
-            .clamp(2, 16);
+            .clamp(2, 24);
         for idx in 0..workers {
             let worker_rx = rx.clone();
             let _ = std::thread::Builder::new()
@@ -563,6 +576,18 @@ pub(crate) const fn should_offload_tokenization(body_bytes: usize) -> bool {
     body_bytes >= OFFLOAD_TOKENIZE_MIN_BYTES
 }
 
+/// Returns `true` when either `body_bytes` exceeds the inline threshold or active concurrent
+/// HTTP requests reached `OFFLOAD_TOKENIZE_MIN_IN_FLIGHT`, protecting `io_uring` loops during
+/// high-concurrency short-prompt bursts (`C=32..4096`).
+#[inline]
+pub(crate) const fn should_offload_tokenization_for(
+    body_bytes: usize,
+    in_flight_requests: usize,
+) -> bool {
+    should_offload_tokenization(body_bytes)
+        || in_flight_requests >= OFFLOAD_TOKENIZE_MIN_IN_FLIGHT
+}
+
 /// Shared request preparation returning an `OpenAI`-formatted `HttpResponse` on error.
 pub(crate) fn prepare_generation(
     state: &AppState,
@@ -575,8 +600,9 @@ pub(crate) fn prepare_generation(
 }
 
 /// Async request preparation that keeps small prompts (`< OFFLOAD_TOKENIZE_MIN_BYTES`) inline
-/// for minimal `C=1` TTFT and offloads heavy prompts onto the dedicated tokenizer thread pool
-/// so Monoio `io_uring` worker threads never stall `accept()` or active SSE streams.
+/// under low concurrency for minimal `C=1` TTFT and offloads heavy prompts or high-concurrency
+/// bursts (`IN_FLIGHT_HTTP_REQUESTS >= 32`) onto the dedicated tokenizer thread pool so Monoio
+/// `io_uring` worker threads never stall `accept()` or active SSE streams.
 pub(crate) async fn prepare_generation_async(
     state: Arc<AppState>,
     tool_recall: Arc<ToolCallRecallCache>,
@@ -584,7 +610,8 @@ pub(crate) async fn prepare_generation_async(
     request_id: String,
     body_bytes: usize,
 ) -> PrepAsyncResult {
-    if !should_offload_tokenization(body_bytes) {
+    let in_flight = IN_FLIGHT_HTTP_REQUESTS.load(Ordering::Relaxed);
+    if !should_offload_tokenization_for(body_bytes, in_flight) {
         return prepare_generation(&state, &tool_recall, &mut req, request_id);
     }
     let pool = tokenizer_offload_pool();
@@ -1204,6 +1231,7 @@ impl NonStreamingAccum {
 /// Incremental decode + parse pipeline of one non-streaming response.
 struct NonStreamingPipe {
     dec: IncrementalDecoder,
+    piece_buf: String,
     parser: DeepSeekV41OutputParser,
     parsed_events: Vec<ParsedEvent>,
     stopper: chat::StopSequenceMatcher,
@@ -1221,8 +1249,9 @@ impl NonStreamingPipe {
         if let Some(piece) = text_override {
             self.parser.push(&piece, &mut self.parsed_events);
         } else {
-            let piece = self.dec.push_token(token_id);
-            self.parser.push_token(token_id, &piece, &mut self.parsed_events);
+            self.dec.push_token_into(token_id, &mut self.piece_buf);
+            self.parser
+                .push_token(token_id, &self.piece_buf, &mut self.parsed_events);
         }
         acc.apply_parsed_events(&mut self.parsed_events, &mut self.stopper)
     }
@@ -1301,6 +1330,7 @@ async fn collect_non_streaming_response(job: ResponsesSseJob) -> HttpResponse {
     } = job;
     let mut pipe = NonStreamingPipe {
         dec: tokenizer.incremental_decoder(),
+        piece_buf: String::with_capacity(64),
         parser: DeepSeekV41OutputParser::new(Thinking::from(thinking_enabled)),
         parsed_events: Vec::new(),
         stopper: chat::StopSequenceMatcher::new(stop_sequences),
@@ -1362,6 +1392,69 @@ async fn perform_sse_effects(writer: &mut SseWriter, effects: Vec<SseEffect>) ->
                     return false;
                 }
             }
+            SseEffect::OutputTextDelta {
+                sequence_number,
+                item_id,
+                output_index,
+                delta,
+            } => {
+                let payload = OutputTextDeltaPayload {
+                    event_type: "response.output_text.delta",
+                    sequence_number,
+                    item_id: &item_id,
+                    output_index,
+                    content_index: 0,
+                    delta: &delta,
+                    logprobs: &[],
+                };
+                if !writer
+                    .send_json_event(Some("response.output_text.delta"), &payload)
+                    .await
+                {
+                    return false;
+                }
+            }
+            SseEffect::ReasoningTextDelta {
+                sequence_number,
+                item_id,
+                output_index,
+                delta,
+            } => {
+                let payload = ReasoningTextDeltaPayload {
+                    event_type: "response.reasoning_text.delta",
+                    sequence_number,
+                    item_id: &item_id,
+                    output_index,
+                    content_index: 0,
+                    delta: &delta,
+                };
+                if !writer
+                    .send_json_event(Some("response.reasoning_text.delta"), &payload)
+                    .await
+                {
+                    return false;
+                }
+            }
+            SseEffect::FunctionCallArgsDelta {
+                sequence_number,
+                item_id,
+                output_index,
+                delta,
+            } => {
+                let payload = FunctionCallArgsDeltaPayload {
+                    event_type: "response.function_call_arguments.delta",
+                    sequence_number,
+                    item_id: &item_id,
+                    output_index,
+                    delta: &delta,
+                };
+                if !writer
+                    .send_json_event(Some("response.function_call_arguments.delta"), &payload)
+                    .await
+                {
+                    return false;
+                }
+            }
             SseEffect::DoneFrame => {}
         }
     }
@@ -1371,6 +1464,7 @@ async fn perform_sse_effects(writer: &mut SseWriter, effects: Vec<SseEffect>) ->
 /// Stream-side accumulators of one SSE run (`/v1/responses`).
 struct SseDrain {
     dec: IncrementalDecoder,
+    piece_buf: String,
     parser: DeepSeekV41OutputParser,
     parsed_events: Vec<ParsedEvent>,
     stopper: chat::StopSequenceMatcher,
@@ -1427,14 +1521,20 @@ async fn dispatch_parsed(
                 }
             }
             ParsedEvent::TextDelta(d) => {
-                let (safe, hit) = stopper.push(&d);
-                if !safe.is_empty()
-                    && !perform_sse_effects(writer, fsm.step(SseInput::TextDelta(safe))).await
+                if stopper.has_stops() {
+                    let (safe, hit) = stopper.push(&d);
+                    if !safe.is_empty()
+                        && !perform_sse_effects(writer, fsm.step(SseInput::TextDelta(safe))).await
+                    {
+                        return (false, false);
+                    }
+                    if hit {
+                        return (true, true);
+                    }
+                } else if !d.is_empty()
+                    && !perform_sse_effects(writer, fsm.step(SseInput::TextDelta(d))).await
                 {
                     return (false, false);
-                }
-                if hit {
-                    return (true, true);
                 }
             }
             ParsedEvent::ToolCall {
@@ -1495,8 +1595,9 @@ fn push_sse_token(d: &mut SseDrain, token_id: u32, text_override: Option<String>
     if let Some(piece) = text_override {
         d.parser.push(&piece, &mut d.parsed_events);
     } else {
-        let piece = d.dec.push_token(token_id);
-        d.parser.push_token(token_id, &piece, &mut d.parsed_events);
+        d.dec.push_token_into(token_id, &mut d.piece_buf);
+        d.parser
+            .push_token(token_id, &d.piece_buf, &mut d.parsed_events);
     }
 }
 
@@ -1707,6 +1808,7 @@ pub(crate) async fn run_responses_sse_stream(mut writer: SseWriter, job: Respons
 
     let mut d = SseDrain {
         dec: tokenizer.incremental_decoder(),
+        piece_buf: String::with_capacity(64),
         parser: DeepSeekV41OutputParser::new(Thinking::from(thinking_enabled)),
         parsed_events: Vec::new(),
         stopper: chat::StopSequenceMatcher::new(stop_sequences),
@@ -2973,6 +3075,7 @@ mod tests {
                         fallback_prompt_tokens: 4,
                         thinking_enabled: false,
                         include_usage: true,
+                        continuous_usage_stats: false,
                         stop_sequences: Vec::new(),
                         tokenizer,
                         tool_recall: Arc::new(ToolCallRecallCache::new()),

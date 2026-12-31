@@ -1,6 +1,6 @@
 use crate::nums::{count_i32, dim_i16, size_f32};
 
-use super::{Gb300ModelRunner, CudaStream, Result, ds41, check_cuda, ffi, WINDOW_RING_CAP, EXP_STRIDE, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF, LmHeadMode, PROGRESSIVE_LM_HEAD_MAX_M, PROGRESSIVE_LM_HEAD_MAX_CANDS};
+use super::{Gb300ModelRunner, CudaStream, Result, ds41, check_cuda, ffi, WINDOW_RING_CAP, LmHeadMode, PROGRESSIVE_LM_HEAD_MAX_M, PROGRESSIVE_LM_HEAD_MAX_CANDS};
 
 impl Gb300ModelRunner {
     #[inline]
@@ -1830,7 +1830,7 @@ impl Gb300ModelRunner {
                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
                         n_loaded,
                         d,
-                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        count_i32(self.expert_layout.local_inter),
                         ds41::SWIGLU_LIMIT,
                         s,
                     )
@@ -1907,9 +1907,8 @@ impl Gb300ModelRunner {
     ///   via contention-free daisy-chain `ds_p2p_gather_q_bf16` hidden behind indexer on 8 layers).
     /// - `owner_rank` runs MLA -> MXFP8 directly into `act_fp8/act_sf`, then 1-hop `ds_p2p_scatter_mla_mxfp8`
     ///   pushes only each peer's rotated `o_groups` slice (`49.5 KiB/peer` at `b=6, N=4`).
-    /// - All ranks compute `1/N` of `wo_a` + `1/N` K-slice of `wo_b` -> bit-identical 1-shot
-    ///   `ds_p2p_allreduce_bf16` -> fused `hc_post_attn + ffn_norm` (`out_extra=4` -> `act_fp8_aux/sf_aux`)
-    ///   + `hc_ffn_mixes_aux`!
+    /// - All ranks compute `1/N` of `wo_a` + `1/N` K-slice of `wo_b` -> fused PCIe AR + HC-Post +
+    ///   `ffn_norm` (`out_extra=4` -> `act_fp8_aux/sf_aux`) + `hc_ffn_mixes_aux`!
     #[expect(
         clippy::too_many_arguments,
         reason = "single-owner TP attention orchestration mirrors record_layer_attn_inner_slice"
@@ -1918,7 +1917,7 @@ impl Gb300ModelRunner {
         clippy::too_many_lines,
         reason = "linear stream-ordered CUDA sequence preserving exact cross-rank P2P synchronization"
     )]
-    pub(super) fn record_layer_attn_single_owner_tp(
+    pub(super) fn record_layer_attn_single_owner_tp_ex(
         &self,
         lid: usize,
         b: usize,
@@ -1927,6 +1926,7 @@ impl Gb300ModelRunner {
         eff_max_ctx: usize,
         stream: &CudaStream,
         aux_stream: &CudaStream,
+        engram_raw_cap_rows: Option<usize>,
     ) -> Result<()> {
         if b == 0 {
             return Ok(());
@@ -1983,52 +1983,66 @@ impl Gb300ModelRunner {
 
         // 0a. Replicated Engram gating at Layers 1 & 14 on all ranks (reads Rank 0's shared UVA rows 0..b).
         if let Some(ref eng) = layer.engram {
-            if self.has_engram_wait() {
+            if let Some(raw_cap_rows) = engram_raw_cap_rows {
+                let (a_fp8_raw, a_sf_raw) =
+                    self.engram_raw_mxfp8_ptrs_at(eng.layer_hash_idx, raw_cap_rows, 0);
+                self.record_engram_raw_mxfp8(
+                    eng,
+                    h_a,
+                    a_fp8_raw,
+                    a_sf_raw,
+                    b,
+                    false,
+                    stream,
+                )?;
+            } else {
+                if self.has_engram_wait() {
+                    check_cuda(
+                        // SAFETY: waits on Rank 0's portable pinned epoch flag cell.
+                        unsafe {
+                            ffi::ds_wait_uva_flag_u32(
+                                self.engram_ready_ptr(eng.layer_hash_idx),
+                                self.engram_expected_ptr(),
+                                s,
+                            )
+                        },
+                        "tp_engram_wait_uva_flag",
+                    )?;
+                }
                 check_cuda(
-                    // SAFETY: waits on Rank 0's portable pinned epoch flag cell.
+                    // SAFETY: `engram_emb_ptr_at(idx, 0)` holds all `b` tokens in rank-packed order.
                     unsafe {
-                        ffi::ds_wait_uva_flag_u32(
-                            self.engram_ready_ptr(eng.layer_hash_idx),
-                            self.engram_expected_ptr(),
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                            self.engram_emb_ptr_at(eng.layer_hash_idx, 0),
+                            eng.wkv.weight.as_ptr(),
+                            eng.wkv.scale_swizzled.as_ptr(),
+                            self.scratch.engram_kv_proj.as_ptr().cast_mut(),
+                            count_i32(b),
+                            count_i32(eng.wkv.n),
+                            count_i32(eng.wkv.k),
                             s,
                         )
                     },
-                    "tp_engram_wait_uva_flag",
+                    "tp_engram_wkv",
+                )?;
+                check_cuda(
+                    // SAFETY: live device buffers sized for `b`.
+                    unsafe {
+                        ffi::ds_engram_gate_bf16(
+                            h_a,
+                            self.scratch.engram_kv_proj.as_ptr(),
+                            eng.q_weight.as_ptr(),
+                            eng.k_weight.as_ptr(),
+                            count_i32(b),
+                            d,
+                            hc,
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    },
+                    "tp_engram_gate",
                 )?;
             }
-            check_cuda(
-                // SAFETY: `engram_emb_ptr_at(idx, 0)` holds all `b` tokens in rank-packed order.
-                unsafe {
-                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                        self.engram_emb_ptr_at(eng.layer_hash_idx, 0),
-                        eng.wkv.weight.as_ptr(),
-                        eng.wkv.scale_swizzled.as_ptr(),
-                        self.scratch.engram_kv_proj.as_ptr().cast_mut(),
-                        count_i32(b),
-                        count_i32(eng.wkv.n),
-                        count_i32(eng.wkv.k),
-                        s,
-                    )
-                },
-                "tp_engram_wkv",
-            )?;
-            check_cuda(
-                // SAFETY: live device buffers sized for `b`.
-                unsafe {
-                    ffi::ds_engram_gate_bf16(
-                        h_a,
-                        self.scratch.engram_kv_proj.as_ptr(),
-                        eng.q_weight.as_ptr(),
-                        eng.k_weight.as_ptr(),
-                        count_i32(b),
-                        d,
-                        hc,
-                        ds41::RMS_NORM_EPS,
-                        s,
-                    )
-                },
-                "tp_engram_gate",
-            )?;
         }
 
         // 0b. Extract DSpark target hidden on `owner_rank` ONLY (Layers 37..=39).
@@ -2783,47 +2797,82 @@ impl Gb300ModelRunner {
             "tp_wo_b_kslice",
         )?;
 
-        // 4. Bit-identical 1-shot (b<=6) / Ring (b=7,8) BF16 AllReduce of `sub_out` across all N ranks!
-        check_cuda(
-            // SAFETY: in-place safe for both 1-shot and Ring kernels; produces identical BF16 on every rank.
-            unsafe {
-                ffi::ds_p2p_allreduce_bf16(
-                    count_i32(self.ep_rank),
-                    sub_out_p,
-                    sub_out_p,
-                    count_i32(b * ds41::HIDDEN_SIZE),
-                    s,
-                )
-            },
-            "tp_attn_p2p_allreduce",
-        )?;
-
-        // 5. Join `hc_attn_mixes_aux` -> fused `hc_post_attn + ffn_norm` (`out_extra=4` -> `act_fp8_aux/sf_aux`!)
-        //    -> fork `aux_stream` for `hc_ffn_mixes_aux` (followed immediately by `shared_w13_prequant_aux`!).
-        self.ev_join_attn.wait_on(stream)?;
-        check_cuda(
-            // SAFETY: live device buffers; `out_extra=4` writes prequant MXFP8 into `aux` buffers for `shared_w13`.
-            unsafe {
-                ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
-                    sub_out_p,
-                    std::ptr::null_mut(),
-                    h_a,
-                    post_mix_p,
-                    comb_mix_p,
-                    h_b,
-                    pm_b,
-                    layer.ffn_norm.as_ptr(),
-                    h_norm_p,
-                    count_i32(b),
-                    0,
-                    0,
-                    if b >= 2 { 4 } else { 0 },
-                    ds41::RMS_NORM_EPS,
-                    s,
-                )
-            },
-            "tp_hc_post_attn_pre_ffn_norm",
-        )?;
+        // 4-5. Wave 37B / Wave 39B: Fused PCIe P2P AllReduce + HC-Post + FFN RMSNorm (+ MXFP8 aux prequant)!
+        //      Wait `ev_join_attn` BEFORE AR so `pm_b / post_mix / comb_mix` are ready in registers.
+        if super::dp_attn::fused_ar_norm_enabled()
+            && b <= 16
+            && self.ep_size >= 2
+            && self.ep_size.is_power_of_two()
+        {
+            self.ev_join_attn.wait_on(stream)?;
+            check_cuda(
+                // SAFETY: live device buffers; 1-CTA (b=1) or 2-hop RHD (b=2..16) register-resident
+                // AR + HC-Post + FFN RMSNorm (`out_extra=4` writes prequant MXFP8 into `aux` buffers).
+                unsafe {
+                    ffi::ds_p2p_allreduce_hc_post_norm_5120_bf16(
+                        count_i32(self.ep_rank),
+                        sub_out_p,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                        0,
+                        0,
+                        h_a,
+                        post_mix_p,
+                        comb_mix_p,
+                        h_b,
+                        pm_b,
+                        layer.ffn_norm.as_ptr(),
+                        h_norm_p,
+                        count_i32(b),
+                        if b >= 2 { 4 } else { 0 },
+                        ds41::RMS_NORM_EPS,
+                        s,
+                    )
+                },
+                "tp_attn_p2p_allreduce_hc_post_norm",
+            )?;
+        } else {
+            // Unfused fallback (`SAGE_FUSED_AR_NORM=0`): 1-shot/Ring BF16 AR + fused HC-post/RMSNorm.
+            check_cuda(
+                // SAFETY: in-place safe for both 1-shot and Ring kernels; produces identical BF16 on every rank.
+                unsafe {
+                    ffi::ds_p2p_allreduce_bf16(
+                        count_i32(self.ep_rank),
+                        sub_out_p,
+                        sub_out_p,
+                        count_i32(b * ds41::HIDDEN_SIZE),
+                        s,
+                    )
+                },
+                "tp_attn_p2p_allreduce",
+            )?;
+            self.ev_join_attn.wait_on(stream)?;
+            check_cuda(
+                // SAFETY: live device buffers; `out_extra=4` writes prequant MXFP8 into `aux` buffers for `shared_w13`.
+                unsafe {
+                    ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                        sub_out_p,
+                        std::ptr::null_mut(),
+                        h_a,
+                        post_mix_p,
+                        comb_mix_p,
+                        h_b,
+                        pm_b,
+                        layer.ffn_norm.as_ptr(),
+                        h_norm_p,
+                        count_i32(b),
+                        0,
+                        0,
+                        if b >= 2 { 4 } else { 0 },
+                        ds41::RMS_NORM_EPS,
+                        s,
+                    )
+                },
+                "tp_hc_post_attn_pre_ffn_norm",
+            )?;
+        }
         self.ev_fork_ffn.record(stream)?;
         self.ev_fork_ffn.wait_on(aux_stream)?;
         check_cuda(
@@ -2846,6 +2895,909 @@ impl Gb300ModelRunner {
             },
             "tp_hc_ffn_mixes_aux",
         )?;
+        Ok(())
+    }
+
+    /// Wave 38A: Mirrored-KV Narrow `TP=2/4` Attention (`C=1..32`, `B <= 256`, ZERO `gather_q`,
+    /// ZERO `scatter_mla`, 4x local 16-head MLA, 1x PCIe AR per attention sub-layer!).
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "linear stream-ordered Mirrored-KV Narrow TP attention preserving exact cross-rank P2P collective ordering"
+    )]
+    pub(super) fn record_layer_attn_narrow_tp(
+        &self,
+        lid: usize,
+        b: usize,
+        local_b: usize,
+        tok_off: usize,
+        extract_dspark: bool,
+        eff_max_ctx: usize,
+        fused_ar_norm: bool,
+        stream: &CudaStream,
+        aux_stream: &CudaStream,
+        engram_raw_cap_rows: Option<usize>,
+        phase_evs: Option<&[ds_cuda::CudaEvent; 6]>,
+    ) -> Result<()> {
+        if b == 0 {
+            return Ok(());
+        }
+        debug_assert!(
+            self.ep_size == 2 || self.ep_size == 4,
+            "record_layer_attn_narrow_tp requires ep_size in {{2, 4}}, got {}",
+            self.ep_size
+        );
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let hc = count_i32(ds41::HC_MULT);
+        let s = stream.raw();
+        let aux = aux_stream.raw();
+        let layer = &self.layers[lid];
+
+        let h_a = self.scratch.h_hc.as_ptr().cast_mut();
+        let h_b = self.scratch.h_hc_alt.as_ptr().cast_mut();
+        let pm_a = self.scratch.pre_mix.as_ptr().cast_mut();
+        let pm_b = self.scratch.next_pre_mix.as_ptr().cast_mut();
+        let h_norm_p = self.scratch.h_norm.as_ptr().cast_mut();
+        let sub_out_p = self.scratch.sub_out.as_ptr().cast_mut();
+        let post_mix_p = self.scratch.post_mix.as_ptr().cast_mut();
+        let comb_mix_p = self.scratch.comb_mix.as_ptr().cast_mut();
+        let tids_p = self.scratch.d_token_ids.as_ptr();
+        let pos_p = self.scratch.d_pos_ids.as_ptr();
+        let slots_p = self.scratch.d_seq_slots.as_ptr();
+        let init_pre_p = self.scratch.d_init_pre.as_ptr();
+        let cand_blocks_p = self.scratch.cand_blocks.as_ptr().cast_mut();
+
+        // Fixed balanced TP partition (`16` heads / `2` o_groups per GPU at EP=4; `32` / `4` at EP=2).
+        let my_h_start = (ds41::NUM_ATTENTION_HEADS * self.ep_rank) / self.ep_size;
+        let my_h_count = ds41::NUM_ATTENTION_HEADS / self.ep_size;
+        let my_g_start = (ds41::O_GROUPS * self.ep_rank) / self.ep_size;
+        let my_g_count = ds41::O_GROUPS / self.ep_size;
+        let group_in_dim = ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS;
+
+        // 0. Layer 0 replicated embed on all ranks (embed_weight is shared portable UVA).
+        if lid == 0 {
+            check_cuda(
+                // SAFETY: live device buffers sized for `b <= scratch.max_batch`.
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2d(pm_a.cast(), init_pre_p.cast(), b * ds41::HC_MULT * 4, s)
+                },
+                "narrow_tp_init_pre_mix_d2d",
+            )?;
+            if let Some(ref embed) = self.embed_weight {
+                check_cuda(
+                    // SAFETY: `d_token_ids` holds all `b` replicated token IDs on every rank.
+                    unsafe {
+                        ffi::ds_embed_expand_hc_bf16(
+                            tids_p,
+                            embed.as_ptr(),
+                            h_a,
+                            count_i32(b),
+                            d,
+                            hc,
+                            s,
+                        )
+                    },
+                    "narrow_tp_embed_expand_hc",
+                )?;
+            }
+        }
+
+        // 0a. Replicated Engram gating at Layers 1 & 14 on all ranks (reads Rank 0's shared UVA rows 0..b).
+        if let Some(ref eng) = layer.engram {
+            if let Some(raw_cap_rows) = engram_raw_cap_rows {
+                let (a_fp8_raw, a_sf_raw) =
+                    self.engram_raw_mxfp8_ptrs_at(eng.layer_hash_idx, raw_cap_rows, 0);
+                self.record_engram_raw_mxfp8(
+                    eng,
+                    h_a,
+                    a_fp8_raw,
+                    a_sf_raw,
+                    b,
+                    false,
+                    stream,
+                )?;
+            } else {
+                if self.has_engram_wait() {
+                    check_cuda(
+                        // SAFETY: waits on Rank 0's portable pinned epoch flag cell.
+                        unsafe {
+                            ffi::ds_wait_uva_flag_u32(
+                                self.engram_ready_ptr(eng.layer_hash_idx),
+                                self.engram_expected_ptr(),
+                                s,
+                            )
+                        },
+                        "narrow_tp_engram_wait_uva_flag",
+                    )?;
+                }
+                check_cuda(
+                    // SAFETY: `engram_emb_ptr_at(idx, 0)` holds all `b` tokens in rank-packed order.
+                    unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                            self.engram_emb_ptr_at(eng.layer_hash_idx, 0),
+                            eng.wkv.weight.as_ptr(),
+                            eng.wkv.scale_swizzled.as_ptr(),
+                            self.scratch.engram_kv_proj.as_ptr().cast_mut(),
+                            count_i32(b),
+                            count_i32(eng.wkv.n),
+                            count_i32(eng.wkv.k),
+                            s,
+                        )
+                    },
+                    "narrow_tp_engram_wkv",
+                )?;
+                check_cuda(
+                    // SAFETY: live device buffers sized for `b`.
+                    unsafe {
+                        ffi::ds_engram_gate_bf16(
+                            h_a,
+                            self.scratch.engram_kv_proj.as_ptr(),
+                            eng.q_weight.as_ptr(),
+                            eng.k_weight.as_ptr(),
+                            count_i32(b),
+                            d,
+                            hc,
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    },
+                    "narrow_tp_engram_gate",
+                )?;
+            }
+        }
+
+        // 0b. Extract DSpark target hidden ONLY on this rank's own slice `[tok_off .. tok_off + local_b)` (L37..=L39).
+        if extract_dspark
+            && local_b > 0
+            && let Some(ref dsp) = self.dspark
+            && (37..=39).contains(&lid)
+        {
+            check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "slice offset into h_hc and DSpark extraction are one stream-ordered op"
+                )]
+                // SAFETY: `tok_off + local_b <= b <= scratch.max_batch`; `dsp.main_hidden` sized for `max_batch`.
+                unsafe {
+                    ffi::ds_extract_hc_mean_bf16(
+                        h_a.add(tok_off * ds41::HC_MULT * ds41::HIDDEN_SIZE),
+                        dsp.main_hidden.as_ptr().cast_mut(),
+                        count_i32(lid - 37),
+                        3,
+                        count_i32(local_b),
+                        d,
+                        hc,
+                        s,
+                    )
+                },
+                "narrow_tp_dspark_extract_hc_mean",
+            )?;
+        }
+
+        // 1. Pre-attention norm (skipped on L>0 non-Engram layers where L-1 post-MoE prefused `out_extra=2`).
+        let attn_norm_prefused = lid > 0 && layer.engram.is_none();
+        if !attn_norm_prefused {
+            check_cuda(
+                // SAFETY: writes `h_norm` + prequant `act_fp8/act_sf` on stream `s`.
+                unsafe {
+                    ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
+                        h_a,
+                        pm_a,
+                        layer.attn_norm.as_ptr(),
+                        h_norm_p,
+                        count_i32(b),
+                        d,
+                        hc,
+                        ds41::RMS_NORM_EPS,
+                        s,
+                    )
+                },
+                "narrow_tp_hc_pre_attn_norm",
+            )?;
+        }
+
+        let win_layer_off = lid * self.scratch.max_batch * WINDOW_RING_CAP * super::WIN_KV_BYTES;
+        let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
+        let rope_ptr = if layer.compress_ratio == 0 {
+            self.rope_cos_sin_sw.as_ptr()
+        } else {
+            self.rope_cos_sin.as_ptr()
+        };
+
+        // Replicated full `wq_a_kv` (`[b, 1792]`) on all ranks so every GPU maintains identical local KV!
+        if let Some(ev) = phase_evs {
+            ev[0].record(stream)?;
+        }
+        check_cuda(
+            // SAFETY: pre-quantized `h_norm` in `act_fp8/act_sf` -> `scratch.qr[b, 1792]`.
+            unsafe {
+                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                    layer.wq_a_kv.weight.as_ptr(),
+                    layer.wq_a_kv.scale_swizzled.as_ptr(),
+                    self.scratch.qr.as_ptr().cast_mut(),
+                    count_i32(b),
+                    count_i32(layer.wq_a_kv.n),
+                    count_i32(layer.wq_a_kv.k),
+                    s,
+                )
+            },
+            "narrow_tp_wq_a_kv",
+        )?;
+
+        // Fork `aux_stream` for rank-local KV scatter + compressor + indexer append + weights_proj.
+        self.ev_fork_attn.record(stream)?;
+        if let Some(ev) = phase_evs {
+            ev[1].record(stream)?;
+        }
+        self.ev_fork_attn.wait_on(aux_stream)?;
+        check_cuda(
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "pointer offset and kernel launch are one stream-ordered device op"
+            )]
+            // SAFETY: `slots_p` holds rank-local slot indices (canonical on owner, mirror on non-owners).
+            unsafe {
+                ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
+                    self.scratch.qr.as_ptr().add(ds41::Q_LORA_RANK),
+                    qr_kv_stride,
+                    layer.kv_norm.as_ptr(),
+                    rope_ptr,
+                    pos_p,
+                    slots_p,
+                    self.scratch.window_kv.as_ptr().cast_mut().add(win_layer_off),
+                    count_i32(WINDOW_RING_CAP),
+                    count_i32(b),
+                    count_i32(ds41::HEAD_DIM),
+                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                    ds41::RMS_NORM_EPS,
+                    aux,
+                )
+            },
+            "narrow_tp_kv_scatter_aux",
+        )?;
+        if let Some(ref idx) = layer.indexer {
+            if let Some(ref comp) = layer.compressor {
+                check_cuda(
+                    // SAFETY: live device buffers on `aux_stream`.
+                    unsafe {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            h_norm_p,
+                            comp.wkv.as_ptr(),
+                            self.scratch.comp_kv_f32.as_ptr().cast_mut(),
+                            count_i32(b),
+                            count_i32(ds41::HEAD_DIM),
+                            d,
+                            aux,
+                        )
+                    },
+                    "narrow_tp_comp_wkv_aux",
+                )?;
+                let (sc_ptr, kv_st_ptr, sc_st_ptr) = if let Some(ref wg) = comp.wgate {
+                    check_cuda(
+                        // SAFETY: live device buffers on `aux_stream`.
+                        unsafe {
+                            ffi::ds_cublaslt_bf16_gemm_f32(
+                                h_norm_p,
+                                wg.as_ptr(),
+                                self.scratch.comp_sc_f32.as_ptr().cast_mut(),
+                                count_i32(b),
+                                count_i32(ds41::HEAD_DIM),
+                                d,
+                                aux,
+                            )
+                        },
+                        "narrow_tp_comp_wgate_aux",
+                    )?;
+                    (
+                        self.scratch.comp_sc_f32.as_ptr(),
+                        self.scratch.comp_kv_state[comp.kv_src_idx].as_ptr().cast_mut(),
+                        self.scratch.comp_sc_state[comp.kv_src_idx].as_ptr().cast_mut(),
+                    )
+                } else {
+                    (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut())
+                };
+                check_cuda(
+                    // SAFETY: live device buffers on `aux_stream`.
+                    unsafe {
+                        ffi::ds_compressor_pool_norm_bf16(
+                            self.scratch.comp_kv_f32.as_ptr(),
+                            sc_ptr,
+                            comp.norm.as_ptr(),
+                            kv_st_ptr,
+                            sc_st_ptr,
+                            pos_p,
+                            slots_p,
+                            self.scratch.comp_latent.as_ptr().cast_mut(),
+                            count_i32(b),
+                            count_i32(ds41::HEAD_DIM),
+                            count_i32(comp.ratio),
+                            ds41::RMS_NORM_EPS,
+                            aux,
+                        )
+                    },
+                    "narrow_tp_compressor_pool_norm_aux",
+                )?;
+                let wk = idx.wk.as_ref().expect("kv source indexer owns wk");
+                let kn = idx.k_norm.as_ref().expect("kv source indexer owns k_norm");
+                check_cuda(
+                    // SAFETY: live device buffers on `aux_stream`.
+                    unsafe {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            self.scratch.comp_latent.as_ptr(),
+                            wk.as_ptr(),
+                            self.scratch.idx_k_raw_f32.as_ptr().cast_mut(),
+                            count_i32(b),
+                            count_i32(ds41::INDEX_HEAD_DIM),
+                            count_i32(ds41::HEAD_DIM),
+                            aux,
+                        )
+                    },
+                    "narrow_tp_indexer_wk_aux",
+                )?;
+                check_cuda(
+                    // SAFETY: live device buffers on `aux_stream`; `paged_kv[src]` pages ensured writable on all ranks.
+                    unsafe {
+                        let pkv = &self.scratch.paged_kv[comp.kv_src_idx];
+                        ffi::ds_indexer_append_k_and_rope_latent_fp4_paged(
+                            self.scratch.idx_k_raw_f32.as_ptr(),
+                            kn.as_ptr(),
+                            self.scratch.comp_latent.as_ptr(),
+                            rope_ptr,
+                            pos_p,
+                            slots_p,
+                            pkv.index_k_pool.as_ptr().cast_mut(),
+                            pkv.compress_kv_pool.as_ptr().cast_mut(),
+                            pkv.page_table.as_ptr(),
+                            pkv.max_pages_i32(),
+                            count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
+                            count_i32(b),
+                            count_i32(comp.ratio),
+                            count_i32(ds41::HEAD_DIM),
+                            count_i32(ds41::INDEX_HEAD_DIM),
+                            count_i32(ds41::QK_ROPE_HEAD_DIM),
+                            ds41::RMS_NORM_EPS,
+                            aux,
+                        )
+                    },
+                    "narrow_tp_indexer_append_k_aux",
+                )?;
+            }
+            check_cuda(
+                // SAFETY: live device buffers on `aux_stream`.
+                unsafe {
+                    ffi::ds_cublaslt_bf16_gemm_f32(
+                        h_norm_p,
+                        idx.weights_proj.as_ptr(),
+                        self.scratch.idx_w_f32.as_ptr().cast_mut(),
+                        count_i32(b),
+                        count_i32(ds41::INDEX_N_HEADS),
+                        d,
+                        aux,
+                    )
+                },
+                "narrow_tp_indexer_weights_proj_aux",
+            )?;
+        }
+        self.ev_join_kv.record(aux_stream)?;
+
+        // 2. TP-sharded Attention Core (1/N work per rank, ZERO `gather_q`, ZERO `scatter_mla`!).
+        let n_start = my_h_start * ds41::HEAD_DIM;
+        let n_len = my_h_count * ds41::HEAD_DIM;
+        let pad_k_q = ((ds41::Q_LORA_RANK >> 5) + 3) / 4 * 4;
+        let wq_b_w_off = n_start * ds41::Q_LORA_RANK;
+        let wq_b_sf_off = (n_start >> 7) * (pad_k_q >> 2) * 512;
+
+        if let Some(idx) = layer.indexer.as_ref() {
+            check_cuda(
+                // SAFETY: live device buffers sized for `b`.
+                unsafe {
+                    ffi::ds_rmsnorm_strided_bf16(
+                        self.scratch.qr.as_ptr(),
+                        qr_kv_stride,
+                        layer.q_norm.as_ptr(),
+                        self.scratch.qr_norm.as_ptr().cast_mut(),
+                        count_i32(b),
+                        count_i32(ds41::Q_LORA_RANK),
+                        ds41::RMS_NORM_EPS,
+                        s,
+                    )
+                },
+                "narrow_tp_q_norm_strided",
+            )?;
+            check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "128-row-aligned wq_b slice offsets and GEMM launch are one stream-ordered op"
+                )]
+                // SAFETY: `n_start` and `n_len` are multiples of 8192 (`64 * 128`); leaves `qr_norm` prequant in `act_fp8/sf`.
+                unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                        self.scratch.qr_norm.as_ptr(),
+                        layer.wq_b.weight.as_ptr().add(wq_b_w_off),
+                        layer.wq_b.scale_swizzled.as_ptr().add(wq_b_sf_off),
+                        self.scratch.q.as_ptr().cast_mut(),
+                        count_i32(b),
+                        count_i32(n_len),
+                        count_i32(layer.wq_b.k),
+                        s,
+                    )
+                },
+                "narrow_tp_wq_b_slice_post_qnorm",
+            )?;
+            if let Some(ev) = phase_evs {
+                ev[2].record(stream)?;
+            }
+            check_cuda(
+                // SAFETY: reuses `qr_norm` MXFP8 quant in `act_fp8/act_sf` from `wq_b` immediately above.
+                unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                        idx.wq_b.weight.as_ptr(),
+                        idx.wq_b.scale_swizzled.as_ptr(),
+                        self.scratch.idx_q_bf16.as_ptr().cast_mut(),
+                        count_i32(b),
+                        count_i32(idx.wq_b.n),
+                        count_i32(idx.wq_b.k),
+                        s,
+                    )
+                },
+                "narrow_tp_indexer_wq_b",
+            )?;
+            check_cuda(
+                // SAFETY: live device buffers sized for `b`.
+                unsafe {
+                    ffi::ds_rope_bf16(
+                        self.scratch.idx_q_bf16.as_ptr().cast_mut(),
+                        rope_ptr,
+                        pos_p,
+                        count_i32(b),
+                        count_i32(ds41::INDEX_N_HEADS),
+                        count_i32(ds41::INDEX_HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
+                        0,
+                        s,
+                    )
+                },
+                "narrow_tp_indexer_rope_q",
+            )?;
+            self.ev_join_kv.wait_on(stream)?;
+            let cand_mode = match lid {
+                ds41::CANDIDATE_SOURCE_LAYER_ID => 1,
+                l if l > ds41::CANDIDATE_SOURCE_LAYER_ID => 2,
+                _ => 0,
+            };
+            let max_cand_blocks = self
+                .scratch
+                .max_seq_len
+                .div_ceil(ds41::CANDIDATE_BLOCK_SIZE);
+            let max_comp_len = self.scratch.compress_max_lens[idx.kv_src_idx];
+            let capped_ctx = eff_max_ctx.clamp(1, self.scratch.max_seq_len);
+            let eff_comp_len = max_comp_len.min(capped_ctx.div_ceil(idx.ratio)).max(1);
+            let eff_cand_blocks = max_cand_blocks
+                .min(capped_ctx.div_ceil(ds41::CANDIDATE_BLOCK_SIZE))
+                .max(1);
+            let (score_stride, cand_block_stride, idx_row_tile) =
+                super::decode_indexer_row_tile_plan(
+                    b,
+                    eff_comp_len,
+                    eff_cand_blocks,
+                    cand_mode,
+                    self.scratch.idx_score_scratch.len(),
+                    self.scratch.cand_block_scores.len(),
+                );
+            let idx_q_row = ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM;
+            let topk_row = ds41::SLIDING_WINDOW + ds41::INDEX_TOPK;
+            let pkv = &self.scratch.paged_kv[idx.kv_src_idx];
+            let mut off = 0usize;
+            while off < b {
+                let sub = (b - off).min(idx_row_tile);
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "row-tile pointer offsets and indexer launch are one stream-ordered step"
+                    )]
+                    // SAFETY: live device buffers sized for `b`.
+                    unsafe {
+                        ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
+                            self.scratch.idx_q_bf16.as_ptr().add(off * idx_q_row),
+                            self.scratch.idx_w_f32.as_ptr().add(off * ds41::INDEX_N_HEADS),
+                            pkv.index_k_pool.as_ptr(),
+                            pkv.page_table.as_ptr(),
+                            pkv.max_pages_i32(),
+                            pos_p.add(off),
+                            slots_p.add(off),
+                            self.scratch.idx_score_scratch.as_ptr().cast_mut(),
+                            self.scratch.cand_block_scores.as_ptr().cast_mut(),
+                            cand_blocks_p.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
+                            self.scratch
+                                .d_active_topk_idxs
+                                .as_ptr()
+                                .cast_mut()
+                                .add(off * topk_row),
+                            count_i32(sub),
+                            count_i32(ds41::SLIDING_WINDOW),
+                            count_i32(WINDOW_RING_CAP),
+                            count_i32(ds41::INDEX_TOPK),
+                            count_i32(idx.ratio),
+                            count_i32(max_comp_len),
+                            count_i32(score_stride),
+                            count_i32(max_cand_blocks),
+                            count_i32(cand_block_stride),
+                            count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                            count_i32(ds41::CANDIDATE_BLOCK_SIZE),
+                            cand_mode,
+                            count_i32(ds41::INDEX_N_HEADS),
+                            count_i32(ds41::INDEX_HEAD_DIM),
+                            s,
+                        )
+                    },
+                    "narrow_tp_indexer_score_topk",
+                )?;
+                off += sub;
+            }
+            if lid >= super::ENC_SWA_LAYERS {
+                check_cuda(
+                    // SAFETY: `d_slot_dec_min_win_pos` is indexed by `slots_p[tok] < max_batch`.
+                    unsafe {
+                        ffi::ds_mask_window_topk_per_slot_before_pos(
+                            pos_p,
+                            slots_p,
+                            self.scratch.d_slot_dec_min_win_pos.as_ptr(),
+                            self.scratch.d_active_topk_idxs.as_ptr().cast_mut(),
+                            count_i32(b),
+                            count_i32(topk_row),
+                            count_i32(ds41::SLIDING_WINDOW),
+                            s,
+                        )
+                    },
+                    "narrow_tp_mask_window_topk_per_slot_idx",
+                )?;
+            }
+        } else {
+            check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "128-row-aligned wq_b slice offsets and fused norm+GEMM are one stream-ordered op"
+                )]
+                // SAFETY: `n_start` and `n_len` are multiples of 8192 (`64 * 128`), compact output `[b, n_len]`.
+                unsafe {
+                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                        self.scratch.qr.as_ptr(),
+                        qr_kv_stride,
+                        layer.q_norm.as_ptr(),
+                        layer.wq_b.weight.as_ptr().add(wq_b_w_off),
+                        layer.wq_b.scale_swizzled.as_ptr().add(wq_b_sf_off),
+                        self.scratch.q.as_ptr().cast_mut(),
+                        count_i32(b),
+                        count_i32(n_len),
+                        count_i32(layer.wq_b.k),
+                        ds41::RMS_NORM_EPS,
+                        s,
+                    )
+                },
+                "narrow_tp_q_norm_wq_b_slice",
+            )?;
+            if let Some(ev) = phase_evs {
+                ev[2].record(stream)?;
+            }
+            if layer.compress_ratio == 0 {
+                check_cuda(
+                    // SAFETY: live device buffers sized for `b`.
+                    unsafe {
+                        ffi::ds_build_window_topk_idxs_ring(
+                            pos_p,
+                            self.scratch.d_active_topk_idxs.as_ptr().cast_mut(),
+                            count_i32(b),
+                            count_i32(ds41::SLIDING_WINDOW),
+                            count_i32(WINDOW_RING_CAP),
+                            s,
+                        )
+                    },
+                    "narrow_tp_build_window_topk",
+                )?;
+                if lid >= super::ENC_SWA_LAYERS {
+                    check_cuda(
+                        // SAFETY: `d_slot_dec_min_win_pos` is indexed by `slots_p[tok] < max_batch`.
+                        unsafe {
+                            ffi::ds_mask_window_topk_per_slot_before_pos(
+                                pos_p,
+                                slots_p,
+                                self.scratch.d_slot_dec_min_win_pos.as_ptr(),
+                                self.scratch.d_active_topk_idxs.as_ptr().cast_mut(),
+                                count_i32(b),
+                                count_i32(ds41::SLIDING_WINDOW),
+                                count_i32(ds41::SLIDING_WINDOW),
+                                s,
+                            )
+                        },
+                        "narrow_tp_mask_window_topk_per_slot_win",
+                    )?;
+                }
+            }
+            self.ev_join_kv.wait_on(stream)?;
+        }
+
+        // Fork `aux_stream` for `hc_attn_mixes` behind local MLA + `wo_a` + `wo_b`!
+        self.ev_fork_shared.record(stream)?;
+        self.ev_fork_shared.wait_on(aux_stream)?;
+        check_cuda(
+            // SAFETY: `h_a` is ready before `ev_fork_shared`; `b <= 16` uses fused kernel, `b > 16` uses general sinkhorn.
+            unsafe {
+                if b <= 16 {
+                    ffi::ds_hc_mixes_sinkhorn_fused_bf16(
+                        h_a,
+                        layer.hc_attn_fn.as_ptr(),
+                        layer.hc_attn_scale.as_ptr(),
+                        layer.hc_attn_base.as_ptr(),
+                        pm_b,
+                        post_mix_p,
+                        comb_mix_p,
+                        count_i32(lid),
+                        count_i32(b),
+                        ds41::RMS_NORM_EPS,
+                        ds41::HC_EPS,
+                        aux,
+                    )
+                } else {
+                    ffi::ds_hc_mixes_sinkhorn_bf16(
+                        h_a,
+                        layer.hc_attn_fn.as_ptr(),
+                        layer.hc_attn_scale.as_ptr(),
+                        layer.hc_attn_base.as_ptr(),
+                        pm_b,
+                        post_mix_p,
+                        comb_mix_p,
+                        count_i32(b),
+                        d,
+                        hc,
+                        count_i32(ds41::HC_SINKHORN_ITERS),
+                        ds41::RMS_NORM_EPS,
+                        ds41::HC_EPS,
+                        aux,
+                    )
+                }
+            },
+            "narrow_tp_hc_attn_mixes_aux",
+        )?;
+        self.ev_join_attn.record(aux_stream)?;
+
+        // LOCAL `my_h_count`-head Sparse MLA (`16` heads at EP=4, `32` at EP=2) writing compact MXFP8 into `act_fp8/sf`.
+        let (comp_ptr, comp_pt_ptr, comp_max_pages, max_comp, topk) =
+            if let Some(src) = layer.kv_src_idx {
+                let pkv = &self.scratch.paged_kv[src];
+                (
+                    pkv.compress_kv_pool.as_ptr(),
+                    pkv.page_table.as_ptr(),
+                    pkv.max_pages_i32(),
+                    count_i32(self.scratch.compress_max_lens[src]),
+                    count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
+                )
+            } else {
+                (
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    count_i32(ds41::SLIDING_WINDOW),
+                )
+            };
+        check_cuda(
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "window_kv + attn_sink offsets and local MLA launch are one stream-ordered device op"
+            )]
+            // SAFETY: `scratch.q` holds `[b, my_h_count * 512]`; local KV pools and `slots_p` are rank-local.
+            unsafe {
+                ffi::ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged(
+                    self.scratch.q.as_ptr(),
+                    self.scratch.window_kv.as_ptr().add(win_layer_off),
+                    comp_ptr,
+                    comp_pt_ptr,
+                    comp_max_pages,
+                    slots_p,
+                    layer.attn_sink.as_ptr().add(my_h_start),
+                    self.scratch.d_active_topk_idxs.as_ptr(),
+                    rope_ptr,
+                    pos_p,
+                    count_i32(b),
+                    count_i32(my_h_count),
+                    count_i32(ds41::HEAD_DIM),
+                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                    count_i32(my_g_count),
+                    count_i32(WINDOW_RING_CAP),
+                    max_comp,
+                    topk,
+                    size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                    s,
+                )
+            },
+            "narrow_tp_sparse_mla_mxfp8",
+        )?;
+        if let Some(ev) = phase_evs {
+            ev[3].record(stream)?;
+        }
+
+        // LOCAL `my_g_count`-group `wo_a` (`b = 1..=256`) + LOCAL K-sliced `wo_b` (`b = 1..=256`).
+        let pad_k_woa = ((group_in_dim >> 5) + 3) / 4 * 4;
+        let wo_a_w_off = my_g_start * ds41::O_LORA_RANK * group_in_dim;
+        let wo_a_sf_off = ((my_g_start * ds41::O_LORA_RANK) >> 7) * (pad_k_woa >> 2) * 512;
+        check_cuda(
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "aligned group slice offsets into wo_a weight/scales and grouped GEMM are one stream op"
+            )]
+            // SAFETY: `act_fp8/act_sf` holds compact `[0..my_g_count)` groups from local MLA above.
+            unsafe {
+                ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+                    layer.wo_a.weight.as_ptr().add(wo_a_w_off),
+                    layer.wo_a.scale_swizzled.as_ptr().add(wo_a_sf_off),
+                    self.scratch.o_lora.as_ptr().cast_mut(),
+                    count_i32(b),
+                    count_i32(my_g_count),
+                    count_i32(ds41::O_LORA_RANK),
+                    count_i32(group_in_dim),
+                    s,
+                )
+            },
+            "narrow_tp_grouped_wo_a_slice",
+        )?;
+        if b > 16 && let Some(ref w_tp) = layer.wo_b_tp {
+            check_cuda(
+                // SAFETY: Wave 39B boot-time K-sliced `wo_b_tp` (`[5120, my_g_count * O_LORA_RANK]`)
+                // with swizzled scales; `ds_cublaslt_mxfp8_gemm_bf16` quantizes BF16 `o_lora` and
+                // dispatches `smallm` (`b <= 16`) or cuBLASLt `tcgen05` (`b > 16`) directly.
+                unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                        self.scratch.o_lora.as_ptr(),
+                        w_tp.weight.as_ptr(),
+                        w_tp.scale_swizzled.as_ptr(),
+                        sub_out_p,
+                        count_i32(b),
+                        count_i32(w_tp.n),
+                        count_i32(w_tp.k),
+                        s,
+                    )
+                },
+                "narrow_tp_wo_b_tp",
+            )?;
+        } else {
+            check_cuda(
+                // SAFETY: `k_start` and `k_len` are multiples of 2048 (`16 * 128`); `b <= 256` supported natively.
+                unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_kslice(
+                        self.scratch.o_lora.as_ptr(),
+                        layer.wo_b.weight.as_ptr(),
+                        layer.wo_b.scale_swizzled.as_ptr(),
+                        sub_out_p,
+                        count_i32(b),
+                        count_i32(layer.wo_b.n),
+                        count_i32(layer.wo_b.k),
+                        count_i32(my_g_start * ds41::O_LORA_RANK),
+                        count_i32(my_g_count * ds41::O_LORA_RANK),
+                        s,
+                    )
+                },
+                "narrow_tp_wo_b_kslice",
+            )?;
+        }
+        if let Some(ev) = phase_evs {
+            ev[4].record(stream)?;
+        }
+
+        // 3. PCIe Collective #1 — Attn AR + HC-Post + FFN Norm + MXFP8 Aux Prequant!
+        if fused_ar_norm && b <= 16 {
+            self.ev_join_attn.wait_on(stream)?;
+            check_cuda(
+                // SAFETY: live device buffers; `out_extra=4` writes prequant MXFP8 into `aux` buffers for `shared_w13_tp`.
+                unsafe {
+                    ffi::ds_p2p_allreduce_hc_post_norm_5120_bf16(
+                        count_i32(self.ep_rank),
+                        sub_out_p,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                        0,
+                        0,
+                        h_a,
+                        post_mix_p,
+                        comb_mix_p,
+                        h_b,
+                        pm_b,
+                        layer.ffn_norm.as_ptr(),
+                        h_norm_p,
+                        count_i32(b),
+                        if b >= 2 { 4 } else { 0 },
+                        ds41::RMS_NORM_EPS,
+                        s,
+                    )
+                },
+                "narrow_tp_attn_p2p_allreduce_hc_post_norm",
+            )?;
+        } else {
+            check_cuda(
+                // SAFETY: 100% CUDA-Graph safe in-place AR producing bit-identical BF16 `[b, 5120]` on every rank.
+                unsafe {
+                    ffi::ds_p2p_allreduce_bf16(
+                        count_i32(self.ep_rank),
+                        sub_out_p,
+                        sub_out_p,
+                        count_i32(b * ds41::HIDDEN_SIZE),
+                        s,
+                    )
+                },
+                "narrow_tp_attn_p2p_allreduce",
+            )?;
+            self.ev_join_attn.wait_on(stream)?;
+            check_cuda(
+                // SAFETY: live device buffers; `out_extra=4` writes prequant MXFP8 into `aux` buffers for `shared_w13_tp`.
+                unsafe {
+                    ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                        sub_out_p,
+                        std::ptr::null_mut(),
+                        h_a,
+                        post_mix_p,
+                        comb_mix_p,
+                        h_b,
+                        pm_b,
+                        layer.ffn_norm.as_ptr(),
+                        h_norm_p,
+                        count_i32(b),
+                        0,
+                        0,
+                        if b >= 2 { 4 } else { 0 },
+                        ds41::RMS_NORM_EPS,
+                        s,
+                    )
+                },
+                "narrow_tp_hc_post_attn_pre_ffn_norm",
+            )?;
+        }
+
+        // Fork `aux_stream` for `hc_ffn_mixes` (followed immediately by TP-sliced Shared Expert in `record_layer_moe_narrow_tp`).
+        self.ev_fork_ffn.record(stream)?;
+        self.ev_fork_ffn.wait_on(aux_stream)?;
+        check_cuda(
+            // SAFETY: `h_b` is ready before `ev_fork_ffn`; writes `pm_a, post_mix, comb_mix` for post-MoE.
+            unsafe {
+                if b <= 16 {
+                    ffi::ds_hc_mixes_sinkhorn_fused_bf16(
+                        h_b,
+                        layer.hc_ffn_fn.as_ptr(),
+                        layer.hc_ffn_scale.as_ptr(),
+                        layer.hc_ffn_base.as_ptr(),
+                        pm_a,
+                        post_mix_p,
+                        comb_mix_p,
+                        count_i32(lid),
+                        count_i32(b),
+                        ds41::RMS_NORM_EPS,
+                        ds41::HC_EPS,
+                        aux,
+                    )
+                } else {
+                    ffi::ds_hc_mixes_sinkhorn_bf16(
+                        h_b,
+                        layer.hc_ffn_fn.as_ptr(),
+                        layer.hc_ffn_scale.as_ptr(),
+                        layer.hc_ffn_base.as_ptr(),
+                        pm_a,
+                        post_mix_p,
+                        comb_mix_p,
+                        count_i32(b),
+                        d,
+                        hc,
+                        count_i32(ds41::HC_SINKHORN_ITERS),
+                        ds41::RMS_NORM_EPS,
+                        ds41::HC_EPS,
+                        aux,
+                    )
+                }
+            },
+            "narrow_tp_hc_ffn_mixes_aux",
+        )?;
+        if let Some(ev) = phase_evs {
+            ev[5].record(stream)?;
+        }
         Ok(())
     }
 
@@ -2982,101 +3934,102 @@ impl Gb300ModelRunner {
                 "dp_hc_post_ffn",
             )?;
         }
-        if is_last
-            && real_kv
-            && seed_dspark
-            && super::batch_size_overlaps_dspark_seed(b_local)
-            && let Some(ref dsp) = self.dspark
-        {
-            let aux = aux_stream.raw();
-            self.ev_fork_shared.record(stream)?;
-            self.ev_fork_shared.wait_on(aux_stream)?;
-            check_cuda(
-                unsafe {
-                    ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
-                        dsp.main_hidden.as_ptr(),
-                        dsp.main_proj.weight.as_ptr(),
-                        dsp.main_proj.scale_swizzled.as_ptr(),
-                        dsp.main_x_raw.as_ptr().cast_mut(),
-                        count_i32(b_local),
-                        count_i32(dsp.main_proj.n),
-                        count_i32(dsp.main_proj.k),
-                        aux,
-                    )
-                },
-                "dp_dspark_main_proj_aux",
-            )?;
-            check_cuda(
-                unsafe {
-                    ffi::ds_rmsnorm_bf16(
-                        dsp.main_x_raw.as_ptr(),
-                        dsp.main_norm.as_ptr(),
-                        dsp.main_x.as_ptr().cast_mut(),
-                        count_i32(b_local),
-                        d,
-                        ds41::RMS_NORM_EPS,
-                        aux,
-                    )
-                },
-                "dp_dspark_main_norm_aux",
-            )?;
-            for (m_lid, dlayer) in dsp.layers.iter().enumerate() {
-                let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * super::WIN_KV_BYTES;
-                check_cuda(
-                    unsafe {
-                        if m_lid == 0 {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
-                                dsp.main_x.as_ptr(),
-                                dlayer.wkv.weight.as_ptr(),
-                                dlayer.wkv.scale_swizzled.as_ptr(),
-                                dsp.main_kv_raw.as_ptr().cast_mut(),
-                                count_i32(b_local),
-                                count_i32(dlayer.wkv.n),
-                                count_i32(dlayer.wkv.k),
-                                aux,
-                            )
-                        } else {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-                                dlayer.wkv.weight.as_ptr(),
-                                dlayer.wkv.scale_swizzled.as_ptr(),
-                                dsp.main_kv_raw.as_ptr().cast_mut(),
-                                count_i32(b_local),
-                                count_i32(dlayer.wkv.n),
-                                count_i32(dlayer.wkv.k),
-                                aux,
-                            )
-                        }
-                    },
-                    "dp_dspark_seed_wkv_aux",
-                )?;
-                check_cuda(
-                    unsafe {
-                        ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
-                            dsp.main_kv_raw.as_ptr(),
-                            count_i32(ds41::HEAD_DIM),
-                            dlayer.kv_norm.as_ptr(),
-                            self.rope_cos_sin_sw.as_ptr(),
-                            self.scratch.d_pos_ids.as_ptr(),
-                            self.scratch.d_seq_slots.as_ptr(),
-                            dsp.window_kv.as_ptr().cast_mut().add(win_off),
-                            count_i32(WINDOW_RING_CAP),
-                            count_i32(b_local),
-                            count_i32(ds41::HEAD_DIM),
-                            count_i32(ds41::QK_ROPE_HEAD_DIM),
-                            ds41::RMS_NORM_EPS,
-                            aux,
-                        )
-                    },
-                    "dp_dspark_seed_kv_scatter_aux",
-                )?;
-            }
-            // Record completion on `aux_stream`; caller (`record_dp_full_step`) joins AFTER
-            // `dp_p2p_allgather_final_norm` + `dp_lm_head_sharded` so DSpark KV seeding overlaps
-            // 100% in parallel with LM head instead of stalling `main_stream`!
-            self.ev_join_ffn.record(aux_stream)?;
-            return Ok(true);
+        if is_last && real_kv && seed_dspark {
+            return self.record_dspark_seed_overlap_aux(b_local, 0, stream, aux_stream);
         }
         Ok(false)
+    }
+
+    /// Wave 37B (`DeepInfer`): Merged 3-layer `DSpark` KV seeding on `aux_stream` behind Layer-39
+    /// `lm_head`: 1× `main_proj` + 1× fused `RMSNorm + main_kv_proj[1536, 5120]` + 1× multi-layer
+    /// `ds_kv_norm_rope_scatter_multi_layer_mxfp8` (3 launches total instead of 8!).
+    ///
+    /// `tok_off` offsets into `d_pos_ids` and `d_seq_slots` so Narrow `TP=2/4` ranks seed ONLY
+    /// their own `[tok_off .. tok_off + b_local)` slice while Wide DP / single-GPU pass `0`.
+    ///
+    /// Records `self.ev_join_ffn` on `aux_stream` when launched and returns `Ok(true)`.
+    pub(super) fn record_dspark_seed_overlap_aux(
+        &self,
+        b_local: usize,
+        tok_off: usize,
+        stream: &CudaStream,
+        aux_stream: &CudaStream,
+    ) -> Result<bool> {
+        if !super::batch_size_overlaps_dspark_seed(b_local) {
+            return Ok(false);
+        }
+        let Some(ref dsp) = self.dspark else {
+            return Ok(false);
+        };
+        let aux = aux_stream.raw();
+        let layer_stride_bytes = self.scratch.max_batch * WINDOW_RING_CAP * super::WIN_KV_BYTES;
+        self.ev_fork_shared.record(stream)?;
+        self.ev_fork_shared.wait_on(aux_stream)?;
+        check_cuda(
+            // SAFETY: `dsp.main_hidden` and `dsp.main_x_raw` are live device buffers sized for `b_local`.
+            unsafe {
+                ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
+                    dsp.main_hidden.as_ptr(),
+                    dsp.main_proj.weight.as_ptr(),
+                    dsp.main_proj.scale_swizzled.as_ptr(),
+                    dsp.main_x_raw.as_ptr().cast_mut(),
+                    count_i32(b_local),
+                    count_i32(dsp.main_proj.n),
+                    count_i32(dsp.main_proj.k),
+                    aux,
+                )
+            },
+            "dp_dspark_main_proj_aux",
+        )?;
+        check_cuda(
+            // SAFETY: fused `RMSNorm(main_x_raw, main_norm)` + merged 3-layer `main_kv_proj[1536, 5120]` -> `main_kv_raw[b_local, 1536]`.
+            unsafe {
+                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_aux(
+                    dsp.main_x_raw.as_ptr(),
+                    dsp.main_norm.as_ptr(),
+                    dsp.main_kv_proj.weight.as_ptr(),
+                    dsp.main_kv_proj.scale_swizzled.as_ptr(),
+                    dsp.main_kv_raw.as_ptr().cast_mut(),
+                    count_i32(b_local),
+                    count_i32(dsp.main_kv_proj.n),
+                    count_i32(dsp.main_kv_proj.k),
+                    ds41::RMS_NORM_EPS,
+                    aux,
+                )
+            },
+            "dp_dspark_main_kv_proj_aux",
+        )?;
+        check_cuda(
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "token slice offsets into d_pos_ids/d_seq_slots and multi-layer KV scatter are one stream op"
+            )]
+            // SAFETY: 1-launch 3-layer MXFP8 KV norm + RoPE + scatter across all `NUM_MTP_LAYERS`;
+            // `tok_off + b_local <= scratch.max_batch`.
+            unsafe {
+                ffi::ds_kv_norm_rope_scatter_multi_layer_mxfp8(
+                    dsp.main_kv_raw.as_ptr(),
+                    dsp.main_kv_norm.as_ptr(),
+                    self.rope_cos_sin_sw.as_ptr(),
+                    self.scratch.d_pos_ids.as_ptr().add(tok_off),
+                    self.scratch.d_seq_slots.as_ptr().add(tok_off),
+                    dsp.window_kv.as_ptr().cast_mut(),
+                    layer_stride_bytes,
+                    count_i32(ds41::NUM_MTP_LAYERS),
+                    count_i32(WINDOW_RING_CAP),
+                    count_i32(b_local),
+                    count_i32(ds41::HEAD_DIM),
+                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                    ds41::RMS_NORM_EPS,
+                    aux,
+                )
+            },
+            "dp_dspark_seed_kv_scatter_multi_aux",
+        )?;
+        // Record completion on `aux_stream`; caller joins AFTER Layer-39 `lm_head` so DSpark KV
+        // seeding overlaps 100% in parallel with LM head instead of stalling `main_stream`!
+        self.ev_join_ffn.record(aux_stream)?;
+        Ok(true)
     }
 
     /// Record the post-MoE portion of layer `lid` (cross-layer fused `hc_post` + `next_attn_norm` / `final_norm`!).
@@ -3217,101 +4170,7 @@ impl Gb300ModelRunner {
             let overlap_dspark_seed =
                 real_kv && self.dspark.is_some() && super::batch_size_overlaps_dspark_seed(b);
             if overlap_dspark_seed {
-                let dsp = self.dspark.as_ref().expect("dspark checked loaded above");                let aux = self.aux_stream.raw();
-                self.ev_fork_shared.record(stream)?;
-                self.ev_fork_shared.wait_on(&self.aux_stream)?;
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
-                            dsp.main_hidden.as_ptr(),
-                            dsp.main_proj.weight.as_ptr(),
-                            dsp.main_proj.scale_swizzled.as_ptr(),
-                            dsp.main_x_raw.as_ptr().cast_mut(),
-                            count_i32(b),
-                            count_i32(dsp.main_proj.n),
-                            count_i32(dsp.main_proj.k),
-                            aux,
-                        )
-                    },
-                    "dspark_main_proj_aux",
-                )?;
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_rmsnorm_bf16(
-                            dsp.main_x_raw.as_ptr(),
-                            dsp.main_norm.as_ptr(),
-                            dsp.main_x.as_ptr().cast_mut(),
-                            count_i32(b),
-                            d,
-                            ds41::RMS_NORM_EPS,
-                            aux,
-                        )
-                    },
-                    "dspark_main_norm_aux",
-                )?;
-                for (m_lid, dlayer) in dsp.layers.iter().enumerate() {
-                    let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * super::WIN_KV_BYTES;
-                    check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "the two GEMM launchers of this pair share one argument stagere and stay in one block so their stream order is visible"
-                        )]
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            if m_lid == 0 {
-                                ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
-                                    dsp.main_x.as_ptr(),
-                                    dlayer.wkv.weight.as_ptr(),
-                                    dlayer.wkv.scale_swizzled.as_ptr(),
-                                    dsp.main_kv_raw.as_ptr().cast_mut(),
-                                    count_i32(b),
-                                    count_i32(dlayer.wkv.n),
-                                    count_i32(dlayer.wkv.k),
-                                    aux,
-                                )
-                            } else {
-                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-                                    dlayer.wkv.weight.as_ptr(),
-                                    dlayer.wkv.scale_swizzled.as_ptr(),
-                                    dsp.main_kv_raw.as_ptr().cast_mut(),
-                                    count_i32(b),
-                                    count_i32(dlayer.wkv.n),
-                                    count_i32(dlayer.wkv.k),
-                                    aux,
-                                )
-                            }
-                        },
-                        "dspark_seed_wkv_aux",
-                    )?;
-                    check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                        )]
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
-                                dsp.main_kv_raw.as_ptr(),
-                                count_i32(ds41::HEAD_DIM),
-                                dlayer.kv_norm.as_ptr(),
-                                self.rope_cos_sin_sw.as_ptr(),
-                                self.scratch.d_pos_ids.as_ptr(),
-                                self.scratch.d_seq_slots.as_ptr(),
-                                dsp.window_kv.as_ptr().cast_mut().add(win_off),
-                                count_i32(WINDOW_RING_CAP),
-                                count_i32(b),
-                                count_i32(ds41::HEAD_DIM),
-                                count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                ds41::RMS_NORM_EPS,
-                                aux,
-                            )
-                        },
-                        "dspark_seed_kv_scatter_aux",
-                    )?;
-                }
-                self.ev_join_ffn.record(&self.aux_stream)?;
+                let _ = self.record_dspark_seed_overlap_aux(b, 0, stream, &self.aux_stream)?;
             }
             if let Some(ref head) = self.head_weight {
                 if self.ep_size > 1
@@ -3370,27 +4229,28 @@ impl Gb300ModelRunner {
                             "lm_head_p2p_gather",
                         )?;
                         if self.ep_rank == 0 {
-                            if lm_head_mode == LmHeadMode::DsparkRejectB6 {
+                            if let LmHeadMode::DsparkRejectReuse { k_drafts } = lm_head_mode {
                                 if let Some(ref dsp) = self.dspark {
                                     check_cuda(
                                         #[expect(
                                             clippy::multiple_unsafe_ops_per_block,
                                             reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
                                         )]
-                                        // SAFETY: Rank 0's gathered `scratch.logits` holds full `[b, VOCAB_SIZE]`.
+                                        // SAFETY: Rank 0's gathered `scratch.logits` holds full `[b, VOCAB_SIZE]` (`b == k_drafts + 1`).
                                         unsafe {
-                                            ffi::ds_dspark_reject_sample_b6_reuse_f32(
+                                            ffi::ds_dspark_reject_sample_reuse_k_f32(
                                                 self.scratch.logits.as_ptr(),
                                                 dsp.draft_logits.as_ptr(),
                                                 dsp.d_out_ids.as_ptr().add(1),
                                                 dsp.d_reject_params.as_ptr(),
                                                 dsp.d_reject_tokens.as_ptr().cast_mut(),
                                                 dsp.d_reject_count.as_ptr().cast_mut(),
+                                                count_i32(k_drafts),
                                                 count_i32(ds41::VOCAB_SIZE),
                                                 s,
                                             )
                                         },
-                                        "ds_dspark_reject_sample_b6_reuse_fused",
+                                        "ds_dspark_reject_sample_reuse_k_fused",
                                     )?;
                                 }
                             } else {
@@ -3458,27 +4318,28 @@ impl Gb300ModelRunner {
                         },
                         "lm_head",
                     )?;
-                    if lm_head_mode == LmHeadMode::DsparkRejectB6 {
+                    if let LmHeadMode::DsparkRejectReuse { k_drafts } = lm_head_mode {
                         if let Some(ref dsp) = self.dspark {
                             check_cuda(
                                 #[expect(
                                     clippy::multiple_unsafe_ops_per_block,
                                     reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
                                 )]
-                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above (`b == k_drafts + 1`), which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                                 unsafe {
-                                    ffi::ds_dspark_reject_sample_b6_reuse_f32(
+                                    ffi::ds_dspark_reject_sample_reuse_k_f32(
                                         self.scratch.logits.as_ptr(),
                                         dsp.draft_logits.as_ptr(),
                                         dsp.d_out_ids.as_ptr().add(1),
                                         dsp.d_reject_params.as_ptr(),
                                         dsp.d_reject_tokens.as_ptr().cast_mut(),
                                         dsp.d_reject_count.as_ptr().cast_mut(),
+                                        count_i32(k_drafts),
                                         count_i32(ds41::VOCAB_SIZE),
                                         s,
                                     )
                                 },
-                                "ds_dspark_reject_sample_b6_reuse_fused",
+                                "ds_dspark_reject_sample_reuse_k_fused",
                             )?;
                         }
                     } else {
@@ -3771,25 +4632,26 @@ impl Gb300ModelRunner {
             let (lid, e_cold, hbm_slot, _) = self
                 .pending_swaps
                 .pop_front()
-                .expect("`pending_swaps` checked non-empty above");            let layer = &mut self.layers[lid];
+                .expect("`pending_swaps` checked non-empty above");            let exp_layout = self.expert_layout;
+            let layer = &mut self.layers[lid];
             let Some(hbm_slab) = layer.hbm_expert_slab.as_ref() else {
                 continue;
             };
             // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-            let hbm_base_ro = unsafe { hbm_slab.as_ptr().add(hbm_slot * EXP_STRIDE) };
+            let hbm_base_ro = unsafe { hbm_slab.as_ptr().add(hbm_slot * exp_layout.stride) };
             let ptr_hbm = ffi::DsMxfp4ExpertPtrs {
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w1: unsafe { hbm_base_ro.add(EXP_W1_OFF) },
-                // SAFETY: the slab base plus this fixed expert byth offset stays inside the slab allocated for `EXP_STRIDE` bythes per expert.
-                w1_scale: unsafe { hbm_base_ro.add(EXP_W1_SC_OFF) },
+                w1: unsafe { hbm_base_ro.add(exp_layout.w1_off) },
+                // SAFETY: the slab base plus this fixed expert byte offset stays inside the slab allocated for `exp_layout.stride` bytes per expert.
+                w1_scale: unsafe { hbm_base_ro.add(exp_layout.w1_sc_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w2: unsafe { hbm_base_ro.add(EXP_W2_OFF) },
-                // SAFETY: the slab base plus this fixed expert byth offset stays inside the slab allocated for `EXP_STRIDE` bythes per expert.
-                w2_scale: unsafe { hbm_base_ro.add(EXP_W2_SC_OFF) },
+                w2: unsafe { hbm_base_ro.add(exp_layout.w2_off) },
+                // SAFETY: the slab base plus this fixed expert byte offset stays inside the slab allocated for `exp_layout.stride` bytes per expert.
+                w2_scale: unsafe { hbm_base_ro.add(exp_layout.w2_sc_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w3: unsafe { hbm_base_ro.add(EXP_W3_OFF) },
-                // SAFETY: the slab base plus this fixed expert byth offset stays inside the slab allocated for `EXP_STRIDE` bythes per expert.
-                w3_scale: unsafe { hbm_base_ro.add(EXP_W3_SC_OFF) },
+                w3: unsafe { hbm_base_ro.add(exp_layout.w3_off) },
+                // SAFETY: the slab base plus this fixed expert byte offset stays inside the slab allocated for `exp_layout.stride` bytes per expert.
+                w3_scale: unsafe { hbm_base_ro.add(exp_layout.w3_sc_off) },
                 is_hbm: 1,
             };
             #[expect(

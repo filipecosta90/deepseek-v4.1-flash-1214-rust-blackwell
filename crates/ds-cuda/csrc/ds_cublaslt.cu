@@ -36,6 +36,68 @@ __device__ __forceinline__ void sm120_cp_async_16_ca(void* smem_dst, const void*
     uint32_t dst_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst_addr), "l"(gmem_src) : "memory");
 }
+__device__ __forceinline__ uint64_t sm120_lt_l2_evict_first() {
+#if __CUDA_ARCH__ >= 800
+    uint64_t policy;
+    policy = 0ull;
+    return policy;
+#else
+    return 0ull;
+#endif
+}
+__device__ __forceinline__ uint64_t sm120_lt_l2_evict_last() {
+#if __CUDA_ARCH__ >= 800
+    uint64_t policy;
+    policy = 0ull;
+    return policy;
+#else
+    return 0ull;
+#endif
+}
+__device__ __forceinline__ void sm120_cp_async_16_cg_ef(
+    void* smem_dst, const void* gmem_src, uint64_t cache_policy) {
+    uint32_t dst_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+#if __CUDA_ARCH__ >= 800
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst_addr), "l"(gmem_src) : "memory"); (void)cache_policy;
+#else
+    (void)cache_policy;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst_addr), "l"(gmem_src) : "memory");
+#endif
+}
+__device__ __forceinline__ void sm120_cp_async_16_ca_el(
+    void* smem_dst, const void* gmem_src, uint64_t cache_policy) {
+    uint32_t dst_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+#if __CUDA_ARCH__ >= 800
+    asm volatile(
+        "cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst_addr), "l"(gmem_src) : "memory"); (void)cache_policy;
+#else
+    (void)cache_policy;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst_addr), "l"(gmem_src) : "memory");
+#endif
+}
+__device__ __forceinline__ uint32_t sm120_ld_u32_ef(
+    const uint32_t* ptr, uint64_t cache_policy) {
+#if __CUDA_ARCH__ >= 800
+    uint32_t v;
+    v = __ldg(ptr); (void)cache_policy;
+    return v;
+#else
+    (void)cache_policy;
+    return __ldg(ptr);
+#endif
+}
+__device__ __forceinline__ uint8_t sm120_ld_u8_ef(
+    const uint8_t* ptr, uint64_t cache_policy) {
+#if __CUDA_ARCH__ >= 800
+    uint32_t v;
+    v = __ldg(ptr); (void)cache_policy;
+    return static_cast<uint8_t>(v);
+#else
+    (void)cache_policy;
+    return __ldg(ptr);
+#endif
+}
 __device__ __forceinline__ void sm120_cp_async_commit() {
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
@@ -105,6 +167,9 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp8_smallm_swizz
            + static_cast<size_t>((r_sf & 127) >> 5) * 4)
         : 0;
 
+    const uint64_t policy_ef = sm120_lt_l2_evict_first();
+    const uint64_t policy_el = sm120_lt_l2_evict_last();
+
     auto issue_tile = [&](int kt, int stg) {
         const int k_off = kt << 7;
 #pragma unroll
@@ -112,9 +177,10 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp8_smallm_swizz
             int row = idx >> 3;
             int col16 = idx & 7;
             if (cta_n0 + row < n) {
-                sm120_cp_async_16_cg(
+                sm120_cp_async_16_cg_ef(
                     &s_b[stg][row][col16 << 4],
-                    b_fp8 + static_cast<size_t>(cta_n0 + row) * k_full + k_start + k_off + (col16 << 4));
+                    b_fp8 + static_cast<size_t>(cta_n0 + row) * k_full + k_start + k_off + (col16 << 4),
+                    policy_ef);
             }
         }
 #pragma unroll
@@ -122,9 +188,10 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp8_smallm_swizz
             int row = idx >> 3;
             int col16 = idx & 7;
             if (m0 + row < m) {
-                sm120_cp_async_16_ca(
+                sm120_cp_async_16_ca_el(
                     &s_a[stg][row][col16 << 4],
-                    a_fp8 + static_cast<size_t>(m0 + row) * k + k_off + (col16 << 4));
+                    a_fp8 + static_cast<size_t>(m0 + row) * k + k_off + (col16 << 4),
+                    policy_el);
             } else {
                 *reinterpret_cast<uint4*>(&s_a[stg][row][col16 << 4]) = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -154,7 +221,9 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp8_smallm_swizz
 
         int stg = kt % STAGES;
         uint32_t b_sf4 = (bn < n)
-            ? __ldg(reinterpret_cast<const uint32_t*>(b_sf_sw + b_sf_base + (static_cast<size_t>(kt_b0 + kt) << 9)))
+            ? sm120_ld_u32_ef(
+                reinterpret_cast<const uint32_t*>(b_sf_sw + b_sf_base + (static_cast<size_t>(kt_b0 + kt) << 9)),
+                policy_ef)
             : 0x7F7F7F7Fu;
         uint32_t a_sf4 = (r_sf < m)
             ? __ldg(reinterpret_cast<const uint32_t*>(a_sf_sw + a_sf_base + (static_cast<size_t>(kt) << 9)))
@@ -187,9 +256,9 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp8_smallm_swizz
             int k_off = kb << 5;
             size_t sf_col_a = (static_cast<size_t>(kb >> 2) << 9) + static_cast<size_t>(kb & 3);
             size_t sf_col_b = (static_cast<size_t>(kt_b0 + (kb >> 2)) << 9) + static_cast<size_t>(kb & 3);
-            uint32_t b0 = __ldg(reinterpret_cast<const uint32_t*>(b_p + k_off + (kg << 2)));
-            uint32_t b1 = __ldg(reinterpret_cast<const uint32_t*>(b_p + k_off + 16 + (kg << 2)));
-            uint32_t sfb = __ldg(b_sf_sw + b_sf_base + sf_col_b);
+            uint32_t b0 = sm120_ld_u32_ef(reinterpret_cast<const uint32_t*>(b_p + k_off + (kg << 2)), policy_ef);
+            uint32_t b1 = sm120_ld_u32_ef(reinterpret_cast<const uint32_t*>(b_p + k_off + 16 + (kg << 2)), policy_ef);
+            uint32_t sfb = sm120_ld_u8_ef(b_sf_sw + b_sf_base + sf_col_b, policy_ef);
             uint32_t a0 = a_lo_p ? __ldg(reinterpret_cast<const uint32_t*>(a_lo_p + k_off + (kg << 2))) : 0u;
             uint32_t a2 = a_lo_p ? __ldg(reinterpret_cast<const uint32_t*>(a_lo_p + k_off + 16 + (kg << 2))) : 0u;
             uint32_t a1 = a_hi_p ? __ldg(reinterpret_cast<const uint32_t*>(a_hi_p + k_off + (kg << 2))) : 0u;
@@ -276,24 +345,29 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp8_smallm_group
            + static_cast<size_t>((r_sf & 127) >> 5) * 4)
         : 0;
 
+    const uint64_t policy_ef = sm120_lt_l2_evict_first();
+    const uint64_t policy_el = sm120_lt_l2_evict_last();
+
     auto issue_tile = [&](int kt, int stg) {
         const int k_off = kt << 7;
 #pragma unroll
         for (int idx = tid; idx < NT * 8; idx += THREADS) {
             int row = idx >> 3;
             int col16 = idx & 7;
-            sm120_cp_async_16_cg(
+            sm120_cp_async_16_cg_ef(
                 &s_b[stg][row][col16 << 4],
-                b_fp8_g + static_cast<size_t>(cta_n0 + row) * group_in_dim + k_off + (col16 << 4));
+                b_fp8_g + static_cast<size_t>(cta_n0 + row) * group_in_dim + k_off + (col16 << 4),
+                policy_ef);
         }
 #pragma unroll
         for (int idx = tid; idx < 16 * 8; idx += THREADS) {
             int row = idx >> 3;
             int col16 = idx & 7;
             if (m0 + row < m) {
-                sm120_cp_async_16_ca(
+                sm120_cp_async_16_ca_el(
                     &s_a[stg][row][col16 << 4],
-                    a_fp8_g + static_cast<size_t>(m0 + row) * group_in_dim + k_off + (col16 << 4));
+                    a_fp8_g + static_cast<size_t>(m0 + row) * group_in_dim + k_off + (col16 << 4),
+                    policy_el);
             } else {
                 *reinterpret_cast<uint4*>(&s_a[stg][row][col16 << 4]) = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -322,7 +396,9 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp8_smallm_group
         __syncthreads();
 
         int stg = kt % STAGES;
-        uint32_t b_sf4 = __ldg(reinterpret_cast<const uint32_t*>(wo_a_sf_sw + b_sf_base + (static_cast<size_t>(kt) << 9)));
+        uint32_t b_sf4 = sm120_ld_u32_ef(
+            reinterpret_cast<const uint32_t*>(wo_a_sf_sw + b_sf_base + (static_cast<size_t>(kt) << 9)),
+            policy_ef);
         uint32_t a_sf4 = (r_sf < m)
             ? __ldg(reinterpret_cast<const uint32_t*>(a_sf_g + a_sf_base + (static_cast<size_t>(kt) << 9)))
             : 0x7F7F7F7Fu;
@@ -475,6 +551,9 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp4_smallm_swizz
            + static_cast<size_t>((r_sf & 127) >> 5) * 4)
         : 0;
 
+    const uint64_t policy_ef = sm120_lt_l2_evict_first();
+    const uint64_t policy_el = sm120_lt_l2_evict_last();
+
     auto issue_tile = [&](int kt, int stg) {
         const int k_off_a = kt << 7;
         const int k_off_b = kt << 6;
@@ -483,9 +562,10 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp4_smallm_swizz
             int row = idx >> 2;
             int col16 = idx & 3;
             if (cta_n0 + row < n) {
-                sm120_cp_async_16_cg(
+                sm120_cp_async_16_cg_ef(
                     &s_b[stg][row][col16 << 4],
-                    b_fp4 + static_cast<size_t>(cta_n0 + row) * k_half + k_off_b + (col16 << 4));
+                    b_fp4 + static_cast<size_t>(cta_n0 + row) * k_half + k_off_b + (col16 << 4),
+                    policy_ef);
             }
         }
 #pragma unroll
@@ -493,9 +573,10 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp4_smallm_swizz
             int row = idx >> 3;
             int col16 = idx & 7;
             if (m0 + row < m) {
-                sm120_cp_async_16_ca(
+                sm120_cp_async_16_ca_el(
                     &s_a[stg][row][col16 << 4],
-                    a_fp8 + static_cast<size_t>(m0 + row) * k + k_off_a + (col16 << 4));
+                    a_fp8 + static_cast<size_t>(m0 + row) * k + k_off_a + (col16 << 4),
+                    policy_el);
             } else {
                 *reinterpret_cast<uint4*>(&s_a[stg][row][col16 << 4]) = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -525,7 +606,9 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp4_smallm_swizz
 
         int stg = kt % STAGES;
         uint32_t b_sf4 = (bn < n)
-            ? __ldg(reinterpret_cast<const uint32_t*>(b_sf_sw + b_sf_base + (static_cast<size_t>(kt) << 9)))
+            ? sm120_ld_u32_ef(
+                reinterpret_cast<const uint32_t*>(b_sf_sw + b_sf_base + (static_cast<size_t>(kt) << 9)),
+                policy_ef)
             : 0x7F7F7F7Fu;
         uint32_t a_sf4 = (r_sf < m)
             ? __ldg(reinterpret_cast<const uint32_t*>(a_sf_sw + a_sf_base + (static_cast<size_t>(kt) << 9)))
@@ -981,7 +1064,7 @@ struct CublasLtCtx {
     cublasLtHandle_t handle = nullptr;
     void* workspace[NUM_MOE_STREAMS] = {};
     size_t ws_bytes = 8 * 1024 * 1024;           // decode (m<=16) + lazy NVFP4 slots
-    size_t ws_bytes_large_fp8 = 32 * 1024 * 1024;// SM103 optimal workspace for large prefill (m>16)
+    size_t ws_bytes_large_fp8 = 16 * 1024 * 1024;// SM120 workspace for large prefill (m>16)
     size_t ws_bytes_large_bf16 = 16 * 1024 * 1024;
     uint8_t* act_fp8 = nullptr;
     uint8_t* act_sf = nullptr;
@@ -1002,12 +1085,16 @@ struct CublasLtCtx {
     void ensure_init() {
         if (handle) return;
         cublasLtCreate(&handle);
-        // Sized for up to M=8192 across all dense FP8 GEMMs (grouped wo_a K=32768 -> 256 MiB,
-        // aux shared_w13 K=5120 -> 40 MiB <= 64 MiB, swizzled scale max 8 MiB <= 16 MiB).
-        cudaMalloc(&act_fp8, 8192ULL * 32768ULL);
-        cudaMalloc(&act_sf, 16ULL * 1024ULL * 1024ULL);
-        cudaMalloc(&act_fp8_aux, 8192ULL * 8192ULL);
-        cudaMalloc(&act_sf_aux, 16ULL * 1024ULL * 1024ULL);
+        // Wave 37-2 static workspace diet (-292 MiB/GPU: 432 -> 140 MiB):
+        // - act_fp8:     max(PREFILL_ATTN_STRIP_M=2048 * 32768, 4096 * 8192, 8192 * 6144) = 64 MiB (was 256 MiB)
+        // - act_sf:      8 groups * 2048 * 128 = 2 MiB (or 4096 * 128 * 8 = 4 MiB) -> 4 MiB (was 16 MiB)
+        // - act_fp8_aux: max(8192 * 2304 = 18 MiB dp_shared_full, 4096 * 5120 = 20 MiB) -> 20 MiB (was 64 MiB)
+        // - act_sf_aux:  8192 * 160 = 1.25 MiB -> 4 MiB (was 16 MiB)
+        // - workspace[0/2]: 16 MiB each (was 32 MiB each)
+        cudaMalloc(&act_fp8, 2048ULL * 32768ULL);
+        cudaMalloc(&act_sf, 4ULL * 1024ULL * 1024ULL);
+        cudaMalloc(&act_fp8_aux, 4096ULL * 5120ULL);
+        cudaMalloc(&act_sf_aux, 4ULL * 1024ULL * 1024ULL);
         cudaMalloc(&workspace[0], ws_bytes_large_fp8);
         cudaMalloc(&workspace[1], ws_bytes_large_bf16);
         cudaMalloc(&workspace[2], ws_bytes_large_fp8);
@@ -1734,37 +1821,53 @@ __global__ void swizzle_mxfp8_scales_kernel(
     int k,
     int k_blks,
     int pad_k) {
+    const int tid = static_cast<int>(threadIdx.x);
     const int blk = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 1)
-                  + (static_cast<int>(threadIdx.x) >> 1);
-    const int slane = static_cast<int>(threadIdx.x) & 1;
+                  + (tid >> 1);
+    const int slane = tid & 1;
     const int row = static_cast<int>(blockIdx.y);
     if (row >= m || blk >= pad_k) return;
 
     ds_pdl_wait();
-    if (blk < k_blks) {
-        if (a_fp8_raw && a_fp8_dst) {
-            const size_t byte_off = static_cast<size_t>(row) * k
-                                  + (static_cast<size_t>(blk) << 5)
-                                  + (static_cast<size_t>(slane) << 4);
-            if ((reinterpret_cast<uintptr_t>(a_fp8_raw) & 15u) == 0u) {
-                const uint4 v = __ldg(reinterpret_cast<const uint4*>(a_fp8_raw + byte_off));
-                *reinterpret_cast<uint4*>(a_fp8_dst + byte_off) = v;
-            } else {
-                const uint8_t* src = a_fp8_raw + byte_off;
-                uint8_t* dst = a_fp8_dst + byte_off;
+    if (blk < k_blks && a_fp8_raw && a_fp8_dst) {
+        const size_t byte_off = static_cast<size_t>(row) * k
+                              + (static_cast<size_t>(blk) << 5)
+                              + (static_cast<size_t>(slane) << 4);
+        if ((reinterpret_cast<uintptr_t>(a_fp8_raw) & 15u) == 0u) {
+            const uint4 v = __ldg(reinterpret_cast<const uint4*>(a_fp8_raw + byte_off));
+            *reinterpret_cast<uint4*>(a_fp8_dst + byte_off) = v;
+        } else {
+            const uint8_t* src = a_fp8_raw + byte_off;
+            uint8_t* dst = a_fp8_dst + byte_off;
 #pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    dst[i] = src[i];
-                }
+            for (int i = 0; i < 16; ++i) {
+                dst[i] = src[i];
             }
         }
-        if (slane == 0) {
-            const uint8_t sf = __ldg(a_sf_raw + static_cast<size_t>(row) * k_blks + blk);
-            a_sf_swizzled[swizzle_sf_idx(row, blk, pad_k)] = sf;
+    }
+
+    // Wave 37-2 (vLLM PR #59923): Coalesce 4 consecutive UE8M0 scale bytes into 1 uint32_t load/store
+    // when k_blks % 4 == 0 (swizzle_sf_idx(row, blk, pad_k) is 4B-aligned with blk+0..3 contiguous!).
+    if ((k_blks & 3) == 0) {
+        if (blk < k_blks && (tid & 7) == 0) {
+            const uint8_t* sf_src = a_sf_raw + static_cast<size_t>(row) * k_blks + blk;
+            uint32_t packed4;
+            if ((reinterpret_cast<uintptr_t>(sf_src) & 3u) == 0u) {
+                packed4 = __ldg(reinterpret_cast<const uint32_t*>(sf_src));
+            } else {
+                packed4 = static_cast<uint32_t>(__ldg(sf_src + 0))
+                        | (static_cast<uint32_t>(__ldg(sf_src + 1)) << 8)
+                        | (static_cast<uint32_t>(__ldg(sf_src + 2)) << 16)
+                        | (static_cast<uint32_t>(__ldg(sf_src + 3)) << 24);
+            }
+            *reinterpret_cast<uint32_t*>(a_sf_swizzled + swizzle_sf_idx(row, blk, pad_k)) = packed4;
         }
     } else if (slane == 0) {
         // Fill trailing pad_k columns (when k_blks % 4 != 0) with unit scale 2^0 (UE8M0 = 127).
-        a_sf_swizzled[swizzle_sf_idx(row, blk, pad_k)] = 127u;
+        const uint8_t sf = (blk < k_blks)
+            ? __ldg(a_sf_raw + static_cast<size_t>(row) * k_blks + blk)
+            : 127u;
+        a_sf_swizzled[swizzle_sf_idx(row, blk, pad_k)] = sf;
     }
     ds_pdl_trigger();
 }
@@ -2157,6 +2260,86 @@ __global__ void rmsnorm_act_quant_mxfp8_swizzled_kernel(
     }
 }
 
+static int cublaslt_rmsnorm_mxfp8_gemm_bf16_impl(
+    const uint16_t* a_bf16,
+    int in_stride,
+    const uint16_t* norm_w,
+    const uint8_t* b_fp8,
+    const uint8_t* b_scale_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    float eps,
+    bool use_aux,
+    ds_stream_t stream) {
+    if (m <= 0 || n <= 0) return 0;
+    lt_ctx().ensure_init();
+    auto st = static_cast<cudaStream_t>(stream);
+
+    uint8_t* a_fp8 = use_aux ? lt_ctx().act_fp8_aux : lt_ctx().act_fp8;
+    uint8_t* a_sf = use_aux ? lt_ctx().act_sf_aux : lt_ctx().act_sf;
+    void* ws = use_aux ? lt_ctx().workspace[2] : lt_ctx().workspace[0];
+
+    int k_blks = k >> 5;
+    int pad_k = ((k_blks + 3) / 4) * 4;
+    if (k == 1280 && (in_stride & 7) == 0) {
+        ds_launch_pdl(
+            rmsnorm_act_quant_mxfp8_1280_v160_kernel, m, 160, 0, st,
+            a_bf16, in_stride, norm_w, a_fp8, a_sf, pad_k, eps);
+    } else if (k == 1280) {
+        rmsnorm_act_quant_mxfp8_1280_kernel<<<m, 640, 0, st>>>(
+            a_bf16, in_stride, norm_w, a_fp8, a_sf, pad_k, eps);
+    } else {
+        rmsnorm_act_quant_mxfp8_swizzled_kernel<<<m, 256, 0, st>>>(
+            a_bf16, norm_w, a_fp8, a_sf, k, pad_k, eps);
+    }
+
+#ifndef DS_ENABLE_TCGEN05
+    if (m <= 16 && (n & 7) == 0 && (k & 31) == 0) {
+        return static_cast<int>(launch_sm120_mxfp8_smallm_swizzled(
+            a_fp8, a_sf, b_fp8, b_scale_swizzled, c_bf16, m, n, k, st));
+    }
+#endif
+
+    size_t ws_sz = (m <= 16) ? lt_ctx().ws_bytes : lt_ctx().ws_bytes_large_fp8;
+    uint64_t key = make_key(use_aux ? 5 : 1, m, n, k, 1);
+    auto& plan = lt_ctx().plans[key];
+    if (!plan.valid) {
+        cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+        cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
+        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
+        const void* sa_init = b_scale_swizzled;
+        const void* sb_ptr = a_sf;
+        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sa_init, sizeof(sa_init));
+        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sb_ptr, sizeof(sb_ptr));
+
+        cublasLtMatrixLayoutCreate(&plan.lA, CUDA_R_8F_E4M3, k, n, k);
+        cublasLtMatrixLayoutCreate(&plan.lB, CUDA_R_8F_E4M3, k, m, k);
+        cublasLtMatrixLayoutCreate(&plan.lC, CUDA_R_16BF, n, m, n);
+
+        bool ok = false;
+        plan.algo = select_best_lt_algo(
+            lt_ctx().handle, plan.desc, plan.lA, plan.lB, plan.lC,
+            b_fp8, a_fp8, c_bf16, ws, ws_sz, st, &ok);
+        if (!ok) return -100;
+        plan.valid = true;
+    }
+
+    const void* sa_ptr = b_scale_swizzled;
+    cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sa_ptr, sizeof(sa_ptr));
+    float alpha = 1.0f, beta = 0.0f;
+    return static_cast<int>(cublasLtMatmul(
+        lt_ctx().handle, plan.desc, &alpha,
+        b_fp8, plan.lA, a_fp8, plan.lB, &beta,
+        c_bf16, plan.lC, c_bf16, plan.lC,
+        &plan.algo, ws, ws_sz, st));
+}
+
 int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
     const uint16_t* a_bf16,
     int in_stride,
@@ -2169,67 +2352,8 @@ int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
     int k,
     float eps,
     ds_stream_t stream) {
-    if (m <= 0 || n <= 0) return 0;
-    lt_ctx().ensure_init();
-    auto st = static_cast<cudaStream_t>(stream);
-
-    int k_blks = k >> 5;
-    int pad_k = ((k_blks + 3) / 4) * 4;
-    if (k == 1280 && (in_stride & 7) == 0) {
-        ds_launch_pdl(
-            rmsnorm_act_quant_mxfp8_1280_v160_kernel, m, 160, 0, st,
-            a_bf16, in_stride, norm_w, lt_ctx().act_fp8, lt_ctx().act_sf, pad_k, eps);
-    } else if (k == 1280) {
-        rmsnorm_act_quant_mxfp8_1280_kernel<<<m, 640, 0, st>>>(
-            a_bf16, in_stride, norm_w, lt_ctx().act_fp8, lt_ctx().act_sf, pad_k, eps);
-    } else {
-        rmsnorm_act_quant_mxfp8_swizzled_kernel<<<m, 256, 0, st>>>(
-            a_bf16, norm_w, lt_ctx().act_fp8, lt_ctx().act_sf, k, pad_k, eps);
-    }
-
-#ifndef DS_ENABLE_TCGEN05
-    if (m <= 16 && (n & 7) == 0 && (k & 31) == 0) {
-        return static_cast<int>(launch_sm120_mxfp8_smallm_swizzled(
-            lt_ctx().act_fp8, lt_ctx().act_sf, b_fp8, b_scale_swizzled, c_bf16, m, n, k, st));
-    }
-#endif
-
-    size_t ws_sz = (m <= 16) ? lt_ctx().ws_bytes : lt_ctx().ws_bytes_large_fp8;
-    uint64_t key = make_key(1, m, n, k, 1);
-    auto& plan = lt_ctx().plans[key];
-    if (!plan.valid) {
-        cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-        cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
-        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
-        const void* sa_init = b_scale_swizzled;
-        const void* sb_ptr = lt_ctx().act_sf;
-        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sa_init, sizeof(sa_init));
-        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sb_ptr, sizeof(sb_ptr));
-
-        cublasLtMatrixLayoutCreate(&plan.lA, CUDA_R_8F_E4M3, k, n, k);
-        cublasLtMatrixLayoutCreate(&plan.lB, CUDA_R_8F_E4M3, k, m, k);
-        cublasLtMatrixLayoutCreate(&plan.lC, CUDA_R_16BF, n, m, n);
-
-        bool ok = false;
-        plan.algo = select_best_lt_algo(
-            lt_ctx().handle, plan.desc, plan.lA, plan.lB, plan.lC,
-            b_fp8, lt_ctx().act_fp8, c_bf16, lt_ctx().workspace[0], ws_sz, st, &ok);
-        if (!ok) return -100;
-        plan.valid = true;
-    }
-
-    const void* sa_ptr = b_scale_swizzled;
-    cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sa_ptr, sizeof(sa_ptr));
-    float alpha = 1.0f, beta = 0.0f;
-    return static_cast<int>(cublasLtMatmul(
-        lt_ctx().handle, plan.desc, &alpha,
-        b_fp8, plan.lA, lt_ctx().act_fp8, plan.lB, &beta,
-        c_bf16, plan.lC, c_bf16, plan.lC,
-        &plan.algo, lt_ctx().workspace[0], ws_sz, st));
+    return cublaslt_rmsnorm_mxfp8_gemm_bf16_impl(
+        a_bf16, in_stride, norm_w, b_fp8, b_scale_swizzled, c_bf16, m, n, k, eps, false, stream);
 }
 
 int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16(
@@ -2243,8 +2367,23 @@ int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16(
     int k,
     float eps,
     ds_stream_t stream) {
-    return ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-        a_bf16, k, norm_w, b_fp8, b_scale_swizzled, c_bf16, m, n, k, eps, stream);
+    return cublaslt_rmsnorm_mxfp8_gemm_bf16_impl(
+        a_bf16, k, norm_w, b_fp8, b_scale_swizzled, c_bf16, m, n, k, eps, false, stream);
+}
+
+int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_aux(
+    const uint16_t* a_bf16,
+    const uint16_t* norm_w,
+    const uint8_t* b_fp8,
+    const uint8_t* b_scale_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    float eps,
+    ds_stream_t stream) {
+    return cublaslt_rmsnorm_mxfp8_gemm_bf16_impl(
+        a_bf16, k, norm_w, b_fp8, b_scale_swizzled, c_bf16, m, n, k, eps, true, stream);
 }
 
 int ds_cublaslt_bf16_gemm_bf16(
@@ -2553,7 +2692,7 @@ int ds_cublaslt_mxfp8_gemm_bf16_kslice(
             c_bf16, 0, static_cast<size_t>(m) * n * sizeof(uint16_t), st));
     }
 #ifndef DS_ENABLE_TCGEN05
-    if (m <= 16 && (n & 7) == 0 && (k_full & 127) == 0 && (k_start & 127) == 0 && (k_len & 127) == 0) {
+    if (m <= 256 && (n & 7) == 0 && (k_full & 127) == 0 && (k_start & 127) == 0 && (k_len & 127) == 0) {
         lt_ctx().ensure_init();
         int k_blks_a = k_len >> 5;
         int pad_k_a = ((k_blks_a + 3) / 4) * 4;
@@ -2565,6 +2704,13 @@ int ds_cublaslt_mxfp8_gemm_bf16_kslice(
             act_quant_mxfp8_swizzled_kernel, qgrid, blks_per_cta * 4, 0, st,
             a_bf16, lt_ctx().act_fp8, lt_ctx().act_sf, m, k_len, pad_k_a);
         if (qerr != cudaSuccess) return static_cast<int>(qerr);
+        if (m > 16 && (n & 31) == 0) {
+            dim3 grid(n >> 5, (m + 15) >> 4);
+            return static_cast<int>(ds_launch_pdl(
+                sm120_mxfp8_smallm_swizzled_sk_kernel<4, 1, 4>, grid, 128, 0, st,
+                lt_ctx().act_fp8, lt_ctx().act_sf, b_fp8, b_scale_swizzled, c_bf16,
+                m, n, k_len, pad_k_a, k_full, k_start, pad_k_b, n));
+        }
         dim3 grid(n >> 3, (m + 15) >> 4);
         return static_cast<int>(ds_launch_pdl(
             sm120_mxfp8_smallm_swizzled_sk_kernel<1, 4, 4>, grid, 128, 0, st,

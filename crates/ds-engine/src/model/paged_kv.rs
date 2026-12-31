@@ -179,8 +179,12 @@ impl KvPageTableCore {
         }
     }
 
-    /// CPU fixture for exercising the allocator without device transfers.
-    #[cfg(test)]
+    /// Ensures `(slot, logical_page)` is mapped and exclusively owned (`refcount == 1`) without
+    /// device transfers (CPU fixture / unit tests).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `(slot, logical_page)` is out of bounds or the source is quarantined.
     pub fn ensure_writable_page(
         &mut self,
         page_table: &mut [i32],
@@ -201,12 +205,22 @@ impl KvPageTableCore {
         enqueue: impl FnOnce(u32, u32) -> Result<()>,
         drain: impl FnOnce() -> Result<()>,
     ) -> Result<PageEnsureResult> {
-        ensure!(self.quarantined_fork.is_none(), "KV source requires teardown after a failed stream drain");
-        debug_assert!(
+        ensure!(
+            self.quarantined_fork.is_none(),
+            "KV source requires teardown after a failed stream drain"
+        );
+        ensure!(
             slot < self.max_batch && logical_page < self.max_pages,
-            "page-table index out of bounds: slot={slot} logical_page={logical_page}"
+            "page-table index out of bounds: slot={slot} max_batch={} logical_page={logical_page} max_pages={}",
+            self.max_batch,
+            self.max_pages
         );
         let pt_idx = slot * self.max_pages + logical_page;
+        ensure!(
+            pt_idx < page_table.len(),
+            "page-table index {pt_idx} out of bounds for len {}",
+            page_table.len()
+        );
         let cur = page_table[pt_idx];
         Ok(if cur < 0 {
             let Some(new_p) = self.alloc_page() else {
@@ -264,19 +278,34 @@ impl KvPageTableCore {
         slot: usize,
         comp_len: usize,
     ) -> Result<Vec<u32>> {
+        ensure!(
+            slot < self.max_batch,
+            "save_snapshot_pages slot ({slot}) >= max_batch ({})",
+            self.max_batch
+        );
         let n_pages = comp_len.div_ceil(KV_PAGE_SIZE);
         ensure!(
             n_pages <= self.max_pages,
             "save_snapshot_pages n_pages ({n_pages}) > max_pages ({})",
             self.max_pages
         );
-        let row = &page_table[slot * self.max_pages..slot * self.max_pages + n_pages];
-        let mut out = Vec::with_capacity(n_pages);
-        for (lp, &phys_i) in row.iter().enumerate() {
-            ensure!(
-                phys_i >= 0,
+        let row_start = slot.saturating_mul(self.max_pages);
+        let row_end = row_start.saturating_add(n_pages);
+        ensure!(
+            row_end <= page_table.len(),
+            "save_snapshot_pages slice [{row_start}..{row_end}] out of bounds for page_table len {}",
+            page_table.len()
+        );
+        let row = &page_table[row_start..row_end];
+        // A failed save returns no page list for the caller to release. Check the
+        // entire span before acquiring the first reference or updating statistics.
+        if let Some(lp) = row.iter().position(|&phys| phys < 0) {
+            anyhow::bail!(
                 "save_snapshot_pages: slot {slot} logical page {lp} is unmapped (comp_len={comp_len})"
             );
+        }
+        let mut out = Vec::with_capacity(n_pages);
+        for &phys_i in row {
             let phys = u32::try_from(phys_i).expect("checked non-negative");
             self.retain_page(phys);
             self.total_zero_copy_shares = self.total_zero_copy_shares.saturating_add(1);
@@ -298,6 +327,15 @@ impl KvPageTableCore {
         snap_pages: &[u32],
         comp_len: usize,
     ) -> Result<()> {
+        ensure!(
+            self.quarantined_fork.is_none(),
+            "KV source requires teardown after a failed stream drain"
+        );
+        ensure!(
+            slot < self.max_batch,
+            "restore_snapshot_pages: slot {slot} >= max_batch {}",
+            self.max_batch
+        );
         let n_pages = comp_len.div_ceil(KV_PAGE_SIZE);
         ensure!(
             n_pages <= snap_pages.len() && n_pages <= self.max_pages,
@@ -680,6 +718,10 @@ impl PagedKvSource {
         n_pages: usize,
         stream: &CudaStream,
     ) -> Result<Option<Vec<u32>>> {
+        ensure!(
+            self.core.quarantined_fork.is_none(),
+            "KV source requires teardown after a failed stream drain"
+        );
         if n_pages == 0 {
             return Ok(Some(Vec::new()));
         }
@@ -819,6 +861,50 @@ mod tests {
     }
 
     #[test]
+    fn failed_snapshot_save_leaves_no_partial_references() {
+        for hole in 0..4 {
+            let mut core = KvPageTableCore::new(2, 4, 4, 4).unwrap();
+            let mut table = [-1; 8];
+            for lp in 0..4 {
+                if lp != hole {
+                    core.ensure_writable_page(&mut table, 1, lp);
+                }
+            }
+            let len = 3 * KV_PAGE_SIZE + 1;
+            let before = table;
+            assert!(
+                core.save_snapshot_pages(&table, 1, len).is_err(),
+                "snapshot save with unmapped hole={hole} must fail"
+            );
+            assert_eq!(
+                table, before,
+                "failed snapshot save must not mutate page table (hole={hole})"
+            );
+            assert_conservation(&core, &table, &[]);
+            assert_eq!(
+                core.total_zero_copy_shares, 0,
+                "failed snapshot save must not increment share counter (hole={hole})"
+            );
+
+            core.ensure_writable_page(&mut table, 1, hole);
+            let pages = core.save_snapshot_pages(&table, 1, len).unwrap();
+            assert_eq!(
+                pages.len(),
+                4,
+                "complete snapshot save must return all 4 pages (hole={hole})"
+            );
+            core.release_slot(&mut table, 1);
+            assert_conservation(&core, &table, std::slice::from_ref(&pages));
+            core.release_snapshot_pages(&pages);
+            assert_eq!(
+                core.free_pages(),
+                4,
+                "all 4 pages must be reclaimed after slot + snapshot release (hole={hole})"
+            );
+        }
+    }
+
+    #[test]
     fn paged_kv_refcount_share_cow_and_reclaim() {
         let max_batch = 4;
         let max_pages = 8;
@@ -927,7 +1013,7 @@ mod tests {
                 0,
                 0,
                 |old, new| {
-                    assert_eq!((old, new), (0, 1));
+                    assert_eq!((old, new), (0, 1), "fork must pair existing page 0 with fresh page 1");
                     anyhow::bail!("index copy rejected after main copy")
                 },
                 || {
@@ -936,26 +1022,41 @@ mod tests {
                     Ok(())
                 },
             );
-            assert!(result.is_err());
-            assert!(drained);
-            assert_eq!(table, [0]);
-            assert_eq!(core.total_cow_forks, 0);
+            assert!(result.is_err(), "failed D2D fork copy must return Err (drain_fails={drain_fails})");
+            assert!(drained, "failed D2D fork copy must drain stream (drain_fails={drain_fails})");
+            assert_eq!(table, [0], "failed D2D fork copy must preserve original page mapping");
+            assert_eq!(core.total_cow_forks, 0, "failed D2D fork copy must not increment cow counter");
             if drain_fails {
-                assert_eq!(core.quarantined_fork, Some((0, 1)));
-                assert!(core.try_ensure_writable_page(
-                    &mut table, 0, 0, |_, _| Ok(()), || Ok(())
-                ).is_err());
+                assert_eq!(
+                    core.quarantined_fork,
+                    Some((0, 1)),
+                    "failed drain must quarantine both physical pages"
+                );
+                assert!(
+                    core.try_ensure_writable_page(&mut table, 0, 0, |_, _| Ok(()), || Ok(()))
+                        .is_err(),
+                    "quarantined KV source must reject subsequent writes"
+                );
                 core.release_slot(&mut table, 0);
                 core.release_snapshot_pages(&snap);
-                assert_eq!(core.free_pages(), 0);
-                assert_eq!((core.refcount(0), core.refcount(1)), (1, 1));
+                assert_eq!(core.free_pages(), 0, "quarantined pages must stay off free list");
+                assert_eq!(
+                    (core.refcount(0), core.refcount(1)),
+                    (1, 1),
+                    "quarantined pages must remain pinned with refcount 1"
+                );
             } else {
                 assert_conservation(&core, &table, std::slice::from_ref(&snap));
-                assert_eq!(core.free_pages(), 1);
-                let retry = core.try_ensure_writable_page(
-                    &mut table, 0, 0, |_, _| Ok(()), || panic!("unexpected drain")
-                ).unwrap();
-                assert!(matches!(retry, PageEnsureResult::Ready { cow_forked: Some((0, 1)), .. }));
+                assert_eq!(core.free_pages(), 1, "drained failed fork must reclaim new page");
+                let retry = core
+                    .try_ensure_writable_page(&mut table, 0, 0, |_, _| Ok(()), || {
+                        panic!("unexpected drain")
+                    })
+                    .unwrap();
+                assert!(
+                    matches!(retry, PageEnsureResult::Ready { cow_forked: Some((0, 1)), .. }),
+                    "subsequent fork after clean drain must succeed"
+                );
                 assert_conservation(&core, &table, &[snap]);
             }
         }
@@ -1014,7 +1115,10 @@ mod tests {
             for c in start_c..start_c + n {
                 let lp = c >> KV_PAGE_SHIFT;
                 let copy_n = if (c & KV_PAGE_MASK) == 0 { 0 } else { KV_PAGE_SIZE };
-                assert!(pkv.ensure_writable_page(slot, lp, copy_n, &stream).unwrap());
+                assert!(
+                    pkv.ensure_writable_page(slot, lp, copy_n, &stream).unwrap(),
+                    "ensure writable KV page for slot={slot} lp={lp}"
+                );
             }
             let raw_k = ds_cuda::DeviceBuf::from_slice(&vec![val; n * idx_dim], &stream).unwrap();
             let lat_bits = half::bf16::from_f32(val).to_bits();

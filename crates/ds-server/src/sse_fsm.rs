@@ -199,7 +199,7 @@ pub enum SseInput {
     reason = "pure output alphabet of the stream machine; each variant maps to exactly one verified effect class of `specs/ResponsesSse.tla`"
 )]
 pub enum SseEffect {
-    /// Emit one sequenced SSE event frame.
+    /// Emit one sequenced SSE event frame with a dynamic JSON body (lifecycle / item boundaries).
     Event {
         /// `OpenAI` SSE `type` of the event.
         event_type: &'static str,
@@ -208,8 +208,95 @@ pub enum SseEffect {
         /// JSON body of the event.
         body: Value,
     },
+    /// Hot-path `response.output_text.delta` frame (serialized via typed struct without `Value::Object`).
+    OutputTextDelta {
+        /// Monotonic per-response sequence number.
+        sequence_number: u64,
+        /// Stable `msg_...` id of the open message item.
+        item_id: String,
+        /// Zero-based output item index.
+        output_index: u32,
+        /// Incremental UTF-8 text delta.
+        delta: String,
+    },
+    /// Hot-path `response.reasoning_text.delta` frame (serialized via typed struct without `Value::Object`).
+    ReasoningTextDelta {
+        /// Monotonic per-response sequence number.
+        sequence_number: u64,
+        /// Stable `rs_...` id of the open reasoning item.
+        item_id: String,
+        /// Zero-based output item index.
+        output_index: u32,
+        /// Incremental UTF-8 reasoning delta.
+        delta: String,
+    },
+    /// Hot-path `response.function_call_arguments.delta` frame (serialized via typed struct without `Value::Object`).
+    FunctionCallArgsDelta {
+        /// Monotonic per-response sequence number.
+        sequence_number: u64,
+        /// Stable `fc_...` id of the open function-call item.
+        item_id: String,
+        /// Zero-based output item index.
+        output_index: u32,
+        /// Incremental JSON argument fragment.
+        delta: String,
+    },
     /// Emit the terminal `data: [DONE]` frame.
     DoneFrame,
+}
+
+/// Typed zero-map-alloc SSE frame payload for `response.output_text.delta`.
+#[derive(Debug, Clone, Serialize)]
+pub struct OutputTextDeltaPayload<'a> {
+    #[serde(rename = "type")]
+    /// `OpenAI` SSE `type` (`"response.output_text.delta"`).
+    pub event_type: &'static str,
+    /// Monotonic per-response sequence number.
+    pub sequence_number: u64,
+    /// Stable `msg_...` id of the open message item.
+    pub item_id: &'a str,
+    /// Zero-based output item index.
+    pub output_index: u32,
+    /// Zero-based content part index.
+    pub content_index: u32,
+    /// Incremental UTF-8 text delta.
+    pub delta: &'a str,
+    /// Empty logprobs array required by the `OpenAI` Responses SSE schema.
+    pub logprobs: &'static [()],
+}
+
+/// Typed zero-map-alloc SSE frame payload for `response.reasoning_text.delta`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReasoningTextDeltaPayload<'a> {
+    #[serde(rename = "type")]
+    /// `OpenAI` SSE `type` (`"response.reasoning_text.delta"`).
+    pub event_type: &'static str,
+    /// Monotonic per-response sequence number.
+    pub sequence_number: u64,
+    /// Stable `rs_...` id of the open reasoning item.
+    pub item_id: &'a str,
+    /// Zero-based output item index.
+    pub output_index: u32,
+    /// Zero-based content part index.
+    pub content_index: u32,
+    /// Incremental UTF-8 reasoning delta.
+    pub delta: &'a str,
+}
+
+/// Typed zero-map-alloc SSE frame payload for `response.function_call_arguments.delta`.
+#[derive(Debug, Clone, Serialize)]
+pub struct FunctionCallArgsDeltaPayload<'a> {
+    #[serde(rename = "type")]
+    /// `OpenAI` SSE `type` (`"response.function_call_arguments.delta"`).
+    pub event_type: &'static str,
+    /// Monotonic per-response sequence number.
+    pub sequence_number: u64,
+    /// Stable `fc_...` id of the open function-call item.
+    pub item_id: &'a str,
+    /// Zero-based output item index.
+    pub output_index: u32,
+    /// Incremental JSON argument fragment.
+    pub delta: &'a str,
 }
 
 #[derive(Serialize)]
@@ -235,6 +322,18 @@ impl Debug for SequencedSsePayload<'_> {
 }
 
 impl SseEffect {
+    /// `OpenAI` SSE `event:` name for this effect, or `None` for `[DONE]`.
+    #[must_use]
+    pub const fn event_type(&self) -> Option<&'static str> {
+        match self {
+            Self::Event { event_type, .. } => Some(event_type),
+            Self::OutputTextDelta { .. } => Some("response.output_text.delta"),
+            Self::ReasoningTextDelta { .. } => Some("response.reasoning_text.delta"),
+            Self::FunctionCallArgsDelta { .. } => Some("response.function_call_arguments.delta"),
+            Self::DoneFrame => None,
+        }
+    }
+
     /// Serialize one sequenced SSE frame payload to JSON.
     ///
     /// # Errors
@@ -508,21 +607,21 @@ impl SseMachine {
         match input {
             SseInput::EmitCreated => self.on_created(&mut out),
             SseInput::EmitInProgress => self.on_in_progress(&mut out),
-            SseInput::ReasoningDelta(delta) => self.on_reasoning_delta(&mut out, &delta),
+            SseInput::ReasoningDelta(delta) => self.on_reasoning_delta(&mut out, delta),
             SseInput::ReasoningDone => self.on_reasoning_done(&mut out),
-            SseInput::TextDelta(delta) => self.on_text_delta(&mut out, &delta),
+            SseInput::TextDelta(delta) => self.on_text_delta(&mut out, delta),
             SseInput::ToolCall {
                 call_id,
                 name,
                 arguments,
             } => {
-                self.on_tool_call(&mut out, call_id, name, &arguments);
+                self.on_tool_call(&mut out, call_id, name, arguments);
             }
             SseInput::ToolCallStart { call_id, name } => {
                 self.on_tool_call_start(&mut out, call_id, name);
             }
             SseInput::ToolCallArgsDelta(delta) => {
-                self.on_tool_call_args_delta(&mut out, &delta);
+                self.on_tool_call_args_delta(&mut out, delta);
             }
             SseInput::ToolCallDone => {
                 self.on_tool_call_done(&mut out);
@@ -565,7 +664,7 @@ impl SseMachine {
     }
 
     /// Append reasoning delda text, opening a reasoning item when needed.
-    fn on_reasoning_delta(&mut self, out: &mut Vec<SseEffect>, delta: &str) {
+    fn on_reasoning_delta(&mut self, out: &mut Vec<SseEffect>, delta: String) {
         if self.lifecycle != Lifecycle::InProgress || delta.is_empty() {
             return;
         }
@@ -598,18 +697,15 @@ impl SseMachine {
             ref mut text,
         } = self.open_item
         {
-            text.push_str(delta);
-            let iid = item_id.clone();
-            self.push_event(
-                out,
-                "response.reasoning_text.delta",
-                json!({
-                    "item_id": iid,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "delta": delta,
-                }),
-            );
+            text.push_str(&delta);
+            let seq = self.seq_num;
+            self.seq_num += 1;
+            out.push(SseEffect::ReasoningTextDelta {
+                sequence_number: seq,
+                item_id: item_id.clone(),
+                output_index,
+                delta,
+            });
         }
     }
 
@@ -624,7 +720,7 @@ impl SseMachine {
     }
 
     /// Append message delda text, opening a message item when needed.
-    fn on_text_delta(&mut self, out: &mut Vec<SseEffect>, delta: &str) {
+    fn on_text_delta(&mut self, out: &mut Vec<SseEffect>, delta: String) {
         if self.lifecycle != Lifecycle::InProgress || delta.is_empty() {
             return;
         }
@@ -666,20 +762,16 @@ impl SseMachine {
             ref mut text,
         } = self.open_item
         {
-            text.push_str(delta);
-            self.final_text.push_str(delta);
-            let iid = item_id.clone();
-            self.push_event(
-                out,
-                "response.output_text.delta",
-                json!({
-                    "item_id": iid,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "delta": delta,
-                    "logprobs": [],
-                }),
-            );
+            text.push_str(&delta);
+            self.final_text.push_str(&delta);
+            let seq = self.seq_num;
+            self.seq_num += 1;
+            out.push(SseEffect::OutputTextDelta {
+                sequence_number: seq,
+                item_id: item_id.clone(),
+                output_index,
+                delta,
+            });
         }
     }
 
@@ -714,7 +806,7 @@ impl SseMachine {
     }
 
     /// Stream one JSON argument fragment for the currently open function-call item.
-    fn on_tool_call_args_delta(&mut self, out: &mut Vec<SseEffect>, delta: &str) {
+    fn on_tool_call_args_delta(&mut self, out: &mut Vec<SseEffect>, delta: String) {
         if self.lifecycle != Lifecycle::InProgress || delta.is_empty() {
             return;
         }
@@ -725,17 +817,15 @@ impl SseMachine {
             ..
         } = self.open_item
         {
-            arguments.push_str(delta);
-            let iid = item_id.clone();
-            self.push_event(
-                out,
-                "response.function_call_arguments.delta",
-                json!({
-                    "item_id": iid,
-                    "output_index": output_index,
-                    "delta": delta,
-                }),
-            );
+            arguments.push_str(&delta);
+            let seq = self.seq_num;
+            self.seq_num += 1;
+            out.push(SseEffect::FunctionCallArgsDelta {
+                sequence_number: seq,
+                item_id: item_id.clone(),
+                output_index,
+                delta,
+            });
         }
     }
 
@@ -750,7 +840,7 @@ impl SseMachine {
     }
 
     /// Emit one complete function-call item: added, arguments delda, done.
-    fn on_tool_call(&mut self, out: &mut Vec<SseEffect>, call_id: String, name: String, arguments: &str) {
+    fn on_tool_call(&mut self, out: &mut Vec<SseEffect>, call_id: String, name: String, arguments: String) {
         if self.lifecycle != Lifecycle::InProgress {
             return;
         }
@@ -809,13 +899,7 @@ mod tests {
 
         let e2 = m.step(SseInput::ReasoningDelta("hmm".into()));
         assert!(matches!(m.open_item(), OpenItem::Reasoning { output_index: 1, .. }));
-        let names: Vec<&str> = e2
-            .iter()
-            .filter_map(|e| match e {
-                SseEffect::Event { event_type, .. } => Some(*event_type),
-                SseEffect::DoneFrame => None,
-            })
-            .collect();
+        let names: Vec<&str> = e2.iter().filter_map(SseEffect::event_type).collect();
         assert_eq!(
             names,
             vec![

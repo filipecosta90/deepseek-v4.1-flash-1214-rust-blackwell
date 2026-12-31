@@ -9,7 +9,8 @@ use std::collections::{HashMap, VecDeque};
 use crate::alined::alined_slice;
 use crate::nums::{
     addr_ptr_mut, count_i32, dim_i16, id_f32, id_usize, idx_usize, ptr_usize,
-    ptr_usize_mut, size_f32, size_f64, token_u32, wide_f32,};
+    ptr_usize_mut, size_f32, size_f64, token_u32, wide_f32, wide_f64,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -101,7 +102,8 @@ use half::bf16;
 use tracing::info;
 
 use self::arena_color::{
-    ArenaPlan, ArenaSlice, decode_indexer_row_tile_plan, plan_prefill_arena, plan_scratch_arena,
+    ArenaPlan, ArenaSlice, decode_indexer_row_tile_plan, plan_prefill_arena_with_partials,
+    plan_scratch_arena,
 };
 
 /// Global water-filling `HBM3e` routed-expert budget across all 40 hidden layers (`40 * 321 = 12,840`).
@@ -143,18 +145,261 @@ pub const DP_MAX_LOCAL_BATCH: usize = 2048;
 pub const PREFILL_MAX_M: usize = 8192;
 
 /// Sub-strip token width for attention, Engram, shared expert, and cuBLASLt GEMMs inside
-/// `forward_real_prefill_large` so strip buffers (`q_or_shared`, `act_fp8`, `HC_PARTIALS_CAP`,
-/// `sub_out`, `gate_logits`) run at 1024 tokens (8 strips per M=8192 chunk -> higher cuBLASLt
-/// MFU & 2x fewer launches) while routed `MXFP4` `MoE` executes across the full `M <= 8192` chunk!
-pub const PREFILL_ATTN_STRIP_M: usize = 8192;
-/// Trailing token cap for `DSpark` KV seeding on large prefill chunks (covers `WINDOW_RING_CAP=256`).
+/// `forward_real_prefill_large` (`2048` saturates Blackwell Tensor Cores at full MFU while cutting
+/// the colored transient prefill arena from `960 MiB` -> `223 MiB` on multi-GPU `EP=N`!).
+pub const PREFILL_ATTN_STRIP_M: usize = 2048;
+/// Trailing token cap for `DSpark` KV seeding on large prefill chunks (covers `WINDOW_RING_CAP`).
 const PREFILL_DSPARK_TAIL_M: usize = 512;
 
-/// Compact rolling per-layer prefill sliding-window ring capacity: `8448` is at least
-/// `SLIDING_WINDOW` (`128`) plus `PREFILL_ATTN_STRIP_M` (`8192`) = `8320`, and an exact
-/// of both `128` (`PREFIX_WIN_BLOCK`) and `256` (`WINDOW_RING_CAP`). Inline `WindowBlock`
-/// `D2H` capture saves 128-token blocks cleanly with `prefill_win_kv` at only 4.25 MiB!
+/// Compact rolling per-layer prefill sliding-window ring capacity: `8448` (`66 * 128`, `4.25 MiB/GPU`)
+/// covers `SLIDING_WINDOW` (`128`) plus `PREFILL_MAX_M` (`8192`) for Wave 39B 8K / CP4 prefill,
+/// and stays an exact multiple of `128` (`PREFIX_WIN_BLOCK`, 66 blocks) with zero wraparound!
 const PREFILL_WIN_RING: usize = 8448;
+
+/// Wave 38A: Dedicated non-owner mirror slots per GPU for Mirrored-KV Narrow `TP=2/4` decode.
+pub(crate) const NARROW_MAX_SLOTS: usize = 32;
+
+/// Wave 38A: Gate for Mirrored-KV Narrow `TP=2/4` decode (`SAGE_NARROW_TP`, default ON).
+#[inline]
+pub(crate) fn narrow_tp_env_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_NARROW_TP")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// Wave 38A / Wave 39B: Per-global-slot replica metadata for an active Mirrored-KV Narrow `TP=2/4` sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NarrowMirrorEntry {
+    /// Offset in `0..narrow_max_slots`; actual local slot on non-owner ranks is `mirror_base + mirror_idx`.
+    pub mirror_idx: usize,
+    /// Exclusive next token position mirrored across all ranks (`[0..synced_pos)` is bit-identical).
+    pub synced_pos: usize,
+    /// Per-slot minimum valid decoder SWA position mirrored onto non-owner ranks.
+    pub dec_min_win_pos: usize,
+    /// Wave 39B: Inclusive..exclusive token range `[lo, hi)` whose `ratio = 2` (`paged_kv[0..3]`)
+    /// compressed KV pages are guaranteed mapped & exclusively writable (`refcount == 1`) on ALL ranks.
+    pub writable_r2: (usize, usize),
+    /// Wave 39B: Inclusive..exclusive token range `[lo, hi)` whose `ratio = 1` (`paged_kv[3]`)
+    /// compressed KV pages are guaranteed mapped & exclusively writable (`refcount == 1`) on ALL ranks.
+    pub writable_r1: (usize, usize),
+}
+
+impl NarrowMirrorEntry {
+    /// Resets cached per-rank writable KV page bounds (called on alloc/resync/reset).
+    #[inline]
+    pub(crate) fn reset_writable(&mut self) {
+        self.writable_r2 = (0, 0);
+        self.writable_r1 = (0, 0);
+    }
+
+    /// Exclusive upper bound across all 4 KV sources (`min(writable_r2.1, writable_r1.1)`).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn writable_until_pos(&self) -> usize {
+        self.writable_r2.1.min(self.writable_r1.1)
+    }
+
+    /// Returns `true` iff every KV source that will write at `pos` already has an exclusively
+    /// writable (`refcount == 1`) page mapped on ALL ranks.
+    #[inline]
+    pub(crate) fn covers_pos(&self, pos: usize, need_r2: bool, need_r1: bool) -> bool {
+        let ok_r2 = !need_r2 || (pos >= self.writable_r2.0 && pos < self.writable_r2.1);
+        let ok_r1 = !need_r1 || (pos >= self.writable_r1.0 && pos < self.writable_r1.1);
+        ok_r2 && ok_r1
+    }
+
+    /// Records that the page(s) written at `pos` are now mapped & exclusively writable on ALL ranks.
+    #[inline]
+    pub(crate) fn mark_pos_writable(&mut self, pos: usize, wrote_r2: bool, wrote_r1: bool) {
+        #[inline]
+        fn extend_range(range: &mut (usize, usize), lo: usize, hi: usize) {
+            if range.0 == range.1 {
+                *range = (lo, hi);
+            } else if lo <= range.1 && hi >= range.0 {
+                range.0 = range.0.min(lo);
+                range.1 = range.1.max(hi);
+            } else {
+                *range = (lo, hi);
+            }
+        }
+        if wrote_r2 {
+            let p2 = 2 * KV_PAGE_SIZE;
+            let lo = (pos / p2) * p2;
+            extend_range(&mut self.writable_r2, lo, lo + p2);
+        }
+        if wrote_r1 {
+            let p1 = KV_PAGE_SIZE;
+            let lo = (pos / p1) * p1;
+            extend_range(&mut self.writable_r1, lo, lo + p1);
+        }
+    }
+}
+
+/// Wave 38A: Coordinator-owned mirror slot pool and `Wide -> Narrow` hysteresis tracker.
+#[derive(Debug)]
+pub(crate) struct NarrowMirrorPool {
+    /// Indexed by `global_slot`.
+    pub(crate) entries: Vec<Option<NarrowMirrorEntry>>,
+    /// Free offsets in `0..narrow_max_slots` (popped from back -> lowest index first).
+    pub(crate) free_list: Vec<usize>,
+    /// Base local slot index (`= real_local_cap`) for non-owner mirrors on every rank.
+    pub(crate) mirror_base: usize,
+    /// Maximum concurrently mirrored slots (`NARROW_MAX_SLOTS` when DP+EP2/4, else `0`).
+    pub(crate) max_slots: usize,
+    /// Consecutive eligible steps before `Wide -> Narrow` P2P consolidation (`H = 4`).
+    pub(crate) consolidate_streak: u8,
+}
+
+impl NarrowMirrorPool {
+    pub(crate) fn new(max_global_slots: usize, mirror_base: usize, max_slots: usize) -> Self {
+        let mut free_list = Vec::with_capacity(max_slots);
+        for i in (0..max_slots).rev() {
+            free_list.push(i);
+        }
+        Self {
+            entries: vec![None; max_global_slots],
+            free_list,
+            mirror_base,
+            max_slots,
+            consolidate_streak: 0,
+        }
+    }
+
+    /// Number of currently allocated mirror slots.
+    #[inline]
+    pub(crate) fn active_count(&self) -> usize {
+        self.max_slots.saturating_sub(self.free_list.len())
+    }
+
+    /// True if at least one global slot currently holds a non-owner mirror slot.
+    #[inline]
+    pub(crate) fn has_active(&self) -> bool {
+        self.active_count() > 0
+    }
+
+    /// Allocates (or returns existing) local mirror slot index (`mirror_base + mirror_idx`) for `global_slot`.
+    pub(crate) fn alloc(&mut self, global_slot: usize) -> Option<usize> {
+        if global_slot >= self.entries.len() {
+            return None;
+        }
+        if let Some(e) = self.entries[global_slot] {
+            return Some(self.mirror_base + e.mirror_idx);
+        }
+        let idx = self.free_list.pop()?;
+        self.entries[global_slot] = Some(NarrowMirrorEntry {
+            mirror_idx: idx,
+            synced_pos: 0,
+            dec_min_win_pos: 0,
+            writable_r2: (0, 0),
+            writable_r1: (0, 0),
+        });
+        Some(self.mirror_base + idx)
+    }
+
+    /// Reads the mirror entry for `global_slot`, if mirrored.
+    #[inline]
+    pub(crate) fn get(&self, global_slot: usize) -> Option<&NarrowMirrorEntry> {
+        self.entries.get(global_slot)?.as_ref()
+    }
+
+    /// Mutably accesses the mirror entry for `global_slot`, if mirrored.
+    #[inline]
+    pub(crate) fn get_mut(&mut self, global_slot: usize) -> Option<&mut NarrowMirrorEntry> {
+        self.entries.get_mut(global_slot)?.as_mut()
+    }
+
+    /// Releases `global_slot`'s mirror entry and returns its local mirror slot index (`mirror_base + mirror_idx`).
+    pub(crate) fn release(&mut self, global_slot: usize) -> Option<usize> {
+        let e = self.entries.get_mut(global_slot)?.take()?;
+        self.free_list.push(e.mirror_idx);
+        Some(self.mirror_base + e.mirror_idx)
+    }
+
+    /// Releases all active mirror entries and returns every freed local mirror slot index (`mirror_base + mirror_idx`).
+    pub(crate) fn clear_all(&mut self) -> Vec<usize> {
+        let mut released = Vec::with_capacity(self.active_count());
+        for slot in &mut self.entries {
+            if let Some(e) = slot.take() {
+                released.push(self.mirror_base + e.mirror_idx);
+            }
+        }
+        self.free_list.clear();
+        for i in (0..self.max_slots).rev() {
+            self.free_list.push(i);
+        }
+        released
+    }
+
+    /// Returns the local mirror slot index (`mirror_base + mirror_idx`) for `global_slot` on `my_rank`
+    /// when `my_rank != owner_rank`, or `None` for the owner rank / unmirrored slot.
+    #[inline]
+    pub(crate) fn mirror_slot_for(
+        &self,
+        global_slot: usize,
+        owner_rank: usize,
+        my_rank: usize,
+    ) -> Option<usize> {
+        if my_rank == owner_rank {
+            return None;
+        }
+        self.get(global_slot).map(|e| self.mirror_base + e.mirror_idx)
+    }
+
+    /// Returns the local KV slot index to use on `my_rank` for `global_slot`:
+    /// `owner_local_slot` on `owner_rank`, or the allocated mirror slot on non-owner ranks.
+    #[inline]
+    pub(crate) fn rank_local_slot(
+        &self,
+        global_slot: usize,
+        owner_rank: usize,
+        owner_local_slot: usize,
+        my_rank: usize,
+    ) -> Option<usize> {
+        if my_rank == owner_rank {
+            Some(owner_local_slot)
+        } else {
+            self.mirror_slot_for(global_slot, owner_rank, my_rank)
+        }
+    }
+
+    /// Marks `global_slot`'s mirror entry as synchronized through `synced_pos` with `dec_min_win_pos`.
+    #[inline]
+    pub(crate) fn set_synced(
+        &mut self,
+        global_slot: usize,
+        synced_pos: usize,
+        dec_min_win_pos: usize,
+    ) {
+        if let Some(e) = self.get_mut(global_slot) {
+            e.synced_pos = synced_pos;
+            e.dec_min_win_pos = dec_min_win_pos;
+            e.reset_writable();
+        }
+    }
+
+    /// Evicts idle mirror entries NOT present in `keep_gslots` until at least `need_free` slots are available,
+    /// returning the local mirror slot indices to release on all ranks.
+    pub(crate) fn evict_idle_for(&mut self, keep_gslots: &[usize], need_free: usize) -> Vec<usize> {
+        let mut released = Vec::new();
+        if self.free_list.len() >= need_free {
+            return released;
+        }
+        for (gslot, slot) in self.entries.iter_mut().enumerate() {
+            if self.free_list.len() >= need_free {
+                break;
+            }
+            if slot.is_some() && !keep_gslots.contains(&gslot)
+                && let Some(e) = slot.take()
+            {
+                self.free_list.push(e.mirror_idx);
+                released.push(self.mirror_base + e.mirror_idx);
+            }
+        }
+        released
+    }
+}
 
 /// Number of CED encoder layers (`0..=20`, covering all 4 MLA compressed KV sources `[2, 8, 14, 20]`).
 /// Only these 21 layers are stored in per-128-token `WindowBlock` prefix snapshots (~1.42 MiB/block);
@@ -202,9 +447,10 @@ pub(crate) fn prefill_yoco_decoder_window(
             dec_k: 0,
         };
     }
+    let effective_end = shared_target.map_or(prompt_len, |t| t.min(prompt_len));
+    let is_real_shared = shared_target.is_some_and(|t| t.saturating_add(1) < prompt_len);
     let encoder_only = !is_final
-        && shared_target.is_none()
-        && start_pos.saturating_add(k).saturating_add(WINDOW_RING_CAP) <= prompt_len;
+        && start_pos.saturating_add(k).saturating_add(WINDOW_RING_CAP) <= effective_end;
     if encoder_only {
         return YocoPrefillPlan {
             active_layers: ENC_SWA_LAYERS,
@@ -212,7 +458,7 @@ pub(crate) fn prefill_yoco_decoder_window(
             dec_k: 0,
         };
     }
-    if shared_target.is_none() && k > YOCO_PREFILL_KEEP_TOKENS {
+    if !is_real_shared && k > YOCO_PREFILL_KEEP_TOKENS {
         let dec_k = YOCO_PREFILL_KEEP_TOKENS;
         YocoPrefillPlan {
             active_layers: n_layers,
@@ -290,8 +536,8 @@ pub const fn is_progressive_lm_head_eligible(
 pub(super) enum LmHeadMode {
     /// Full native BF16 `lm_head` -> `scratch.logits` + `ds_argmax_f32`.
     FullLogitsArgmax,
-    /// Full native BF16 `lm_head` -> `scratch.logits` + fused B=6 `DSpark` rejection sampling.
-    DsparkRejectB6,
+    /// Full native BF16 `lm_head` -> `scratch.logits` + fused `DSpark` rejection sampling (`k_drafts` in `1..=7`).
+    DsparkRejectReuse { k_drafts: usize },
     /// Certified-exact Blackwell tcgen05 MXFP8 coarse + exact BF16 refine -> `scratch.out_ids`
     /// (greedy unmasked `M = 1..=16`; falls back to `FullLogitsArgmax` if not allocated).
     ProgressiveMxfp8Greedy,
@@ -591,12 +837,15 @@ pub(crate) fn batch_chunk_tile_range(
     range
 }
 
-/// Sliding-window KV ring capacity (`256 >= SLIDING_WINDOW (128) + MAX_RUNNER_TOKENS (64)`).
-/// Prevents ring-slot overwrite collisions during causal multi-token prefill/verify chunks!
-pub const WINDOW_RING_CAP: usize = 256;
+/// Sliding-window KV ring capacity (`192 >= SLIDING_WINDOW (128) - 1 + MAX_RUNNER_TOKENS (64)`).
+/// Prevents ring-slot overwrite collisions during causal multi-token prefill/verify chunks
+/// (Sarathi `<= 64`, 2-Wave YOCO `half <= 64`, `Copy-Draft k = 31`, `DSpark K = 7`) while
+/// saving `+1,387 MiB/GPU` vs `256` at `local_max_batch = 1024`!
+pub const WINDOW_RING_CAP: usize = 192;
 
 /// Even-pair compressor state ring capacity (`32` even pairs = `64` consecutive tokens).
-/// Enables race-free causal multi-token compressor pooling and zero-cost `DSpark` rollback!
+/// Kept at `32` (power-of-2 bitmask matching `ds_norm_rope.cu`) so odd-start `Copy-Draft k = 31`
+/// (`vlen = 32`, touching 17 distinct pairs in one launch) stays 100% race-free!
 pub const COMP_STATE_RING: usize = 32;
 
 /// Full native DeepSeek-V4.1-Flash-1214 per-request context window (`1,048,576` tokens = 1M).
@@ -802,6 +1051,167 @@ const EXP_W3_OFF: usize = EXP_W2_SC_OFF + EXP_W2_SC_BYTES;
 const EXP_W3_SC_OFF: usize = EXP_W3_OFF + EXP_W3_BYTES;
 const EXP_STRIDE: usize = EXP_W3_SC_OFF + EXP_W3_SC_BYTES; // 18,800,640 B
 
+/// Exact 256-byte-aligned contiguous byte layout for one routed MXFP4 expert slot
+/// (full `tp_size = 1`, or Wave 41B TP-sliced `tp_size in {2, 4}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ExpertLayout {
+    /// Local expert-TP shard index in `0..tp_size`.
+    pub tp_rank: usize,
+    /// Expert-TP degree (`1`, `2`, or `4`).
+    pub tp_size: usize,
+    /// Local intermediate dimension (`2304 / tp_size`: `2304`, `1152`, or `576`).
+    pub local_inter: usize,
+    /// Byte size of packed `w1` (`[local_inter, 5120/2]`).
+    pub w1_bytes: usize,
+    /// Byte size of `w1` scales (`[local_inter, 5120/32]`).
+    pub w1_sc_bytes: usize,
+    /// Byte size of packed `w2` (`[5120, local_inter/2]`).
+    pub w2_bytes: usize,
+    /// Byte size of `w2` scales (`[5120, local_inter/32]`).
+    pub w2_sc_bytes: usize,
+    /// Byte size of packed `w3` (`[local_inter, 5120/2]`).
+    pub w3_bytes: usize,
+    /// Byte size of `w3` scales (`[local_inter, 5120/32]`).
+    pub w3_sc_bytes: usize,
+    /// Byte offset of `w1` within one expert slot.
+    pub w1_off: usize,
+    /// Byte offset of `w1` scales within one expert slot.
+    pub w1_sc_off: usize,
+    /// Byte offset of `w2` within one expert slot.
+    pub w2_off: usize,
+    /// Byte offset of `w2` scales within one expert slot.
+    pub w2_sc_off: usize,
+    /// Byte offset of `w3` within one expert slot.
+    pub w3_off: usize,
+    /// Byte offset of `w3` scales within one expert slot.
+    pub w3_sc_off: usize,
+    /// Total contiguous byte stride per expert slot.
+    pub stride: usize,
+}
+
+impl ExpertLayout {
+    /// Returns the legacy full un-sliced expert layout (`tp_rank = 0`, `tp_size = 1`).
+    #[must_use]
+    pub(super) const fn full() -> Self {
+        Self::new(0, 1)
+    }
+
+    /// Builds the contiguous byte layout for routed-expert TP shard `(tp_rank, tp_size)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tp_size` is not in `{1, 2, 4}` or if `tp_rank >= tp_size`.
+    #[must_use]
+    pub(super) const fn new(tp_rank: usize, tp_size: usize) -> Self {
+        assert!(
+            tp_size == 1 || tp_size == 2 || tp_size == 4,
+            "ExpertLayout::new requires tp_size to be 1, 2, or 4"
+        );
+        assert!(
+            tp_rank < tp_size,
+            "ExpertLayout::new requires tp_rank < tp_size"
+        );
+        let local_inter = ds41::MOE_INTERMEDIATE_SIZE / tp_size;
+        let w1_bytes = local_inter * (ds41::HIDDEN_SIZE / 2);
+        let w1_sc_bytes = local_inter * (ds41::HIDDEN_SIZE / 32);
+        let w2_bytes = ds41::HIDDEN_SIZE * (local_inter / 2);
+        let w2_sc_bytes = ds41::HIDDEN_SIZE * (local_inter / 32);
+        let w3_bytes = w1_bytes;
+        let w3_sc_bytes = w1_sc_bytes;
+        let w1_off = 0;
+        let w1_sc_off = w1_off + w1_bytes;
+        let w2_off = w1_sc_off + w1_sc_bytes;
+        let w2_sc_off = w2_off + w2_bytes;
+        let w3_off = w2_sc_off + w2_sc_bytes;
+        let w3_sc_off = w3_off + w3_bytes;
+        let stride = w3_sc_off + w3_sc_bytes;
+        Self {
+            tp_rank,
+            tp_size,
+            local_inter,
+            w1_bytes,
+            w1_sc_bytes,
+            w2_bytes,
+            w2_sc_bytes,
+            w3_bytes,
+            w3_sc_bytes,
+            w1_off,
+            w1_sc_off,
+            w2_off,
+            w2_sc_off,
+            w3_off,
+            w3_sc_off,
+            stride,
+        }
+    }
+}
+
+/// Parses `SAGE_EXPERT_TP` against `ep_size`, returning the routed-expert TP factor in `{1, 2, 4}`.
+///
+/// Default (`None` / `""` / `"auto"`): selects `TP=2 × EP=(N/2)` (`local_inter=1152`, 0 half-tile
+/// padding waste) on `ep_size >= 4 && ep_size % 2 == 0` (proven fastest across `C=1`, `kvpark30k`,
+/// and `C=4096` on 4× RTX PRO 6000 Max-Q), and `1` (`EP=N`) on `< 4` or odd GPU counts.
+/// Explicit overrides: `"0"`/`"1"`/`"off"`/`"false"` -> `1` (`EP=N`), `"2"` -> `2`, `"4"` -> `4`,
+/// `"true"`/`"on"` -> max legal TP (`4` if divisible by 4, else `2` if even, else `1`).
+pub(super) fn parse_expert_tp(raw: Option<&str>, ep_size: usize) -> usize {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return if ep_size >= 4 && ep_size.is_multiple_of(2) {
+            2
+        } else {
+            1
+        };
+    };
+    if s.eq_ignore_ascii_case("auto") {
+        return if ep_size >= 4 && ep_size.is_multiple_of(2) {
+            2
+        } else {
+            1
+        };
+    }
+    if s == "0"
+        || s == "1"
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("no")
+    {
+        return 1;
+    }
+    if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") {
+        return if ep_size >= 4 && ep_size.is_multiple_of(4) {
+            4
+        } else if ep_size >= 2 && ep_size.is_multiple_of(2) {
+            2
+        } else {
+            1
+        };
+    }
+    if let Ok(v) = s.parse::<usize>()
+        && (v == 2 || v == 4)
+    {
+        if ep_size >= v && ep_size.is_multiple_of(v) {
+            return v;
+        }
+        tracing::warn!(
+            raw = s,
+            ep_size,
+            "SAGE_EXPERT_TP={v} requires ep_size >= {v} and ep_size divisible by {v}; falling back to expert_tp=1"
+        );
+        return 1;
+    }
+    tracing::warn!(
+        raw = s,
+        ep_size,
+        "Unrecognized SAGE_EXPERT_TP value; falling back to expert_tp=1"
+    );
+    1
+}
+
+/// Resolves Wave 41B routed-expert TP degree (`1`, `2`, or `4`) from `SAGE_EXPERT_TP`.
+pub(super) fn resolve_expert_tp(ep_size: usize) -> usize {
+    let raw = std::env::var("SAGE_EXPERT_TP").ok();
+    parse_expert_tp(raw.as_deref(), ep_size)
+}
+
 #[derive(Debug)]
 /// The Engram tables of one source layer (layer 1 or layer 14) in Grace-CPU mmap form.
 pub struct EngramLayerWeights {
@@ -893,6 +1303,10 @@ pub struct LayerWeights {
     pub wo_a: Fp8Weight,
     /// Down projection of the attention output branch (`FP8`).
     pub wo_b: Fp8Weight,
+    /// Wave 39B: Boot-time K-sliced `wo_b` (`[5120, 8192 / ep_size]`, `~413 MiB/GPU` at `EP=4`)
+    /// materialized when `dp_attn_enabled && (ep_size == 2 || ep_size == 4) && loaded_uva_experts == 0`
+    /// so Narrow TP calls `ds_cublaslt_mxfp8_gemm_bf16` directly with zero kslice stride overhead.
+    pub(crate) wo_b_tp: Option<Fp8Weight>,
     // MoE
     /// `[384, 5120]` `BF16`
     pub gate_weight: DeviceBuf<u16>,
@@ -902,6 +1316,12 @@ pub struct LayerWeights {
     pub shared_w2: Fp8Weight,
     /// Stacked `[4608, 5120]` for ONE cuBLASLt `MXFP8` call!
     pub shared_w13: Fp8Weight,
+    /// Wave 38A: Boot-time TP-sliced shared expert down projection (`[5120, 2304 / ep_size]`)
+    /// materialized when `dp_shared_full && (ep_size == 2 || ep_size == 4)`.
+    pub shared_w2_tp: Option<Fp8Weight>,
+    /// Wave 38A: Boot-time TP-sliced shared expert stacked gate+up (`[2 * (2304 / ep_size), 5120]`)
+    /// materialized when `dp_shared_full && (ep_size == 2 || ep_size == 4)`.
+    pub shared_w13_tp: Option<Fp8Weight>,
     // ONE contiguous HBM slab + ONE contiguous Grace-C2C UVA slab per layer (zero cudaMalloc fragmentation!)
     /// One contiguous `HBM3e` slab holding every hot routed expert of this layer.
     pub hbm_expert_slab: Option<DeviceBuf<u8>>,
@@ -1836,10 +2256,6 @@ impl PrefillScratch {
         self.q.as_ptr().cast_mut()
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
-    )]
     /// Allocates the prefill scratch: strip activations, the double-buffered input staging, the
     /// cold-expert `DMA` stage banks and their event pairs.
     ///
@@ -1848,12 +2264,45 @@ impl PrefillScratch {
     /// Fails when `max_m` leaves `1..=PREFILL_MAX_M`, and propagates the `HBM3e` allocator error of
     /// any buffer that cannot be sized.
     pub fn alloc(max_m: usize, stream: &CudaStream) -> Result<Self> {
-        Self::alloc_with_cold(max_m, true, stream)
+        Self::alloc_with_ep(max_m, true, 1, EXP_STRIDE, stream)
     }
 
     /// Allocates prefill scratch; when `has_cold_experts == false` (100% GDDR7 EP=N), skips
     /// `cold_stage_slab` and `group_slots` completely so 100% of remaining GDDR7 feeds KV cache!
+    ///
+    /// # Errors
+    ///
+    /// Fails when `max_m` leaves `1..=PREFILL_MAX_M` or on CUDA allocation failure.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "boolean flag selects whether cold-expert DMA staging slabs are allocated"
+    )]
     pub fn alloc_with_cold(max_m: usize, has_cold_experts: bool, stream: &CudaStream) -> Result<Self> {
+        Self::alloc_with_ep(max_m, has_cold_experts, 1, EXP_STRIDE, stream)
+    }
+
+    /// Allocates prefill scratch sized for `ep_size`:
+    /// - On multi-GPU `ep_size > 1`, `ds_moe_prefill_mxfp4_forward` accumulates W2 directly into
+    ///   `[max_m, 5120]` F32 (`per_expert_partials = false`), shrinking the colored transient arena
+    ///   from `960 MiB` -> `223.25 MiB` (`+737 MiB/GPU`) at `PREFILL_ATTN_STRIP_M = 2048`!
+    /// - On single-GPU `ep_size == 1`, `ds_moe_prefill_mxfp4_prepare_and_hbm_partials` writes
+    ///   `[max_m, 6, 5120]` F32 (`per_expert_partials = true`).
+    ///
+    /// # Errors
+    ///
+    /// Fails when `max_m` leaves `1..=PREFILL_MAX_M` or on CUDA allocation failure.
+    #[expect(
+        clippy::too_many_lines,
+        clippy::fn_params_excessive_bools,
+        reason = "single linear allocator sequence keeping stream order and sizing invariants together"
+    )]
+    pub fn alloc_with_ep(
+        max_m: usize,
+        has_cold_experts: bool,
+        ep_size: usize,
+        exp_stride: usize,
+        stream: &CudaStream,
+    ) -> Result<Self> {
         ensure!(
             max_m > 0 && max_m <= PREFILL_MAX_M,
             "PrefillScratch::alloc max_m ({max_m}) must be in 1..={PREFILL_MAX_M}"
@@ -1863,9 +2312,14 @@ impl PrefillScratch {
         let hc = ds41::HC_MULT;
         let inter = ds41::MOE_INTERMEDIATE_SIZE;
         let o_dim = ds41::O_GROUPS * ds41::O_LORA_RANK;
+        let per_expert_partials = ep_size <= 1;
 
-        let (arena_plan, pidx) =
-            plan_prefill_arena(max_m, strip_m, GB300_ACTUAL_MAX_CONTEXT_TOKENS)?;
+        let (arena_plan, pidx) = plan_prefill_arena_with_partials(
+            max_m,
+            strip_m,
+            GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+            per_expert_partials,
+        )?;
 
         // Verify non-overlapping alias capacities at allocation time.
         let hc_elems = max_m * hc * d;
@@ -1899,7 +2353,7 @@ impl PrefillScratch {
             // SAFETY: querying CUDA memory info into stack locals.
             let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_pre, &raw mut total_pre) };
             let min_stage = if has_cold_experts {
-                2 * PREFILL_STAGE_MAX_PER_BANK * EXP_STRIDE
+                2 * PREFILL_STAGE_MAX_PER_BANK * exp_stride
             } else {
                 0
             };
@@ -2029,7 +2483,7 @@ impl PrefillScratch {
             let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_b, &raw mut total_b) };
             let avail_stage = free_b.saturating_sub(PREFILL_HBM_RESERVE_BYTES);
 
-            let bank8_bytes = PREFILL_STAGE_MAX_PER_BANK * EXP_STRIDE;
+            let bank8_bytes = PREFILL_STAGE_MAX_PER_BANK * exp_stride;
             let target_banks8 = (avail_stage / bank8_bytes).min(PREFILL_STAGE_MAX_BANKS);
             if target_banks8 >= 2 {
                 for nb in (2..=target_banks8).rev() {
@@ -2043,7 +2497,7 @@ impl PrefillScratch {
             }
             if cold_stage_slab.is_none() {
                 for &per_bank in &[8usize, 4usize, 2usize, 1usize] {
-                    let bytes = 2 * per_bank * EXP_STRIDE;
+                    let bytes = 2 * per_bank * exp_stride;
                     if bytes <= avail_stage
                         && let Ok(buf) = DeviceBuf::<u8>::alloc(bytes) {
                             cold_stage_slab = Some(buf);
@@ -2106,7 +2560,7 @@ impl PrefillScratch {
             0
         };
         let approx_hbm_bytes = est_act_bytes
-            + raw_stage_slots * EXP_STRIDE
+            + raw_stage_slots * exp_stride
             + lookahead_logits_bytes
             + group_slots.len() * per_group_slot_bytes;
 
@@ -2591,6 +3045,8 @@ pub struct DsparkBatchItem {
     pub rng_state: u64,
     /// Optional zero-GPU-cost CPU suffix / prompt-lookup match (greedy streams only).
     pub pld_match: Option<crate::suffix_draft::SuffixMatch>,
+    /// Online per-stream `DSpark` acceptance EWMA (`0.0..=1.0`, default `0.72` in callers).
+    pub lane_accept_ewma: f32,
 }
 
 /// Confidence-scheduled variable-length verification allocator matching `DeepInfer`'s
@@ -2602,9 +3058,9 @@ pub struct DsparkBatchItem {
 ///   each sequence's `max_extra_per_seq[s]` cap.
 /// - Returns `verify_lens[s] = 1 + extra[s]` (`1..=6`), summing to `<= total_q`.
 #[must_use]
-pub(crate) fn schedule_dspark_varlen_by_confidence(
+pub(crate) fn schedule_dspark_varlen_by_confidence<const K: usize>(
     total_q: usize,
-    conf_rates: &[[f32; 5]],
+    conf_rates: &[[f32; K]],
     max_extra_per_seq: &[usize],
 ) -> Vec<usize> {
     let nb = conf_rates.len();
@@ -2613,9 +3069,9 @@ pub(crate) fn schedule_dspark_varlen_by_confidence(
     if nb == 0 || extra_budget == 0 {
         return lens;
     }
-    let mut cands: Vec<(f32, usize, usize)> = Vec::with_capacity(nb * 5);
+    let mut cands: Vec<(f32, usize, usize)> = Vec::with_capacity(nb * K);
     for (s, rates) in conf_rates.iter().enumerate() {
-        let cap = max_extra_per_seq.get(s).copied().unwrap_or(5).min(5);
+        let cap = max_extra_per_seq.get(s).copied().unwrap_or(K).min(K);
         let mut cum = 1.0f32;
         for (j, &raw_p) in rates.iter().enumerate().take(cap) {
             let p = if raw_p.is_finite() {
@@ -2624,7 +3080,7 @@ pub(crate) fn schedule_dspark_varlen_by_confidence(
                 0.0
             };
             cum *= p;
-            cands.push((cum, s * 5 + j, s));
+            cands.push((cum, s * K + j, s));
         }
     }
     cands.sort_by(|a, b| {
@@ -2636,16 +3092,23 @@ pub(crate) fn schedule_dspark_varlen_by_confidence(
     lens
 }
 
-/// Maximum concurrent streams drafted together in one batched `DSpark`-5 decode step (`DP=N`).
+/// Maximum concurrent streams drafted together in one batched `DSpark` decode step (`DP=N`).
 pub const DSPARK_MAX_BATCH_STREAMS: usize = 1024;
-/// Maximum parallel draft tokens across `DSPARK_MAX_BATCH_STREAMS` (`1024 * 5 = 5120`).
-pub const DSPARK_MAX_BATCH_TOKENS: usize = DSPARK_MAX_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE;
-/// Maximum concurrent streams for legacy full-vocab stochastic (`temp > 0`) `draft_logits_batch` staging (`8 * 5 = 40`).
+/// Maximum parallel draft tokens across `DSPARK_MAX_BATCH_STREAMS` (`1024 * 11 = 11264`).
+pub const DSPARK_MAX_BATCH_TOKENS: usize =
+    DSPARK_MAX_BATCH_STREAMS * crate::dspark_control::DSPARK_MAX_K;
+/// Maximum concurrent streams for legacy full-vocab stochastic (`temp > 0`) `draft_logits_batch` staging (`8 * 11 = 88`).
 pub const DSPARK_MAX_PROB_BATCH_STREAMS: usize = 8;
-/// Maximum concurrent streams for zero-gather DP-Attention sharded stochastic batched `DSpark`-5 (`256 * 5 = 1280`).
+/// Maximum concurrent streams for zero-gather DP-Attention sharded stochastic batched `DSpark` (`256 * 7 = 1792`).
 pub const DSPARK_MAX_DP_PROB_BATCH_STREAMS: usize = 256;
-/// Maximum per-rank local draft tokens in `DsparkBatchScratch` under `DP=N` (`64 * 5 = 320` -> 73 MiB).
-pub const DSPARK_MAX_LOCAL_BATCH_TOKENS: usize = 64 * ds41::DSPARK_BLOCK_SIZE;
+/// Maximum per-rank local draft tokens in `DsparkBatchScratch` under `DP=N` (`64 * 7 = 448` -> ~102 MiB).
+/// `C = 1` single-stream `K <= 11` uses at most `11 <= 448` tokens, while `C >= 2` batched DP stays `<= 7`.
+pub const DSPARK_MAX_LOCAL_BATCH_TOKENS: usize = 64 * crate::dspark_control::DSPARK_MAX_DP_BATCH_K;
+/// Per-stream float stride in `d_reject_params`: `[temp, top_p, u_acc[0..DSPARK_MAX_K], u_tail]`.
+pub const DSPARK_REJECT_PARAMS_STRIDE: usize = crate::dspark_control::DSPARK_MAX_K + 3;
+/// Base slot in `g_mb_ws->meta` for stashed batched draft `DsDistMeta` (disjoint from `[0..12)` target
+/// verify rows and `[12..24)` single-stream draft rows; `24 + 8 * 11 = 112 <= MB_MAX_ROWS = 128`).
+pub const DSPARK_BATCH_META_BASE: usize = 24;
 
 /// Env toggle for Wave 34.5 zero-gather DP-Attention sharded stochastic batched `DSpark`-5 (`SAGE_DP_PROB_DSPARK`, default ON).
 #[inline]
@@ -2741,6 +3204,11 @@ pub struct DsparkState {
     pub main_proj: Fp8Weight,
     /// `[5120]` `BF16`
     pub main_norm: DeviceBuf<u16>,
+    /// Stacked `[1536, 5120]` `FP8` = `[mtp.0.attn.wkv; mtp.1.attn.wkv; mtp.2.attn.wkv]` for
+    /// 1-GEMM `DSpark` main-KV seeding (inspired by `DeepSeek DeepInfer` `di_dflash.py`).
+    pub main_kv_proj: Fp8Weight,
+    /// Stacked `[3, 512]` `BF16` = `[mtp.0.attn.kv_norm; mtp.1.attn.kv_norm; mtp.2.attn.kv_norm]`.
+    pub main_kv_norm: DeviceBuf<u16>,
     /// `[5120]` `BF16`
     pub final_norm: DeviceBuf<u16>,
     /// `[129280, 256]` `BF16` (replicated on all ranks for arbitrary global `prev_tok` lookups).
@@ -2780,7 +3248,7 @@ pub struct DsparkState {
     pub main_x_raw: DeviceBuf<u16>,
     /// [`max_batch`, 5120] `BF16`
     pub main_x: DeviceBuf<u16>,
-    /// [`max_batch`, 512] `BF16`
+    /// [`max_batch`, 3 * 512] `BF16` (holds stacked 3-layer `main_kv_proj` output; legacy callers use `[0..b*512]`)
     pub main_kv_raw: DeviceBuf<u16>,
     /// [3, `max_batch`, 256, 528] `MXFP8`
     pub window_kv: DeviceBuf<u8>,
@@ -2838,45 +3306,53 @@ pub struct DsparkState {
     pub d_reject_count: UvaPinnedBuf<u32>,
     /// Wave 34.5: Maximum concurrent streams allocated for zero-gather DP-Attention sharded stochastic DSpark-5 (`0`, `64`, `128`, or `256`).
     pub dp_prob_max_streams: usize,
-    /// Wave 34.5: Per-rank vocab-sharded Markov-augmented draft logits `[dp_prob_max_streams * 5, head_local_vocab]` (`f32`).
+    /// Wave 34.5/36B: Per-rank vocab-sharded Markov-augmented draft logits `[dp_prob_max_streams * DSPARK_MAX_K, head_local_vocab]` (`f32`).
     pub dp_prob_draft_local_logits: Option<DeviceBuf<f32>>,
     /// Wave 34.5: Per-stream temperatures `[DSPARK_MAX_DP_PROB_BATCH_STREAMS]` (host UVA, 0 VRAM).
     pub d_dp_prob_temps: UvaPinnedBuf<f32>,
-    /// Wave 34.5: Per-(step, stream) SplitMix64 RNG seeds `[DSPARK_MAX_DP_PROB_BATCH_STREAMS * 5]` (host UVA, 0 VRAM).
+    /// Wave 36B: Per-stream nucleus `top_p` cutoffs `[DSPARK_MAX_DP_PROB_BATCH_STREAMS]` (host UVA, 0 VRAM).
+    pub d_dp_prob_top_ps: UvaPinnedBuf<f32>,
+    /// Wave 34.5: Per-(step, stream) SplitMix64 RNG seeds `[DSPARK_MAX_DP_PROB_BATCH_STREAMS * DSPARK_MAX_K]` (host UVA, 0 VRAM).
     pub d_dp_prob_seeds: UvaPinnedBuf<u64>,
     /// Wave 34.5: Per-(step, stream) exact draft probabilities `q(d_j)` written by draft on Rank 0 (host UVA, 0 VRAM).
     pub d_dp_prob_step_q: UvaPinnedBuf<f32>,
-    /// Wave 34.5: Stream-major `[n_streams, k_steps]` draft token IDs for sharded reject-verify (host UVA, 0 VRAM).
+    /// Wave 36B: Per-(step, stream) exact draft nucleus metadata `(q_max, q_tau, q_z_nuc)` written by draft on Rank 0 (host UVA, 0 VRAM).
+    pub d_dp_prob_step_q_meta: UvaPinnedBuf<f32>,
+    /// Wave 34.5/40A: Stream-major `[n_streams, MAX_CHAINED_VERIFY_K]` draft token IDs for sharded reject-verify (host UVA, 0 VRAM).
     pub d_dp_prob_verify_draft_ids: UvaPinnedBuf<u32>,
-    /// Wave 34.5: Stream-major `[n_streams, k_steps]` exact `q(d_j)` probs for sharded reject-verify (host UVA, 0 VRAM).
+    /// Wave 34.5/40A: Stream-major `[n_streams, MAX_CHAINED_VERIFY_K]` exact `q(d_j)` probs for sharded reject-verify (host UVA, 0 VRAM).
     pub d_dp_prob_verify_q_probs: UvaPinnedBuf<f32>,
-    /// Wave 34.5: Stream-major `[n_streams, k_steps + 1]` verified output tokens written on Rank 0 (host UVA, 0 VRAM).
+    /// Wave 36B: Stream-major `[n_streams, k_steps, 3]` exact `(q_max, q_tau, q_z_nuc)` for sharded top-p reject-verify (host UVA, 0 VRAM).
+    pub d_dp_prob_verify_q_meta: UvaPinnedBuf<f32>,
+    /// Wave 34.5/40A: Stream-major `[n_streams, MAX_CHAINED_VERIFY_K + 1]` verified output tokens written on Rank 0 (host UVA, 0 VRAM).
     pub d_dp_prob_out_toks: UvaPinnedBuf<u32>,
     /// Wave 34.5: Per-stream verified token counts `[n_streams]` written on Rank 0 (host UVA, 0 VRAM).
     pub d_dp_prob_out_counts: UvaPinnedBuf<u32>,
+    /// Wave 40A: Per-stream `DSpark` draft-depth limits `[DSPARK_MAX_DP_PROB_BATCH_STREAMS]` for chained verify (host UVA, 0 VRAM).
+    pub(crate) d_dp_prob_dspark_k_limits: UvaPinnedBuf<u32>,
     /// Wave 34.5: Rank-0 map `orig_stream_idx -> draft_slot` inside `dp_prob_draft_local_logits` from the most recent sharded stochastic draft.
     pub dp_prob_last_draft_slots: Vec<usize>,
-    /// Wave 34.5: Rank-0 exact `q(d_j)` probabilities `[orig_stream_idx][0..5]` from the most recent sharded stochastic draft.
-    pub dp_prob_last_q_probs: Vec<[f32; 5]>,
+    /// Wave 34.5/36C: Rank-0 exact `q(d_j)` probabilities `[orig_stream_idx][0..DSPARK_MAX_K]` from the most recent sharded stochastic draft.
+    pub dp_prob_last_q_probs: Vec<[f32; crate::dspark_control::DSPARK_MAX_K]>,
+    /// Wave 36B: Rank-0 exact `(q_max, q_tau, q_z_nuc)` per-step metadata `[orig_stream_idx][0..DSPARK_MAX_K]` when `dp_prob_last_has_top_p`.
+    pub dp_prob_last_q_meta: Vec<[[f32; 3]; crate::dspark_control::DSPARK_MAX_K]>,
+    /// Wave 36C: Draft block stride (`5` or `7`) used in `dp_prob_draft_local_logits` on the most recent sharded draft.
+    pub dp_prob_last_block: usize,
+    /// Wave 36B: True iff the most recent sharded stochastic draft included any `top_p < 0.9999` stream.
+    pub dp_prob_last_has_top_p: bool,
     /// Wave 34.5: True iff `dp_prob_draft_local_logits` holds live Markov-augmented logits for the current decode batch.
     pub dp_prob_last_valid: bool,
-    /// Greedy draft graph, lauched to propose the normal-path token.
-    pub draft_graph: Option<CudaGraphExec>,
-    /// Exact non-greedy draft graph, lauched to propose one token.
-    pub draft_prob_graph: Option<CudaGraphExec>,
-    /// Exact non-greedy draft graph for `k = 3` candidated tokens.
-    pub draft_prob_graph_k3: Option<CudaGraphExec>,
-    /// Exact non-greedy draft graph for `k = 2` candidated tokens.
-    pub draft_prob_graph_k2: Option<CudaGraphExec>,
-    /// Exact non-greedy draft graph for `k = 1` candidated token.
-    pub draft_prob_graph_k1: Option<CudaGraphExec>,
+    /// Single-stream greedy draft graphs keyed by `draft_k` (`5` or `7`).
+    pub draft_graphs: HashMap<usize, CudaGraphExec>,
+    /// Single-stream exact probabilistic draft graphs keyed by `k_steps` (`1`, `2`, `3`, `5`, `7`).
+    pub draft_prob_graphs: HashMap<usize, CudaGraphExec>,
     /// Batched greedy multi-stream draft graphs keyed by `nb` (`2..=8`).
     pub draft_batch_greedy_graphs: HashMap<usize, CudaGraphExec>,
     /// Batched probabilistic/mixed multi-stream draft graphs keyed by `(nb, k_steps)`.
     pub draft_batch_prob_graphs: HashMap<(usize, usize), CudaGraphExec>,
-    /// Dedicated B=6 stochastic verify CUDA Graph: L0..L39 + `lm_head` + fused `ds_dspark_reject_sample_f32`
-    /// overlapped with `aux_stream` `DSpark` KV seeding (skips dead `argmax` + eliminates 1 CPU sync + 9 ungraphed launches!).
-    pub verify_prob_graph_b6: Option<CudaGraphExec>,
+    /// Dedicated stochastic verify CUDA Graphs keyed by `b = k_steps + 1` (`2..=8`):
+    /// L0..L39 + `lm_head` + fused `ds_dspark_reject_sample_reuse_k_f32` overlapped with `aux_stream` `DSpark` KV seeding.
+    pub verify_prob_graphs: HashMap<usize, CudaGraphExec>,
     /// Per-batch-size seed graph that resets the step state before each lauch.
     pub seed_graphs: HashMap<usize, CudaGraphExec>,
 }
@@ -2884,7 +3360,7 @@ pub struct DsparkState {
 /// One 128-token block of sliding-window KV (40 backbone + 3 MTP layers) stored in plain Grace RAM.
 /// `Arc`-shared across derived `PrefixSnapshot`s so multi-turn conversations never duplicate history,
 /// and populated from a pre-allocated 2-bank pinned bounce pool (ZERO per-block `cudaHostAlloc`!).
-const PREFIX_WIN_BLOCK: usize = 128; // matches SLIDING_WINDOW (half of WINDOW_RING_CAP = 256)
+const PREFIX_WIN_BLOCK: usize = 128; // matches SLIDING_WINDOW (<= WINDOW_RING_CAP = 192)
 const MAX_PREFIX_WIN_BLOCKS_PER_SNAP: usize = 1024; // up to 131,072 tokens of partial-prefix reuse (0 HBM, Grace LRU cap)
 const MAX_WIN_BOUNCE_SLOTS: usize = PREFILL_MAX_M / PREFIX_WIN_BLOCK; // 64 blocks per M<=8192 chunk
 const MAX_MTP_BOUNCE_SLOTS: usize = PREFILL_DSPARK_TAIL_M / PREFIX_WIN_BLOCK; // 4 blocks in trailing 512
@@ -3431,6 +3907,8 @@ pub struct Gb300ModelRunner {
     pub ep_rank: usize,
     /// Arbitrary-N SM120 Expert-Parallel world size (`1..=16`, e.g. 4, 7, 9).
     pub ep_size: usize,
+    /// Wave 41B routed-expert TP slice layout (`tp_size in {1, 2, 4}`).
+    pub(super) expert_layout: ExpertLayout,
     /// On worker ranks (`ep_rank > 0`): raw pointers to Rank 0's portable pinned Engram staging & flags.
     pub(super) shared_engram: Option<ep_mesh::SharedEngramPtrs>,
     /// True arbitrary-N DP-Attention (`DP=N` attention + `EP=N` MoE) mode flag.
@@ -3454,6 +3932,23 @@ pub struct Gb300ModelRunner {
     pub(super) ep_barrier: Option<Arc<std::sync::Barrier>>,
     /// Set of `(is_owner, strip_m)` shapes already warmed in cuBLASLt for `forward_real_prefill_large`.
     pub(super) warmed_prefill_m: std::collections::HashSet<(bool, usize)>,
+    /// Wave 36A: Active `(global_slot, next_pos)` of the non-owner TP prefill KV replica (`tp_slot = max_batch - 1`).
+    pub(super) tp_replica_state: Option<(usize, usize)>,
+    /// Wave 36A: Set of `strip_m` shapes already warmed in cuBLASLt for `forward_tp_prefill_large_body`.
+    pub(super) warmed_tp_prefill_m: std::collections::HashSet<usize>,
+    /// Wave 38B: Set of `strip_m` shapes already warmed in cuBLASLt for CP4 prefill.
+    pub(crate) warmed_cp_prefill_m: std::collections::HashSet<usize>,
+    /// Wave 38A: Base local slot index (`= real_local_cap`) of the dedicated non-owner mirror pool.
+    pub(crate) narrow_mirror_base: usize,
+    /// Wave 38A: Number of reserved non-owner mirror slots (`NARROW_MAX_SLOTS` on DP+EP2/4, else `0`).
+    pub(crate) narrow_max_slots: usize,
+    /// Wave 38A: Coordinator-owned Mirrored-KV Narrow `TP=2/4` slot allocator & hysteresis state.
+    pub(crate) narrow_mirrors: NarrowMirrorPool,
+    /// Wave 38A: Static per-rank GDDR7 KV base pointers & device ordinals for direct PCIe 5.0 P2P mirror sync.
+    pub(crate) peer_kv_ptrs: [ep_mesh::RankKvPeerPtrs; 16],
+    /// Tracks whether the most recent DP-Attention step actually overlapped `dspark_seed_kv` on `aux_stream`
+    /// (never `true` if DBO or `encoder_only` skipped seeding!).
+    pub(super) last_dp_step_seeded_dspark: bool,
     /// On Rank 0 when `ep_size > 1`: lockstep pool of `N - 1` dedicated SM120 GPU worker threads.
     pub(super) ep_pool: Option<ep_mesh::EpWorkerPool>,
 }
@@ -3586,20 +4081,132 @@ fn load_fp8_hbm(store: &SafetensorsStore, prefix: &str, stream: &CudaStream) -> 
     })
 }
 
-fn pack_expert_into_slot(store: &SafetensorsStore, ep: &str, dst: &mut [u8]) -> Result<()> {
+pub(super) fn pack_expert_into_slot_with_layout(
+    store: &SafetensorsStore,
+    ep: &str,
+    dst: &mut [u8],
+    layout: ExpertLayout,
+) -> Result<()> {
     let w1 = store.tensor_bytes(&format!("{ep}.w1.weight"))?;
     let s1 = store.tensor_bytes(&format!("{ep}.w1.scale"))?;
     let w2 = store.tensor_bytes(&format!("{ep}.w2.weight"))?;
     let s2 = store.tensor_bytes(&format!("{ep}.w2.scale"))?;
     let w3 = store.tensor_bytes(&format!("{ep}.w3.weight"))?;
     let s3 = store.tensor_bytes(&format!("{ep}.w3.scale"))?;
-    dst[EXP_W1_OFF..EXP_W1_OFF + EXP_W1_BYTES].copy_from_slice(w1);
-    dst[EXP_W1_SC_OFF..EXP_W1_SC_OFF + EXP_W1_SC_BYTES].copy_from_slice(s1);
-    dst[EXP_W2_OFF..EXP_W2_OFF + EXP_W2_BYTES].copy_from_slice(w2);
-    dst[EXP_W2_SC_OFF..EXP_W2_SC_OFF + EXP_W2_SC_BYTES].copy_from_slice(s2);
-    dst[EXP_W3_OFF..EXP_W3_OFF + EXP_W3_BYTES].copy_from_slice(w3);
-    dst[EXP_W3_SC_OFF..EXP_W3_SC_OFF + EXP_W3_SC_BYTES].copy_from_slice(s3);
+    if layout.tp_size == 1 {
+        dst[EXP_W1_OFF..EXP_W1_OFF + EXP_W1_BYTES].copy_from_slice(w1);
+        dst[EXP_W1_SC_OFF..EXP_W1_SC_OFF + EXP_W1_SC_BYTES].copy_from_slice(s1);
+        dst[EXP_W2_OFF..EXP_W2_OFF + EXP_W2_BYTES].copy_from_slice(w2);
+        dst[EXP_W2_SC_OFF..EXP_W2_SC_OFF + EXP_W2_SC_BYTES].copy_from_slice(s2);
+        dst[EXP_W3_OFF..EXP_W3_OFF + EXP_W3_BYTES].copy_from_slice(w3);
+        dst[EXP_W3_SC_OFF..EXP_W3_SC_OFF + EXP_W3_SC_BYTES].copy_from_slice(s3);
+        return Ok(());
+    }
+    let hidden_half = ds41::HIDDEN_SIZE / 2;
+    let hidden_sc = ds41::HIDDEN_SIZE / 32;
+    let r0 = layout.tp_rank * layout.local_inter;
+    let r1 = r0 + layout.local_inter;
+    dst[layout.w1_off..layout.w1_off + layout.w1_bytes]
+        .copy_from_slice(&w1[r0 * hidden_half..r1 * hidden_half]);
+    dst[layout.w1_sc_off..layout.w1_sc_off + layout.w1_sc_bytes]
+        .copy_from_slice(&s1[r0 * hidden_sc..r1 * hidden_sc]);
+
+    let w2_full_row = ds41::MOE_INTERMEDIATE_SIZE / 2;
+    let w2_local_row = layout.local_inter / 2;
+    let w2_col_start = layout.tp_rank * w2_local_row;
+    for row in 0..ds41::HIDDEN_SIZE {
+        let src_off = row * w2_full_row + w2_col_start;
+        let dst_off = layout.w2_off + row * w2_local_row;
+        dst[dst_off..dst_off + w2_local_row].copy_from_slice(&w2[src_off..src_off + w2_local_row]);
+    }
+
+    let s2_full_row = ds41::MOE_INTERMEDIATE_SIZE / 32;
+    let s2_local_row = layout.local_inter / 32;
+    let s2_blk_start = layout.tp_rank * s2_local_row;
+    for row in 0..ds41::HIDDEN_SIZE {
+        let src_off = row * s2_full_row + s2_blk_start;
+        let dst_off = layout.w2_sc_off + row * s2_local_row;
+        dst[dst_off..dst_off + s2_local_row].copy_from_slice(&s2[src_off..src_off + s2_local_row]);
+    }
+
+    dst[layout.w3_off..layout.w3_off + layout.w3_bytes]
+        .copy_from_slice(&w3[r0 * hidden_half..r1 * hidden_half]);
+    dst[layout.w3_sc_off..layout.w3_sc_off + layout.w3_sc_bytes]
+        .copy_from_slice(&s3[r0 * hidden_sc..r1 * hidden_sc]);
     Ok(())
+}
+
+/// Loads and concatenates 3 FP8 block-32 weights `[N0, K]`, `[N1, K]`, `[N2, K]` along rows into
+/// one `[N0 + N1 + N2, K]` [`Fp8Weight`] with one Blackwell 128x4 swizzled scale buffer
+/// (used for 1-GEMM `DSpark` `main_kv_proj` `[1536, 5120]`, inspired by `DeepSeek DeepInfer` `di_dflash.py`).
+fn load_stacked3_fp8_hbm(
+    store: &SafetensorsStore,
+    p0: &str,
+    p1: &str,
+    p2: &str,
+    stream: &CudaStream,
+) -> Result<Fp8Weight> {
+    let w0_b = store.tensor_bytes(&format!("{p0}.weight"))?;
+    let s0_b = store.tensor_bytes(&format!("{p0}.scale"))?;
+    let w1_b = store.tensor_bytes(&format!("{p1}.weight"))?;
+    let s1_b = store.tensor_bytes(&format!("{p1}.scale"))?;
+    let w2_b = store.tensor_bytes(&format!("{p2}.weight"))?;
+    let s2_b = store.tensor_bytes(&format!("{p2}.scale"))?;
+    let m0 = store.get_meta(&format!("{p0}.weight")).context("stacked3 fp8 p0")?;
+    let m1 = store.get_meta(&format!("{p1}.weight")).context("stacked3 fp8 p1")?;
+    let m2 = store.get_meta(&format!("{p2}.weight")).context("stacked3 fp8 p2")?;
+    ensure!(
+        m0.shape[1] == m1.shape[1] && m0.shape[1] == m2.shape[1],
+        "stacked3 fp8 K mismatch: {}, {}, {}",
+        m0.shape[1],
+        m1.shape[1],
+        m2.shape[1]
+    );
+    ensure!(
+        m0.shape[0].is_multiple_of(32)
+            && m1.shape[0].is_multiple_of(32)
+            && m2.shape[0].is_multiple_of(32),
+        "stacked3 fp8 N must be block-32 aligned: {}, {}, {}",
+        m0.shape[0],
+        m1.shape[0],
+        m2.shape[0]
+    );
+    let n = m0.shape[0] + m1.shape[0] + m2.shape[0];
+    let k = m0.shape[1];
+    let mut w_all = Vec::with_capacity(w0_b.len() + w1_b.len() + w2_b.len());
+    w_all.extend_from_slice(w0_b);
+    w_all.extend_from_slice(w1_b);
+    w_all.extend_from_slice(w2_b);
+    let mut s_all = Vec::with_capacity(s0_b.len() + s1_b.len() + s2_b.len());
+    s_all.extend_from_slice(s0_b);
+    s_all.extend_from_slice(s1_b);
+    s_all.extend_from_slice(s2_b);
+
+    let weight = DeviceBuf::from_slice(&w_all, stream)?;
+    let scale = DeviceBuf::from_slice(&s_all, stream)?;
+    // SAFETY: live device buffers sized for `(n, k)` on `stream`.
+    let sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(count_i32(n), count_i32(k)) };
+    let mut scale_swizzled = DeviceBuf::<u8>::alloc(sw_bytes)?;
+    check_cuda(
+        // SAFETY: live device buffers sized for `(n, k)` on `stream`.
+        unsafe {
+            ffi::ds_swizzle_fp8_blk32_scales(
+                scale.as_ptr(),
+                scale_swizzled.as_mut_ptr(),
+                count_i32(n),
+                count_i32(k),
+                stream.raw(),
+            )
+        },
+        "swizzle_stacked3_fp8_scales",
+    )?;
+    Ok(Fp8Weight {
+        weight,
+        scale,
+        scale_swizzled,
+        n,
+        k,
+    })
 }
 
 fn load_stacked_fp8_w13_hbm(
@@ -3805,6 +4412,9 @@ fn load_layer_slabs(
     hot_hbm_experts: usize,
     ep_rank: usize,
     ep_size: usize,
+    expert_ep_rank: usize,
+    expert_ep_size: usize,
+    layout: ExpertLayout,
     replicas_per_layer: usize,
     full_shared: bool,
     seed_hits: Option<&[u64]>,
@@ -3816,7 +4426,7 @@ fn load_layer_slabs(
 
     on_phase("Ranking experts for HBM / Grace placement");
     // Cov-EPLB (arXiv:2611.11402) + Wave 23C skew-weighted D'Hondt hot-expert replication:
-    // rank experts by hotness and partition across `ep_size` GPUs via tier-by-tier weight-space
+    // rank experts by hotness and partition across `expert_ep_size` groups via tier-by-tier weight-space
     // cosine-similarity graph coloring, optionally replicating top hot experts into spare VRAM.
     let local_placements: Vec<cov_eplb::LocalExpertPlacement> = if max_experts == ds41::N_ROUTED_EXPERTS
         && let (Ok(bias_bytes), Ok(w_bytes)) = (
@@ -3834,13 +4444,13 @@ fn load_layer_slabs(
             seed_hits,
             max_experts,
             ds41::HIDDEN_SIZE,
-            ep_size,
-            ep_rank,
+            expert_ep_size,
+            expert_ep_rank,
             replicas_per_layer,
         )
-    } else if ep_size > 1 {
+    } else if expert_ep_size > 1 {
         (0..max_experts)
-            .filter(|&pos| pos % ep_size == ep_rank)
+            .filter(|&pos| pos % expert_ep_size == expert_ep_rank)
             .map(|orig_e| cov_eplb::LocalExpertPlacement {
                 orig_e,
                 replica_cnt: 1,
@@ -3866,7 +4476,7 @@ fn load_layer_slabs(
     // 1. Pack hot HBM experts in sequential NVMe disk order `(shard_idx, file_offset)` across 72 Grace cores
     //    into their target `slot_idx` inside pinned staging, then ONE NVLink-C2C H2D copy!
     let hbm_expert_slab = if hbm_exp > 0 {
-        let hbm_bytes = hbm_exp * EXP_STRIDE;
+        let hbm_bytes = hbm_exp * layout.stride;
         on_phase("Reading / packing hot checkpoint weights (Grace staging)");
         let mut hbm_work: Vec<(usize, usize, (usize, usize))> = hbm_ids
             .iter()
@@ -3887,11 +4497,11 @@ fn load_layer_slabs(
             // SAFETY: the view was derived from a live `UVa`/mmap slab of exactly this length, so it covers initialised bytys the slab owns.
             let slot = unsafe {
                 std::slice::from_raw_parts_mut(
-                    addr_ptr_mut::<u8>(stage_base).add(slot_idx * EXP_STRIDE),
-                    EXP_STRIDE,
+                    addr_ptr_mut::<u8>(stage_base).add(slot_idx * layout.stride),
+                    layout.stride,
                 )
             };
-            pack_expert_into_slot(store, &ep, slot)
+            pack_expert_into_slot_with_layout(store, &ep, slot, layout)
         })?;
         // This measures allocation/enqueue on the host, not isolated GPU copy latency:
         // the H2D transfer still overlaps cold packing, and we keep the existing sync below.
@@ -3937,7 +4547,7 @@ fn load_layer_slabs(
     let uva_next_spare_slot = uva_exp;
     let uva_expert_slab = if uva_exp > 0 {
         on_phase("Allocating Grace cold weight slabs");
-        let mut uva_slab = UvaPinnedBuf::<u8>::alloc(uva_total_slots * EXP_STRIDE)?;
+        let mut uva_slab = UvaPinnedBuf::<u8>::alloc(uva_total_slots * layout.stride)?;
         on_phase("Reading / packing cold checkpoint weights (Grace UVA)");
         let mut uva_work: Vec<(usize, usize, (usize, usize))> = uva_ids
             .iter()
@@ -3958,11 +4568,11 @@ fn load_layer_slabs(
             // SAFETY: the view was derived from a live `UVa`/mmap slab of exactly this length, so it covers initialised bytys the slab owns.
             let slot = unsafe {
                 std::slice::from_raw_parts_mut(
-                    addr_ptr_mut::<u8>(uva_base).add(slot_idx * EXP_STRIDE),
-                    EXP_STRIDE,
+                    addr_ptr_mut::<u8>(uva_base).add(slot_idx * layout.stride),
+                    layout.stride,
                 )
             };
-            pack_expert_into_slot(store, &ep, slot)
+            pack_expert_into_slot_with_layout(store, &ep, slot, layout)
         })?;
         for (slot_idx, &orig_e) in uva_ids.iter().enumerate() {
             uva_backing_slot[orig_e] = dim_i16(slot_idx);
@@ -3991,7 +4601,7 @@ fn load_layer_slabs(
         for (slot_idx, entry) in hbm_entries.iter().enumerate() {
             let orig_e = entry.orig_e;
             // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-            let base_ptr = unsafe { base.add(slot_idx * EXP_STRIDE) };
+            let base_ptr = unsafe { base.add(slot_idx * layout.stride) };
             let meta_is_hbm = if entry.replica_cnt > 1 {
                 1 | (i32::from(entry.replica_cnt) << 8) | (i32::from(entry.replica_idx) << 16)
             } else {
@@ -3999,17 +4609,17 @@ fn load_layer_slabs(
             };
             ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w1: unsafe { base_ptr.add(EXP_W1_OFF) },
+                w1: unsafe { base_ptr.add(layout.w1_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w1_scale: unsafe { base_ptr.add(EXP_W1_SC_OFF) },
+                w1_scale: unsafe { base_ptr.add(layout.w1_sc_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w2: unsafe { base_ptr.add(EXP_W2_OFF) },
+                w2: unsafe { base_ptr.add(layout.w2_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w2_scale: unsafe { base_ptr.add(EXP_W2_SC_OFF) },
+                w2_scale: unsafe { base_ptr.add(layout.w2_sc_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w3: unsafe { base_ptr.add(EXP_W3_OFF) },
+                w3: unsafe { base_ptr.add(layout.w3_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w3_scale: unsafe { base_ptr.add(EXP_W3_SC_OFF) },
+                w3_scale: unsafe { base_ptr.add(layout.w3_sc_off) },
                 is_hbm: meta_is_hbm,
             };
         }
@@ -4018,20 +4628,20 @@ fn load_layer_slabs(
         let base = uva_slab.as_ptr();
         for (slot_idx, &orig_e) in uva_ids.iter().enumerate() {
             // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-            let base_ptr = unsafe { base.add(slot_idx * EXP_STRIDE) };
+            let base_ptr = unsafe { base.add(slot_idx * layout.stride) };
             ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w1: unsafe { base_ptr.add(EXP_W1_OFF) },
+                w1: unsafe { base_ptr.add(layout.w1_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w1_scale: unsafe { base_ptr.add(EXP_W1_SC_OFF) },
+                w1_scale: unsafe { base_ptr.add(layout.w1_sc_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w2: unsafe { base_ptr.add(EXP_W2_OFF) },
+                w2: unsafe { base_ptr.add(layout.w2_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w2_scale: unsafe { base_ptr.add(EXP_W2_SC_OFF) },
+                w2_scale: unsafe { base_ptr.add(layout.w2_sc_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w3: unsafe { base_ptr.add(EXP_W3_OFF) },
+                w3: unsafe { base_ptr.add(layout.w3_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w3_scale: unsafe { base_ptr.add(EXP_W3_SC_OFF) },
+                w3_scale: unsafe { base_ptr.add(layout.w3_sc_off) },
                 is_hbm: 0,
             };
         }
@@ -4162,6 +4772,7 @@ fn load_layer_slabs(
         attn_sink: load_f32_hbm(store, &format!("{p}.attn.attn_sink"), stream)?,
         wo_a: load_fp8_hbm(store, &format!("{p}.attn.wo_a"), stream)?,
         wo_b: load_fp8_hbm(store, &format!("{p}.attn.wo_b"), stream)?,
+        wo_b_tp: None,
         gate_weight: load_u16_hbm(store, &format!("{p}.ffn.gate.weight"), stream)?,
         gate_bias: load_f32_hbm(store, &format!("{p}.ffn.gate.bias"), stream)?,
         shared_w2: if full_shared {
@@ -4191,6 +4802,29 @@ fn load_layer_slabs(
                 ep_size,
                 stream,
             )?
+        },
+        shared_w2_tp: if full_shared && (ep_size == 2 || ep_size == 4) {
+            Some(load_fp8_hbm_k_sliced(
+                store,
+                &format!("{p}.ffn.shared_experts.w2"),
+                ep_rank,
+                ep_size,
+                stream,
+            )?)
+        } else {
+            None
+        },
+        shared_w13_tp: if full_shared && (ep_size == 2 || ep_size == 4) {
+            Some(load_stacked_fp8_w13_hbm_sliced(
+                store,
+                &format!("{p}.ffn.shared_experts.w1"),
+                &format!("{p}.ffn.shared_experts.w3"),
+                ep_rank,
+                ep_size,
+                stream,
+            )?)
+        } else {
+            None
         },
         hbm_expert_slab,
         uva_expert_slab,
@@ -4246,6 +4880,7 @@ impl DsparkState {
 
     #[expect(
         clippy::too_many_lines,
+        clippy::too_many_arguments,
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
     )]
     fn load(
@@ -4253,12 +4888,32 @@ impl DsparkState {
         max_batch: usize,
         ep_rank: usize,
         ep_size: usize,
+        expert_ep_rank: usize,
+        expert_ep_size: usize,
+        layout: ExpertLayout,
         head_vocab_offset: usize,
         head_local_vocab: usize,
         stream: &CudaStream,
     ) -> Result<Self> {
         let main_proj = load_fp8_hbm(store, "mtp.0.main_proj", stream)?;
         let main_norm = load_u16_hbm(store, "mtp.0.main_norm.weight", stream)?;
+        // Stacked [1536, 5120] main-KV projection + [3, 512] BF16 kv_norm for fused 1-GEMM
+        // DSpark KV seeding (inspired by DeepSeek DeepInfer `di_dflash.py`).
+        let main_kv_proj = load_stacked3_fp8_hbm(
+            store,
+            "mtp.0.attn.wkv",
+            "mtp.1.attn.wkv",
+            "mtp.2.attn.wkv",
+            stream,
+        )?;
+        let mut main_kv_norm_host = Vec::with_capacity(ds41::NUM_MTP_LAYERS * ds41::HEAD_DIM);
+        for m_lid in 0..ds41::NUM_MTP_LAYERS {
+            let name = format!("mtp.{m_lid}.attn.kv_norm.weight");
+            let bytes = store.tensor_bytes(&name)?;
+            let sl: &[u16] = alined_slice(bytes).with_context(|| format!("BF16 tensor {name}"))?;
+            main_kv_norm_host.extend_from_slice(sl);
+        }
+        let main_kv_norm = DeviceBuf::from_slice(&main_kv_norm_host, stream)?;
         let final_norm = load_u16_hbm(store, "mtp.2.norm.weight", stream)?;
         let markov_embed = load_u16_hbm(store, "mtp.2.markov_head.embed.weight", stream)?;
         // Keep full `markov_head` [129280, 256] in GDDR7 on Rank 0 so stochastic (temp > 0)
@@ -4287,14 +4942,14 @@ impl DsparkState {
         } else {
             None
         };
-        let mut d_confidence = UvaPinnedBuf::<f32>::alloc(ds41::DSPARK_BLOCK_SIZE)?;
+        let mut d_confidence = UvaPinnedBuf::<f32>::alloc(crate::dspark_control::DSPARK_MAX_K)?;
         d_confidence.as_mut_slice().fill(1.0);
         let mut d_batch_confidence = UvaPinnedBuf::<f32>::alloc(DSPARK_MAX_BATCH_TOKENS)?;
         d_batch_confidence.as_mut_slice().fill(1.0);
 
         let n_exp = ds41::DSPARK_N_ROUTED_EXPERTS; // 128
-        let local_n_exp = if ep_size > 1 {
-            (0..n_exp).filter(|pos| pos % ep_size == ep_rank).count()
+        let local_n_exp = if expert_ep_size > 1 {
+            (0..n_exp).filter(|pos| pos % expert_ep_size == expert_ep_rank).count()
         } else {
             n_exp
         };
@@ -4304,11 +4959,14 @@ impl DsparkState {
         let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_b, &raw mut total_b) };
         let reserve_b: usize = 4 * 1024 * 1024 * 1024; // 4 GiB headroom for RoPE + Prefill + KV
         let avail_for_exp = free_b.saturating_sub(reserve_b);
-        let hbm_exp = (avail_for_exp / (ds41::NUM_MTP_LAYERS * EXP_STRIDE)).min(local_n_exp);
+        let hbm_exp = (avail_for_exp / (ds41::NUM_MTP_LAYERS * layout.stride)).min(local_n_exp);
         let uva_exp = local_n_exp.saturating_sub(hbm_exp);
         info!(
             ep_rank,
             ep_size,
+            expert_ep_rank,
+            expert_ep_size,
+            expert_tp = layout.tp_size,
             free_gib = size_f64(free_b) / (1024.0 * 1024.0 * 1024.0),
             hbm_exp,
             local_n_exp,
@@ -4316,7 +4974,7 @@ impl DsparkState {
             uva_exp,
             "DSPARK_EXPERT_PLAN"
         );
-        let mut hbm_staging = UvaPinnedBuf::<u8>::alloc(hbm_exp.max(1) * EXP_STRIDE)?;
+        let mut hbm_staging = UvaPinnedBuf::<u8>::alloc(hbm_exp.max(1) * layout.stride)?;
         let mut layers = Vec::with_capacity(ds41::NUM_MTP_LAYERS);
         for m_lid in 0..ds41::NUM_MTP_LAYERS {
             let p = format!("mtp.{m_lid}");
@@ -4334,11 +4992,11 @@ impl DsparkState {
                     None,
                     n_exp,
                     ds41::HIDDEN_SIZE,
-                    ep_size,
-                    ep_rank,
+                    expert_ep_size,
+                    expert_ep_rank,
                 )
-            } else if ep_size > 1 {
-                (0..n_exp).filter(|&pos| pos % ep_size == ep_rank).collect()
+            } else if expert_ep_size > 1 {
+                (0..n_exp).filter(|&pos| pos % expert_ep_size == expert_ep_rank).collect()
             } else {
                 (0..n_exp).collect()
             };
@@ -4346,14 +5004,14 @@ impl DsparkState {
             let uva_ids = &local_ranked[hbm_ids.len()..];
 
             let hbm_slab = if hbm_exp > 0 {
-                let hbm_bytes = hbm_exp * EXP_STRIDE;
+                let hbm_bytes = hbm_exp * layout.stride;
                 hbm_staging.as_mut_slice()[..hbm_bytes]
-                    .par_chunks_exact_mut(EXP_STRIDE)
+                    .par_chunks_exact_mut(layout.stride)
                     .enumerate()
                     .try_for_each(|(slot_idx, slot)| {
                         let orig_e = hbm_ids[slot_idx];
                         let ep = format!("{p}.ffn.experts.{orig_e}");
-                        pack_expert_into_slot(store, &ep, slot)
+                        pack_expert_into_slot_with_layout(store, &ep, slot, layout)
                     })?;
                 let mut dev = DeviceBuf::<u8>::alloc(hbm_bytes)?;
                 check_cuda(
@@ -4375,14 +5033,14 @@ impl DsparkState {
             };
 
             let uva_slab = if uva_exp > 0 {
-                let mut slab = UvaPinnedBuf::<u8>::alloc(uva_exp * EXP_STRIDE)?;
+                let mut slab = UvaPinnedBuf::<u8>::alloc(uva_exp * layout.stride)?;
                 slab.as_mut_slice()
-                    .par_chunks_exact_mut(EXP_STRIDE)
+                    .par_chunks_exact_mut(layout.stride)
                     .enumerate()
                     .try_for_each(|(slot_idx, slot)| {
                         let orig_e = uva_ids[slot_idx];
                         let ep = format!("{p}.ffn.experts.{orig_e}");
-                        pack_expert_into_slot(store, &ep, slot)
+                        pack_expert_into_slot_with_layout(store, &ep, slot, layout)
                     })?;
                 Some(slab)
             } else {
@@ -4405,20 +5063,20 @@ impl DsparkState {
                 let base = dev.as_ptr();
                 for (slot_idx, &orig_e) in hbm_ids.iter().enumerate() {
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    let bp = unsafe { base.add(slot_idx * EXP_STRIDE) };
+                    let bp = unsafe { base.add(slot_idx * layout.stride) };
                     ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w1: unsafe { bp.add(EXP_W1_OFF) },
+                        w1: unsafe { bp.add(layout.w1_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w1_scale: unsafe { bp.add(EXP_W1_SC_OFF) },
+                        w1_scale: unsafe { bp.add(layout.w1_sc_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w2: unsafe { bp.add(EXP_W2_OFF) },
+                        w2: unsafe { bp.add(layout.w2_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w2_scale: unsafe { bp.add(EXP_W2_SC_OFF) },
+                        w2_scale: unsafe { bp.add(layout.w2_sc_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w3: unsafe { bp.add(EXP_W3_OFF) },
+                        w3: unsafe { bp.add(layout.w3_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w3_scale: unsafe { bp.add(EXP_W3_SC_OFF) },
+                        w3_scale: unsafe { bp.add(layout.w3_sc_off) },
                         is_hbm: 1,
                     };
                 }
@@ -4427,20 +5085,20 @@ impl DsparkState {
                 let base = slab.as_ptr();
                 for (slot_idx, &orig_e) in uva_ids.iter().enumerate() {
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    let bp = unsafe { base.add(slot_idx * EXP_STRIDE) };
+                    let bp = unsafe { base.add(slot_idx * layout.stride) };
                     ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w1: unsafe { bp.add(EXP_W1_OFF) },
+                        w1: unsafe { bp.add(layout.w1_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w1_scale: unsafe { bp.add(EXP_W1_SC_OFF) },
+                        w1_scale: unsafe { bp.add(layout.w1_sc_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w2: unsafe { bp.add(EXP_W2_OFF) },
+                        w2: unsafe { bp.add(layout.w2_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w2_scale: unsafe { bp.add(EXP_W2_SC_OFF) },
+                        w2_scale: unsafe { bp.add(layout.w2_sc_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w3: unsafe { bp.add(EXP_W3_OFF) },
+                        w3: unsafe { bp.add(layout.w3_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w3_scale: unsafe { bp.add(EXP_W3_SC_OFF) },
+                        w3_scale: unsafe { bp.add(layout.w3_sc_off) },
                         is_hbm: 0,
                     };
                 }
@@ -4497,15 +5155,22 @@ impl DsparkState {
         )?;
         window_kv.zero_async(stream)?;
 
+        let max_k = crate::dspark_control::DSPARK_MAX_K;
+        let max_chained_k = crate::dspark_control::MAX_CHAINED_VERIFY_K;
         let batch_scratch_tokens = if ep_size > 1 {
             DSPARK_MAX_LOCAL_BATCH_TOKENS
         } else {
-            DSPARK_MAX_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE
+            DSPARK_MAX_PROB_BATCH_STREAMS * max_k
         };
+        let mut d_dp_prob_dspark_k_limits =
+            UvaPinnedBuf::<u32>::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS)?;
+        d_dp_prob_dspark_k_limits.as_mut_slice().fill(0);
         let batch_scratch = DsparkBatchScratch::alloc(stream, batch_scratch_tokens)?;
         Ok(Self {
             main_proj,
             main_norm,
+            main_kv_proj,
+            main_kv_norm,
             final_norm,
             markov_embed,
             markov_head,
@@ -4525,72 +5190,74 @@ impl DsparkState {
             main_hidden: DeviceBuf::alloc(max_batch * 3 * ds41::HIDDEN_SIZE)?,
             main_x_raw: DeviceBuf::alloc(max_batch * ds41::HIDDEN_SIZE)?,
             main_x: DeviceBuf::alloc(max_batch * ds41::HIDDEN_SIZE)?,
-            main_kv_raw: DeviceBuf::alloc(max_batch * ds41::HEAD_DIM)?,
+            main_kv_raw: DeviceBuf::alloc(max_batch * ds41::NUM_MTP_LAYERS * ds41::HEAD_DIM)?,
             window_kv,
             self_kv: DeviceBuf::alloc(batch_scratch_tokens * COMP_KV_BYTES)?,
             d_seed_pos: UvaPinnedBuf::alloc(max_batch)?,
             d_seed_slots: UvaPinnedBuf::alloc(max_batch)?,
-            d_draft_tids: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
-            d_draft_pos: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
-            d_draft_slots: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
+            d_draft_tids: UvaPinnedBuf::alloc(max_k)?,
+            d_draft_pos: UvaPinnedBuf::alloc(max_k)?,
+            d_draft_slots: UvaPinnedBuf::alloc(max_k)?,
             d_start_pos: UvaPinnedBuf::alloc(1)?,
             d_topk_idxs: DeviceBuf::alloc(
-                batch_scratch_tokens * (ds41::SLIDING_WINDOW + ds41::DSPARK_BLOCK_SIZE),
+                batch_scratch_tokens * (ds41::SLIDING_WINDOW + max_k),
             )?,
-            d_out_ids: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE + 1)?,
+            d_out_ids: UvaPinnedBuf::alloc(max_k + 1)?,
             d_batch_draft_tids: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
             d_batch_draft_pos: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
             d_batch_draft_slots: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
             d_batch_start_pos: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS)?,
-            d_batch_out_ids: UvaPinnedBuf::alloc(
-                DSPARK_MAX_BATCH_STREAMS * (ds41::DSPARK_BLOCK_SIZE + 1),
-            )?,
+            d_batch_out_ids: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS * (max_k + 1))?,
             d_batch_prob_temp: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS)?,
             d_batch_prob_top_p: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS)?,
             d_batch_prob_rng_u: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
-            draft_logits: DeviceBuf::alloc(ds41::DSPARK_BLOCK_SIZE * ds41::VOCAB_SIZE)?,
+            draft_logits: DeviceBuf::alloc(max_k * ds41::VOCAB_SIZE)?,
             draft_logits_batch: DeviceBuf::alloc(
-                DSPARK_MAX_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE * ds41::VOCAB_SIZE,
+                DSPARK_MAX_PROB_BATCH_STREAMS * max_k * ds41::VOCAB_SIZE,
             )?,
             d_batch_draft_ids: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
             d_prob_temp: UvaPinnedBuf::alloc(1)?,
             d_prob_top_p: UvaPinnedBuf::alloc(1)?,
-            d_prob_rng_u: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
-            d_reject_params: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS * 8)?,
-            d_reject_tokens: UvaPinnedBuf::alloc(
-                DSPARK_MAX_BATCH_STREAMS * (ds41::DSPARK_BLOCK_SIZE + 1),
+            d_prob_rng_u: UvaPinnedBuf::alloc(max_k)?,
+            d_reject_params: UvaPinnedBuf::alloc(
+                DSPARK_MAX_BATCH_STREAMS * DSPARK_REJECT_PARAMS_STRIDE,
             )?,
+            d_reject_tokens: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS * (max_k + 1))?,
             d_reject_count: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS)?,
             dp_prob_max_streams: 0,
             dp_prob_draft_local_logits: None,
             d_dp_prob_temps: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS)?,
-            d_dp_prob_seeds: UvaPinnedBuf::alloc(
-                DSPARK_MAX_DP_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE,
-            )?,
-            d_dp_prob_step_q: UvaPinnedBuf::alloc(
-                DSPARK_MAX_DP_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE,
+            d_dp_prob_top_ps: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS)?,
+            d_dp_prob_seeds: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k)?,
+            d_dp_prob_step_q: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k)?,
+            d_dp_prob_step_q_meta: UvaPinnedBuf::alloc(
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k * 3,
             )?,
             d_dp_prob_verify_draft_ids: UvaPinnedBuf::alloc(
-                DSPARK_MAX_DP_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE,
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_chained_k,
             )?,
             d_dp_prob_verify_q_probs: UvaPinnedBuf::alloc(
-                DSPARK_MAX_DP_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE,
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_chained_k,
+            )?,
+            d_dp_prob_verify_q_meta: UvaPinnedBuf::alloc(
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k * 3,
             )?,
             d_dp_prob_out_toks: UvaPinnedBuf::alloc(
-                DSPARK_MAX_DP_PROB_BATCH_STREAMS * (ds41::DSPARK_BLOCK_SIZE + 1),
+                DSPARK_MAX_DP_PROB_BATCH_STREAMS * (max_chained_k + 1),
             )?,
             d_dp_prob_out_counts: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS)?,
+            d_dp_prob_dspark_k_limits,
             dp_prob_last_draft_slots: Vec::new(),
             dp_prob_last_q_probs: Vec::new(),
+            dp_prob_last_q_meta: Vec::new(),
+            dp_prob_last_block: ds41::DSPARK_BLOCK_SIZE,
+            dp_prob_last_has_top_p: false,
             dp_prob_last_valid: false,
-            draft_graph: None,
-            draft_prob_graph: None,
-            draft_prob_graph_k3: None,
-            draft_prob_graph_k2: None,
-            draft_prob_graph_k1: None,
+            draft_graphs: HashMap::new(),
+            draft_prob_graphs: HashMap::new(),
             draft_batch_greedy_graphs: HashMap::new(),
             draft_batch_prob_graphs: HashMap::new(),
-            verify_prob_graph_b6: None,
+            verify_prob_graphs: HashMap::new(),
             seed_graphs: HashMap::new(),
         })
     }
@@ -4623,7 +5290,21 @@ impl Gb300ModelRunner {
 
         let mut staging = UvaPinnedBuf::<u8>::alloc(12 * EXP_STRIDE)?;
         let (l0, hbm_exp, uva_exp) = load_layer_slabs(
-            store, 0, 16, 12, 0, 1, 0, false, None, &mut staging, &stream, &mut |_| {},
+            store,
+            0,
+            16,
+            12,
+            0,
+            1,
+            0,
+            1,
+            ExpertLayout::full(),
+            0,
+            false,
+            None,
+            &mut staging,
+            &stream,
+            &mut |_| {},
         )?;
         ensure!(hbm_exp == 12, "probe must have 12 HBM3e experts (75%)");
         ensure!(uva_exp == 4, "probe must have 4 Grace-C2C UVA experts (25%)");
@@ -4748,6 +5429,7 @@ impl Gb300ModelRunner {
             loaded_uva_experts: uva_exp,
             ep_rank: 0,
             ep_size: 1,
+            expert_layout: ExpertLayout::full(),
             shared_engram: None,
             dp_attn_enabled: false,
             dp_shared_full: false,
@@ -4758,6 +5440,14 @@ impl Gb300ModelRunner {
             dp_slot_engram_hist: Vec::new(),
             ep_barrier: None,
             warmed_prefill_m: std::collections::HashSet::new(),
+            tp_replica_state: None,
+            warmed_tp_prefill_m: std::collections::HashSet::new(),
+            warmed_cp_prefill_m: std::collections::HashSet::new(),
+            narrow_mirror_base: max_batch,
+            narrow_max_slots: 0,
+            narrow_mirrors: NarrowMirrorPool::new(0, max_batch, 0),
+            peer_kv_ptrs: [ep_mesh::RankKvPeerPtrs::default(); 16],
+            last_dp_step_seeded_dspark: false,
             ep_pool: None,
         })
     }
@@ -4905,12 +5595,20 @@ impl Gb300ModelRunner {
                 "Enabling True Arbitrary-N DP-Attention (DP=N Attention + EP=N MoE)"
             );
         }
-        // Reserve 1 extra local KV slot (`local_max_batch`) under DP-Attention exclusively as a
-        // crash-proof dummy KV sink for Wave 34C bucket-padded CUDA Graph rows (`pos = 0`).
-        // Scheduler caps global slots at `dp_max_global_b = local_max_batch * ep_size`, so every
-        // real local slot is strictly `< local_max_batch < max_batch` and never aliases this sink.
+        // Local slot layout under DP-Attention:
+        // - `[0 .. local_max_batch)`: canonical Wide slots owned by this rank (`gslot / ep_size`)
+        // - `[local_max_batch .. local_max_batch + narrow_max_slots)`: Wave 38A non-owner mirror slots
+        // - `max_batch - 1`: reserved dummy KV sink for bucket-padded CUDA Graph rows (`pos = 0`)
+        // Scheduler caps global slots at `dp_max_global_b = local_max_batch * ep_size`, so canonical
+        // slots, mirror slots, and `dummy_slot` are strictly pairwise disjoint.
+        let narrow_max_slots = if dp_attn_enabled && (ep_size == 2 || ep_size == 4) {
+            NARROW_MAX_SLOTS
+        } else {
+            0
+        };
+        let narrow_mirror_base = local_max_batch;
         let max_batch = if dp_attn_enabled {
-            local_max_batch + 1
+            local_max_batch + narrow_max_slots + 1
         } else {
             local_max_batch
         };
@@ -4987,6 +5685,8 @@ impl Gb300ModelRunner {
         let min_replicas_per_gpu = AtomicUsize::new(usize::MAX);
         let shared_engram_slot: parking_lot::Mutex<Option<ep_mesh::SharedEngramPtrs>> =
             parking_lot::Mutex::new(None);
+        let shared_peer_kv_slots: parking_lot::Mutex<[ep_mesh::RankKvPeerPtrs; 16]> =
+            parking_lot::Mutex::new([ep_mesh::RankKvPeerPtrs::default(); 16]);
         let engram_barrier = std::sync::Barrier::new(ep_size);
         let min_free_post_kv = AtomicUsize::new(usize::MAX);
         let max_prog_needed_cluster = AtomicUsize::new(0);
@@ -5013,6 +5713,7 @@ impl Gb300ModelRunner {
             let rep_bar = &replica_barrier;
             let min_rep_ref = &min_replicas_per_gpu;
             let se_slot = &shared_engram_slot;
+            let pkv_slots = &shared_peer_kv_slots;
             let eng_bar = &engram_barrier;
             let min_post_kv_ref = &min_free_post_kv;
             let max_prog_ref = &max_prog_needed_cluster;
@@ -5077,7 +5778,10 @@ impl Gb300ModelRunner {
                         let head_local_logits = if ep_size > 1 {
                             let rows = max_batch
                                 .min(64)
-                                .max(DSPARK_MAX_PROB_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE);
+                                .max(
+                                    DSPARK_MAX_PROB_BATCH_STREAMS
+                                        * crate::dspark_control::DSPARK_MAX_K,
+                                );
                             Some(DeviceBuf::<f32>::alloc(rows * head_local_vocab)?)
                         } else {
                             None
@@ -5103,14 +5807,33 @@ impl Gb300ModelRunner {
                             local_max_batch > 1024 && per_gpu_total_gib < 110.0;
                         let load_dspark = !disable_dspark_env
                             && (!(low_vram_gpu || high_batch_kv_mode) || force_dspark_env);
+                        let expert_tp = resolve_expert_tp(ep_size);
+                        let expert_ep_size = ep_size / expert_tp;
+                        let expert_ep_rank = ep_rank / expert_tp;
+                        let expert_layout = ExpertLayout::new(ep_rank % expert_tp, expert_tp);
+                        if ep_rank == 0 && expert_tp > 1 {
+                            info!(
+                                ep_size,
+                                expert_tp,
+                                expert_ep_size,
+                                local_inter = expert_layout.local_inter,
+                                stride_bytes = expert_layout.stride,
+                                "MOE_EXPERT_TP_CONFIG"
+                            );
+                        }
                         let local_per_layer_max = (0..ds41::N_ROUTED_EXPERTS)
-                            .filter(|pos| pos % ep_size == ep_rank)
+                            .filter(|pos| pos % expert_ep_size == expert_ep_rank)
                             .count();
                         let total_local_experts = ds41::NUM_HIDDEN_LAYERS * local_per_layer_max;
                         let extra_high_batch_reserve =
                             local_max_batch.saturating_sub(1024) * (6 * 1024 * 1024);
                         let full_shared_extra_bytes = if dp_shared_full {
-                            1_100 * 1024 * 1024usize
+                            let tp_shared_extra = if ep_size == 2 || ep_size == 4 {
+                                360 * 1024 * 1024usize
+                            } else {
+                                0
+                            };
+                            1_100 * 1024 * 1024usize + tp_shared_extra
                         } else {
                             0
                         };
@@ -5126,12 +5849,13 @@ impl Gb300ModelRunner {
                                 + full_shared_extra_bytes
                                 + post_reserve,
                         );
-                        let raw_hbm_slots = avail_for_experts / EXP_STRIDE;
+                        let raw_hbm_slots = avail_for_experts / expert_layout.stride;
                         let req_replicas_total = std::env::var("SAGE_EPLB_REPLICA_EXPERTS")
                             .ok()
                             .and_then(|v| v.parse::<usize>().ok())
                             .unwrap_or(0);
                         let local_extra_cap = if ep_size > 1
+                            && expert_tp == 1
                             && req_replicas_total > 0
                             && raw_hbm_slots >= total_local_experts
                         {
@@ -5172,8 +5896,9 @@ impl Gb300ModelRunner {
                             arr
                         };
 
-                        let mut staging =
-                            UvaPinnedBuf::<u8>::alloc(max_local_per_layer.max(1) * EXP_STRIDE)?;
+                        let mut staging = UvaPinnedBuf::<u8>::alloc(
+                            max_local_per_layer.max(1) * expert_layout.stride,
+                        )?;
                         let mut layers = Vec::with_capacity(ds41::NUM_HIDDEN_LAYERS);
                         let mut hbm_total = 0usize;
                         let mut uva_total = 0usize;
@@ -5188,6 +5913,9 @@ impl Gb300ModelRunner {
                                 per_layer_hot[lid],
                                 ep_rank,
                                 ep_size,
+                                expert_ep_rank,
+                                expert_ep_size,
+                                expert_layout,
                                 replicas_per_layer,
                                 dp_shared_full,
                                 seed_ref.map(|c| c[lid].as_slice()),
@@ -5213,6 +5941,30 @@ impl Gb300ModelRunner {
                         // SAFETY: sets per-device tile-cap ceiling for `sm120_ep_max_tiles` on active CUDA device.
                         unsafe {
                             ffi::ds_moe_set_ep_max_local_experts(count_i32(max_local_per_layer));
+                        }
+
+                        // Wave 39B: Boot-time K-sliced `wo_b_tp` (`[5120, 8192 / ep_size]`, ~413 MiB/GPU
+                        // at EP=4) allocated BEFORE KV pool sizing so the pure-GDDR7 KV pool trims cleanly.
+                        if dp_attn_enabled && (ep_size == 2 || ep_size == 4) && uva_total == 0 {
+                            for (lid, layer) in layers.iter_mut().enumerate() {
+                                layer.wo_b_tp = Some(load_fp8_hbm_k_sliced(
+                                    store,
+                                    &format!("layers.{lid}.attn.wo_b"),
+                                    ep_rank,
+                                    ep_size,
+                                    &stream,
+                                )?);
+                            }
+                            stream.sync()?;
+                            if ep_rank == 0 {
+                                let local_k = layers[0].wo_b_tp.as_ref().map_or(0, |w| w.k);
+                                info!(
+                                    ep_size,
+                                    n = ds41::HIDDEN_SIZE,
+                                    k = local_k,
+                                    "Materialized boot-time K-sliced wo_b_tp for Narrow TP attention"
+                                );
+                            }
                         }
 
                         let mut dspark = if !load_dspark {
@@ -5242,6 +5994,9 @@ impl Gb300ModelRunner {
                                 max_batch,
                                 ep_rank,
                                 ep_size,
+                                expert_ep_rank,
+                                expert_ep_size,
+                                expert_layout,
                                 head_vocab_offset,
                                 head_local_vocab,
                                 &stream,
@@ -5270,16 +6025,49 @@ impl Gb300ModelRunner {
                         stream.sync()?;
 
                         // Allocate PrefillScratch FIRST so live free GDDR7 cleanly sizes pure-GDDR7 KV!
+                        // Wave 39B: On 100%-GDDR7 multi-GPU (`has_cold == false`, `strip_m = 2048`),
+                        // `max_m = 8192` uses only `1,113.1 MiB/GPU` (`+444.8 MiB` vs `4096`), leaving
+                        // `> 7.5 GiB/GPU` for pure-GDDR7 KV. Keep `4096` on cold-UVA / low-VRAM /
+                        // high-batch-KV (`local_max_batch > 1024`) rigs; override via `SAGE_PREFILL_MAX_M`.
                         let has_cold = uva_total > 0;
+                        let env_prefill_max_m = std::env::var("SAGE_PREFILL_MAX_M")
+                            .ok()
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .filter(|&m| m >= 512)
+                            .map(|m| m.min(PREFILL_MAX_M));
+                        let target_prefill_m = env_prefill_max_m.unwrap_or_else(|| {
+                            if has_cold
+                                || low_vram_gpu
+                                || high_batch_kv_mode
+                                || (ep_size <= 1 && per_gpu_total_gib < 110.0)
+                            {
+                                4096
+                            } else {
+                                PREFILL_MAX_M
+                            }
+                        });
                         let prefill_scratch = {
                             let mut chosen = None;
-                            let candidates: &[usize] = if has_cold {
-                                &[4096usize, 2048usize, 512usize]
-                            } else {
-                                &[PREFILL_MAX_M, 4096usize, 2048usize, 512usize]
-                            };
-                            for &try_m in candidates {
-                                match PrefillScratch::alloc_with_cold(try_m, has_cold, &stream) {
+                            let mut candidates = Vec::with_capacity(5);
+                            if !matches!(target_prefill_m, PREFILL_MAX_M | 4096 | 2048 | 512) {
+                                candidates.push(target_prefill_m);
+                            }
+                            for &c in &[PREFILL_MAX_M, 4096usize, 2048usize, 512usize] {
+                                if c <= target_prefill_m {
+                                    candidates.push(c);
+                                }
+                            }
+                            if candidates.is_empty() {
+                                candidates.push(512);
+                            }
+                            for try_m in candidates {
+                                match PrefillScratch::alloc_with_ep(
+                                    try_m,
+                                    has_cold,
+                                    ep_size,
+                                    expert_layout.stride,
+                                    &stream,
+                                ) {
                                     Ok(ps) => {
                                         if ep_rank == 0 {
                                             info!(
@@ -5303,15 +6091,19 @@ impl Gb300ModelRunner {
                         stream.sync()?;
 
                         // Barrier 1: compute minimum free GDDR7 across all N GPUs so every rank gets the
-                        // EXACT same pure-GDDR7 paged KV capacity while keeping >= 3.5 GiB headroom for
-                        // decode scratch + CUDA Graphs + cuBLASLt workspaces!
+                        // EXACT same pure-GDDR7 paged KV capacity while keeping CUDA Graph / cuBLASLt headroom!
                         let (free_pre_kv, _) = device.mem_info()?;
                         min_kv_ref.fetch_min(free_pre_kv, Ordering::AcqRel);
                         kv_bar.wait();
 
                         let cluster_min_free = min_kv_ref.load(Ordering::Acquire);
-                        // Size reserve dynamically for exact `ScratchBuffers` + `DpScratch` + ~1.5 GiB
-                        // CUDA Graph / cuBLASLt headroom so `C=256..8192` maximizes pure-GDDR7 KV cleanly!
+                        // Size reserve dynamically for exact `ScratchBuffers` + `DpScratch` + fixed
+                        // CUDA Graph / cuBLASLt pad (`896 MiB` default, overrideable via `SAGE_VRAM_RESERVE_MIB`)
+                        // so `C=256..8192` maximizes pure-GDDR7 KV cleanly!
+                        let vram_reserve_pad_mib = std::env::var("SAGE_VRAM_RESERVE_MIB")
+                            .ok()
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(896);
                         let win_kv_bytes = ds41::NUM_HIDDEN_LAYERS * max_batch * WINDOW_RING_CAP * WIN_KV_BYTES;
                         let comp_st_bytes = 6 * max_batch * COMP_STATE_RING * ds41::HEAD_DIM * 4;
                         let local_misc_bytes = max_batch * (208 * 1024) + 144 * 1024 * 1024;
@@ -5328,8 +6120,11 @@ impl Gb300ModelRunner {
                         } else {
                             0
                         };
-                        let scratch_and_graph_reserve: usize =
-                            win_kv_bytes + comp_st_bytes + local_misc_bytes + dp_bytes + 1_536 * 1024 * 1024;
+                        let scratch_and_graph_reserve: usize = win_kv_bytes
+                            + comp_st_bytes
+                            + local_misc_bytes
+                            + dp_bytes
+                            + vram_reserve_pad_mib * 1024 * 1024;
                         let kv_budget = cluster_min_free.saturating_sub(scratch_and_graph_reserve);
                         let bytes_per_unit_page = 5 * (paged_kv::COMP_KV_PAGE_BYTES + paged_kv::INDEX_K_PAGE_BYTES);
                         let kv_unit_pages = (kv_budget / bytes_per_unit_page).max(256);
@@ -5431,12 +6226,38 @@ impl Gb300ModelRunner {
                                 expected: ptr_usize(scratch.d_engram_expected.as_ptr()),
                             });
                         }
+                        {
+                            let mut comp_kv_ptrs = [0usize; 3];
+                            let mut comp_sc_ptrs = [0usize; 3];
+                            for src in 0..3 {
+                                comp_kv_ptrs[src] = ptr_usize(scratch.comp_kv_state[src].as_ptr());
+                                comp_sc_ptrs[src] = ptr_usize(scratch.comp_sc_state[src].as_ptr());
+                            }
+                            let mut paged_comp_ptrs = [0usize; 4];
+                            let mut paged_idx_ptrs = [0usize; 4];
+                            let mut paged_max_pages = [0usize; 4];
+                            for (src, pkv) in scratch.paged_kv.iter().enumerate().take(4) {
+                                paged_comp_ptrs[src] = ptr_usize(pkv.compress_kv_pool.as_ptr());
+                                paged_idx_ptrs[src] = ptr_usize(pkv.index_k_pool.as_ptr());
+                                paged_max_pages[src] = pkv.max_pages();
+                            }
+                            pkv_slots.lock()[ep_rank] = ep_mesh::RankKvPeerPtrs {
+                                dev_id,
+                                win_kv_ptr: ptr_usize(scratch.window_kv.as_ptr()),
+                                comp_kv_state_ptrs: comp_kv_ptrs,
+                                comp_sc_state_ptrs: comp_sc_ptrs,
+                                paged_comp_ptrs,
+                                paged_idx_ptrs,
+                                paged_max_pages,
+                            };
+                        }
                         eng_bar.wait();
                         let shared_engram = if ep_rank > 0 {
                             *se_slot.lock()
                         } else {
                             None
                         };
+                        let peer_kv_ptrs = *pkv_slots.lock();
 
                         let cluster_post_kv_free = min_post_kv_ref.load(Ordering::Acquire);
                         let cluster_max_prog_needed = max_prog_ref.load(Ordering::Acquire);
@@ -5445,7 +6266,7 @@ impl Gb300ModelRunner {
                         let mut need_pack_sync = false;
 
                         let cert_lm_head_env = std::env::var("SAGE_CERT_LM_HEAD")
-                            .map_or(true, |v| v != "0" && v != "false");
+                            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
                         let progressive_lm_head = if cert_lm_head_env
                             && head_local_vocab.is_multiple_of(32)
                             && ds41::HIDDEN_SIZE.is_multiple_of(32)
@@ -5539,14 +6360,15 @@ impl Gb300ModelRunner {
                                         continue;
                                     }
                                     let cluster_needed = streams
-                                        * ds41::DSPARK_BLOCK_SIZE
+                                        * crate::dspark_control::DSPARK_MAX_DP_BATCH_K
                                         * max_local_vocab
                                         * std::mem::size_of::<f32>();
                                     if remaining_cluster_free
                                         >= cluster_needed.saturating_add(reserve_b)
                                     {
-                                        let elems =
-                                            streams * ds41::DSPARK_BLOCK_SIZE * head_local_vocab;
+                                        let elems = streams
+                                            * crate::dspark_control::DSPARK_MAX_DP_BATCH_K
+                                            * head_local_vocab;
                                         dsp.dp_prob_draft_local_logits =
                                             Some(DeviceBuf::<f32>::alloc(elems)?);
                                         dsp.dp_prob_max_streams = streams;
@@ -5689,6 +6511,7 @@ impl Gb300ModelRunner {
                             loaded_uva_experts: uva_total,
                             ep_rank,
                             ep_size,
+                            expert_layout,
                             shared_engram,
                             dp_attn_enabled,
                             dp_shared_full,
@@ -5710,6 +6533,22 @@ impl Gb300ModelRunner {
                             },
                             ep_barrier: ep_bar_ref.clone(),
                             warmed_prefill_m: std::collections::HashSet::new(),
+                            tp_replica_state: None,
+                            warmed_tp_prefill_m: std::collections::HashSet::new(),
+                            warmed_cp_prefill_m: std::collections::HashSet::new(),
+                            narrow_mirror_base,
+                            narrow_max_slots,
+                            narrow_mirrors: NarrowMirrorPool::new(
+                                if ep_rank == 0 && narrow_max_slots > 0 {
+                                    dp_max_global_b
+                                } else {
+                                    0
+                                },
+                                narrow_mirror_base,
+                                narrow_max_slots,
+                            ),
+                            peer_kv_ptrs,
+                            last_dp_step_seeded_dspark: false,
                             ep_pool: None,
                         }))
                     })();
@@ -5717,9 +6556,6 @@ impl Gb300ModelRunner {
                 });
             }
         });
-
-        store.drop_non_engram_page_cache();
-        store.warm_engram_page_cache_bg();
 
         let mut runners = Vec::with_capacity(ep_size);
         for (r, slot) in rank_results.into_iter().enumerate() {
@@ -5729,6 +6565,7 @@ impl Gb300ModelRunner {
             runner.publish_dp_free_kv_pages();
             runners.push(runner);
         }
+        let all_gddr7_resident = runners.iter().all(|r| r.loaded_uva_experts == 0);
 
         let mut rank0 = *runners.remove(0);
         // Ensure calling thread is bound to Rank 0's CUDA device!
@@ -5778,6 +6615,92 @@ impl Gb300ModelRunner {
             dspark_enabled = rank0.dspark.is_some(),
             "Loaded full 40-layer DeepSeek-V4.1-Flash-1214 across SM120 P2P mesh"
         );
+
+        if all_gddr7_resident {
+            let (evicted_shards, evicted_bytes) = store.evict_non_engram_page_cache();
+            let evicted_gib = wide_f64(evicted_bytes) / (1024.0 * 1024.0 * 1024.0);
+            let engram_paths = store.engram_embed_shard_paths();
+            let engram_bytes = engram_paths
+                .iter()
+                .map(|(_, sz)| *sz)
+                .fold(0u64, u64::saturating_add);
+            let engram_gib = wide_f64(engram_bytes) / (1024.0 * 1024.0 * 1024.0);
+            match ds_weights::engram_ram_warm_mode() {
+                ds_weights::EngramRamWarmMode::Disabled => {
+                    info!(
+                        evicted_shards,
+                        evicted_gib = format_args!("{evicted_gib:.2}"),
+                        engram_shards = engram_paths.len(),
+                        engram_gib = format_args!("{engram_gib:.2}"),
+                        mode = "disabled",
+                        "Evicted dead non-Engram shards from Linux page cache; DDR5 Engram warming disabled (SAGE_PIN_ENGRAM_RAM=0)"
+                    );
+                }
+                ds_weights::EngramRamWarmMode::Sync => {
+                    let (warmed_bytes, elapsed_s) =
+                        ds_weights::warm_engram_shards_into_ram(&engram_paths);
+                    let residency_pct = ds_weights::engram_residency_pct(&engram_paths);
+                    let warmed_gib = wide_f64(warmed_bytes) / (1024.0 * 1024.0 * 1024.0);
+                    let bw_gbs = if elapsed_s > 0.0 {
+                        (wide_f64(warmed_bytes) / 1e9) / elapsed_s
+                    } else {
+                        0.0
+                    };
+                    info!(
+                        evicted_shards,
+                        evicted_gib = format_args!("{evicted_gib:.2}"),
+                        engram_shards = engram_paths.len(),
+                        warmed_gib = format_args!("{warmed_gib:.2}"),
+                        elapsed_s = format_args!("{elapsed_s:.2}"),
+                        bw_gbs = format_args!("{bw_gbs:.2}"),
+                        residency_pct = format_args!("{residency_pct:.1}"),
+                        mode = "sync",
+                        "Evicted dead non-Engram shards & warmed DDR5-resident Engram tables"
+                    );
+                }
+                ds_weights::EngramRamWarmMode::Async => {
+                    info!(
+                        evicted_shards,
+                        evicted_gib = format_args!("{evicted_gib:.2}"),
+                        engram_shards = engram_paths.len(),
+                        engram_gib = format_args!("{engram_gib:.2}"),
+                        mode = "async",
+                        "Evicted dead non-Engram shards from Linux page cache; warming DDR5-resident Engram tables in background"
+                    );
+                    if !engram_paths.is_empty() {
+                        let _ = std::thread::Builder::new()
+                            .name("engram-ddr5-warmer".to_string())
+                            .spawn(move || {
+                                // Wave 42: Let `warmup_real_b1()` and OS page-cache reclamation after
+                                // `evict_non_engram_page_cache()` fully settle before warming DDR5 Engram
+                                // shards so residency reaches 100.0% cleanly on boot.
+                                std::thread::sleep(std::time::Duration::from_secs(5));
+                                let (warmed_bytes, elapsed_s) =
+                                    ds_weights::warm_engram_shards_into_ram(&engram_paths);
+                                let residency_pct =
+                                    ds_weights::engram_residency_pct(&engram_paths);
+                                let warmed_gib =
+                                    wide_f64(warmed_bytes) / (1024.0 * 1024.0 * 1024.0);
+                                let bw_gbs = if elapsed_s > 0.0 {
+                                    (wide_f64(warmed_bytes) / 1e9) / elapsed_s
+                                } else {
+                                    0.0
+                                };
+                                info!(
+                                    warmed_gib = format_args!("{warmed_gib:.2}"),
+                                    elapsed_s = format_args!("{elapsed_s:.2}"),
+                                    bw_gbs = format_args!("{bw_gbs:.2}"),
+                                    residency_pct = format_args!("{residency_pct:.1}"),
+                                    "Background DDR5-resident Engram warming finished"
+                                );
+                            });
+                    }
+                }
+            }
+        } else {
+            store.drop_non_engram_page_cache();
+            store.warm_engram_page_cache_bg();
+        }
         Ok(rank0)
     }
 
@@ -6103,6 +7026,7 @@ mod layers;
 mod paged_kv;
 mod prefill;
 mod prefix_cache;
+pub(crate) mod tp_prefill;
 #[cfg(test)]
 mod tests;
 

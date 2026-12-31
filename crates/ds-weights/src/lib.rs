@@ -13,11 +13,17 @@
 //! first 8,192 tokens/slot GPU-first-touched into `HBM3e`. See
 //! `docs/knowledge/memory-and-expert-residency.md`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Debug};
 use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 unsafe extern "C" {
     fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
@@ -29,13 +35,20 @@ unsafe extern "C" {
 const MADV_RANDOM: i32 = 1;
 const MADV_DONTNEED: i32 = 4;
 const SC_PAGESIZE: i32 = 30;
+const POSIX_FADV_RANDOM: i32 = 1;
 const POSIX_FADV_WILLNEED: i32 = 3;
 const POSIX_FADV_DONTNEED: i32 = 4;
 /// Only evict non-Engram shard page cache when Grace `MemAvailable` falls below 64 GiB.
 /// Preserves warm Linux page cache across reloads (~18-22s saved) while protecting Engram residency.
 const PAGE_CACHE_DROP_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Minimum host `MemAvailable` headroom (`16 GiB`) required above total Engram shard bytes before
+/// warming Engram shards into DDR5 page cache so lower-RAM workstations never OOM or thrash swap.
+#[cfg(target_os = "linux")]
+const ENGRAM_WARM_HEADROOM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-fn host_mem_available_bytes() -> Option<u64> {
+/// Read Linux `/proc/meminfo` `MemAvailable:` in bytes (`None` on non-Linux or read error).
+#[cfg(target_os = "linux")]
+pub fn host_mem_available_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemAvailable:") {
@@ -44,6 +57,325 @@ fn host_mem_available_bytes() -> Option<u64> {
         }
     }
     None
+}
+
+/// Read Linux `/proc/meminfo` `MemAvailable:` in bytes (`None` on non-Linux targets).
+#[cfg(not(target_os = "linux"))]
+pub fn host_mem_available_bytes() -> Option<u64> {
+    None
+}
+
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "SAGE_PIN_ENGRAM_RAM is a fixed three-state boot policy"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Boot-time DDR5 Engram page-cache warming policy controlled by `SAGE_PIN_ENGRAM_RAM`.
+pub enum EngramRamWarmMode {
+    /// Disabled (`0`, `false`, `off`, `no`).
+    Disabled,
+    /// Warm Engram shards on a background thread right after model load (default / `1` / `async`).
+    Async,
+    /// Block model load until Engram shards are warmed into host RAM (`sync`).
+    Sync,
+}
+
+fn parse_engram_ram_warm_mode(raw: Option<&str>) -> EngramRamWarmMode {
+    match raw {
+        Some(v) => {
+            let val = v.trim();
+            if val == "0"
+                || val.eq_ignore_ascii_case("false")
+                || val.eq_ignore_ascii_case("off")
+                || val.eq_ignore_ascii_case("no")
+            {
+                EngramRamWarmMode::Disabled
+            } else if val.eq_ignore_ascii_case("sync") {
+                EngramRamWarmMode::Sync
+            } else {
+                EngramRamWarmMode::Async
+            }
+        }
+        None => EngramRamWarmMode::Async,
+    }
+}
+
+/// Parse `SAGE_PIN_ENGRAM_RAM` (default [`EngramRamWarmMode::Async`]).
+pub fn engram_ram_warm_mode() -> EngramRamWarmMode {
+    let val = std::env::var("SAGE_PIN_ENGRAM_RAM").ok();
+    parse_engram_ram_warm_mode(val.as_deref())
+}
+
+/// Maximum parallel worker threads for sequential Engram shard warming.
+#[cfg(target_os = "linux")]
+const ENGRAM_WARM_MAX_WORKERS: usize = 8;
+/// Byte granularity (`1 GiB`) used to split Engram shards into parallel sequential ranges.
+#[cfg(target_os = "linux")]
+const ENGRAM_WARM_CHUNK_BYTES: u64 = 1024 * 1024 * 1024;
+/// Per-worker read buffer size (`8 MiB`) for sequential `FileExt::read_at` warming.
+#[cfg(target_os = "linux")]
+const ENGRAM_WARM_READ_BUF_BYTES: usize = 8 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+fn warm_engram_chunk_slice(paths: &[(PathBuf, u64)], chunks: &[(usize, u64, u64)]) -> u64 {
+    let mut buf = vec![0u8; ENGRAM_WARM_READ_BUF_BYTES];
+    let mut local_read = 0u64;
+    for &(file_idx, chunk_start, chunk_len) in chunks {
+        // Open and close a fresh fd per 1 GiB chunk with `POSIX_FADV_RANDOM` so Linux 7.0
+        // MGLRU does not treat a 24 GiB single-fd sequential stream as drop-behind cache.
+        let Ok(file) = File::open(&paths[file_idx].0) else {
+            continue;
+        };
+        // SAFETY: `file` is a live open file descriptor; `POSIX_FADV_RANDOM` is an advisory hint.
+        unsafe {
+            posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM);
+        }
+        let mut pos = chunk_start;
+        let chunk_end = chunk_start.saturating_add(chunk_len);
+        while pos < chunk_end {
+            let remaining = chunk_end - pos;
+            let to_read = usize::try_from(remaining)
+                .unwrap_or(ENGRAM_WARM_READ_BUF_BYTES)
+                .min(ENGRAM_WARM_READ_BUF_BYTES);
+            match file.read_at(&mut buf[..to_read], pos) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let n_u64 = u64::try_from(n).unwrap_or(0);
+                    pos = pos.saturating_add(n_u64);
+                    local_read = local_read.saturating_add(n_u64);
+                }
+            }
+        }
+    }
+    local_read
+}
+
+#[cfg(target_os = "linux")]
+fn find_missing_engram_chunks(
+    paths: &[(PathBuf, u64)],
+    chunks: &[(usize, u64, u64)],
+) -> Vec<(usize, u64, u64)> {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` returns the positive OS page size.
+    let ps_raw = unsafe { sysconf(SC_PAGESIZE) };
+    let Ok(page_size) = usize::try_from(ps_raw) else {
+        return Vec::new();
+    };
+    if page_size == 0 {
+        return Vec::new();
+    }
+    let mmaps: Vec<Option<Mmap>> = paths
+        .iter()
+        .map(|(p, _)| {
+            let f = File::open(p).ok()?;
+            // SAFETY: read-only mapping of immutable safetensors shard file.
+            unsafe { Mmap::map(&f).ok() }
+        })
+        .collect();
+    let mut missing = Vec::new();
+    let mut vec_buf: Vec<u8> = Vec::new();
+    for &(file_idx, chunk_start, chunk_len) in chunks {
+        let Some(ref mm) = mmaps[file_idx] else {
+            continue;
+        };
+        let Ok(off) = usize::try_from(chunk_start) else {
+            continue;
+        };
+        let Ok(len) = usize::try_from(chunk_len) else {
+            continue;
+        };
+        if off >= mm.len() || len == 0 {
+            continue;
+        }
+        let clamped_len = len.min(mm.len() - off);
+        let n_pages = clamped_len.div_ceil(page_size);
+        vec_buf.resize(n_pages, 0);
+        // SAFETY: `[mm.as_ptr() + off, +clamped_len)` is page-aligned (`chunk_start` is 1 GiB aligned)
+        // within the live `Mmap`, and `vec_buf` has `n_pages` bytes.
+        let rc = unsafe {
+            mincore(
+                mm.as_ptr().add(off).cast::<std::ffi::c_void>().cast_mut(),
+                clamped_len,
+                vec_buf.as_mut_ptr(),
+            )
+        };
+        if rc == 0 {
+            let res_pages = vec_buf.iter().filter(|&&b| (b & 1) != 0).count();
+            if res_pages.saturating_mul(100) < n_pages.saturating_mul(99) {
+                missing.push((file_idx, chunk_start, chunk_len));
+            }
+        }
+    }
+    missing
+}
+
+/// Sequentially warm Engram safetensors shards into host DDR5 page cache in parallel.
+///
+/// On Linux, checks `/proc/meminfo` `MemAvailable:` and only warms when
+/// `mem_available_bytes >= total_engram_bytes + 16 GiB`, preventing OOM or swap thrashing on
+/// lower-RAM machines. Splits large shard files into `1 GiB` byte ranges across up to `8` worker
+/// threads, each opening its own per-thread file descriptor (avoiding shared `file_ra_state`
+/// contention on Linux 7.0 MGLRU) and using plain `FileExt::read_at` (`8 MiB` buffer), then
+/// verifies residency via `mincore` and tops up any missing chunks (up to 2 passes).
+///
+/// Respects `SAGE_PIN_ENGRAM_RAM` (`0`/`false` disables and returns `(0, 0.0)`).
+/// Returns `(bytes_read, elapsed_secs)`.
+#[cfg(target_os = "linux")]
+pub fn warm_engram_shards_into_ram(paths: &[(PathBuf, u64)]) -> (u64, f64) {
+    if engram_ram_warm_mode() == EngramRamWarmMode::Disabled || paths.is_empty() {
+        return (0, 0.0);
+    }
+    let total_engram_bytes = paths
+        .iter()
+        .map(|(_, sz)| *sz)
+        .fold(0u64, u64::saturating_add);
+    if total_engram_bytes == 0 {
+        return (0, 0.0);
+    }
+    let Some(mem_avail) = host_mem_available_bytes() else {
+        return (0, 0.0);
+    };
+    if mem_avail < total_engram_bytes.saturating_add(ENGRAM_WARM_HEADROOM_BYTES) {
+        return (0, 0.0);
+    }
+
+    let mut resolved: Vec<(PathBuf, u64)> = Vec::with_capacity(paths.len());
+    for (path, hint_len) in paths {
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        let actual_len = meta.len();
+        let len = if *hint_len > 0 {
+            (*hint_len).min(actual_len)
+        } else {
+            actual_len
+        };
+        if len == 0 {
+            continue;
+        }
+        resolved.push((path.clone(), len));
+    }
+    if resolved.is_empty() {
+        return (0, 0.0);
+    }
+
+    let mut chunks: Vec<(usize, u64, u64)> = Vec::new();
+    for (file_idx, (_, len)) in resolved.iter().enumerate() {
+        let mut off = 0u64;
+        while off < *len {
+            let chunk_len = (*len - off).min(ENGRAM_WARM_CHUNK_BYTES);
+            chunks.push((file_idx, off, chunk_len));
+            off = off.saturating_add(chunk_len);
+        }
+    }
+    if chunks.is_empty() {
+        return (0, 0.0);
+    }
+
+    let t0 = Instant::now();
+    let total_read = AtomicU64::new(0);
+    let run_pass = |pass_chunks: &[(usize, u64, u64)]| {
+        if pass_chunks.is_empty() {
+            return;
+        }
+        let num_workers = pass_chunks.len().min(ENGRAM_WARM_MAX_WORKERS);
+        let base = pass_chunks.len() / num_workers;
+        let rem = pass_chunks.len() % num_workers;
+        std::thread::scope(|scope| {
+            let mut start_idx = 0usize;
+            for worker_idx in 0..num_workers {
+                let count = base + usize::from(worker_idx < rem);
+                let slice = &pass_chunks[start_idx..start_idx + count];
+                start_idx += count;
+                let resolved_ref = &resolved;
+                let total_ref = &total_read;
+                let _ = std::thread::Builder::new()
+                    .name(format!("engram-warm-{worker_idx}"))
+                    .spawn_scoped(scope, move || {
+                        let local_read = warm_engram_chunk_slice(resolved_ref, slice);
+                        total_ref.fetch_add(local_read, Ordering::Relaxed);
+                    });
+            }
+        });
+    };
+
+    run_pass(&chunks);
+    // Verify via `mincore` and re-warm any chunks evicted during concurrent boot activity.
+    // Pause briefly between missing-only top-up passes so Linux MGLRU settles before filling gaps.
+    for _ in 0..4 {
+        let missing = find_missing_engram_chunks(&resolved, &chunks);
+        if missing.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
+        run_pass(&missing);
+    }
+
+    (total_read.load(Ordering::Relaxed), t0.elapsed().as_secs_f64())
+}
+
+/// Measure the percentage (`0.0..=100.0`) of Engram shard pages currently resident in host RAM
+/// via Linux `mincore`.
+#[cfg(target_os = "linux")]
+pub fn engram_residency_pct(paths: &[(PathBuf, u64)]) -> f64 {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` returns the positive OS page size.
+    let ps_raw = unsafe { sysconf(SC_PAGESIZE) };
+    let Ok(page_size) = usize::try_from(ps_raw) else {
+        return 0.0;
+    };
+    if page_size == 0 {
+        return 0.0;
+    }
+    let mut resident = 0u64;
+    let mut total = 0u64;
+    let mut vec_buf: Vec<u8> = Vec::new();
+    for (path, _) in paths {
+        let Ok(file) = File::open(path) else {
+            continue;
+        };
+        // SAFETY: read-only mapping of immutable safetensors shard file.
+        let Ok(mm) = (unsafe { Mmap::map(&file) }) else {
+            continue;
+        };
+        let mut off = 0usize;
+        let step = usize::try_from(ENGRAM_WARM_CHUNK_BYTES).unwrap_or(1024 * 1024 * 1024);
+        while off < mm.len() {
+            let clamped_len = (mm.len() - off).min(step);
+            let n_pages = clamped_len.div_ceil(page_size);
+            vec_buf.resize(n_pages, 0);
+            // SAFETY: `[mm.as_ptr() + off, +clamped_len)` is page-aligned within `mm`.
+            let rc = unsafe {
+                mincore(
+                    mm.as_ptr().add(off).cast::<std::ffi::c_void>().cast_mut(),
+                    clamped_len,
+                    vec_buf.as_mut_ptr(),
+                )
+            };
+            if rc == 0 {
+                let res = vec_buf.iter().filter(|&&b| (b & 1) != 0).count();
+                resident = resident.saturating_add(u64::try_from(res).unwrap_or(0));
+                total = total.saturating_add(u64::try_from(n_pages).unwrap_or(0));
+            }
+            off = off.saturating_add(clamped_len);
+        }
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "residency percentage display only")]
+    let pct = 100.0 * (resident as f64) / (total as f64);
+    pct
+}
+
+/// No-op on non-Linux targets; returns `0.0`.
+#[cfg(not(target_os = "linux"))]
+pub fn engram_residency_pct(_paths: &[(PathBuf, u64)]) -> f64 {
+    0.0
+}
+
+/// No-op on non-Linux targets; returns `(0, 0.0)`.
+#[cfg(not(target_os = "linux"))]
+pub fn warm_engram_shards_into_ram(_paths: &[(PathBuf, u64)]) -> (u64, f64) {
+    (0, 0.0)
 }
 
 use anyhow::{Context, Result, bail};
@@ -159,6 +491,7 @@ pub struct SafetensorsStore {
     model_dir: PathBuf,
     shards: Vec<Mmap>,
     shard_files: Vec<File>,
+    shard_paths: Vec<PathBuf>,
     is_engram_shard: Vec<bool>,
     tensors: HashMap<String, TensorMeta>,
 }
@@ -188,8 +521,8 @@ pub struct ResidencySummary {
     pub skipped_bytes: usize,
 }
 
-/// One parsed safetensors shard: zero-copy view, owning file, Engram flag, and its tensors.
-type ParsedShard = (Mmap, File, bool, Vec<TensorMeta>);
+/// One parsed safetensors shard: zero-copy view, owning file, path, Engram flag, and its tensors.
+type ParsedShard = (Mmap, File, PathBuf, bool, Vec<TensorMeta>);
 
 impl SafetensorsStore {
     /// Open and parse headers of all safetensors shards in parallel using Rayon across Grace cores.
@@ -238,7 +571,7 @@ impl SafetensorsStore {
                     if name == "__metadata__" {
                         continue;
                     }
-                    if name.contains("engram.embed.") {
+                    if name.contains("engram.embed") {
                         has_engram_embed = true;
                     }
                     let info: RawTensorInfo = serde_json::from_value(val)
@@ -256,17 +589,18 @@ impl SafetensorsStore {
                         tier,
                     });
                 }
-                Ok((mmap, file, has_engram_embed, metas))
+                Ok((mmap, file, path, has_engram_embed, metas))
             })
             .collect();
 
         let parsed = parsed?;
-        let total_tensors: usize = parsed.iter().map(|(_, _, _, m)| m.len()).sum();
+        let total_tensors: usize = parsed.iter().map(|(_, _, _, _, m)| m.len()).sum();
         let mut shards = Vec::with_capacity(parsed.len());
         let mut shard_files_out = Vec::with_capacity(parsed.len());
+        let mut shard_paths = Vec::with_capacity(parsed.len());
         let mut is_engram_shard = Vec::with_capacity(parsed.len());
         let mut tensors = HashMap::with_capacity(total_tensors);
-        for (mmap, file, is_eng, metas) in parsed {
+        for (mmap, file, path, is_eng, metas) in parsed {
             if is_eng {
                 // Advise MADV_RANDOM on the 189 GiB random-access Engram tables so cold n-gram
                 // lookups never trigger 128 KiB / 2 MiB sequential/THP NVMe read amplification!
@@ -281,6 +615,7 @@ impl SafetensorsStore {
             }
             shards.push(mmap);
             shard_files_out.push(file);
+            shard_paths.push(path);
             is_engram_shard.push(is_eng);
             for meta in metas {
                 tensors.insert(meta.name.clone(), meta);
@@ -291,6 +626,7 @@ impl SafetensorsStore {
             model_dir,
             shards,
             shard_files: shard_files_out,
+            shard_paths,
             is_engram_shard,
             tensors,
         })
@@ -419,6 +755,68 @@ impl SafetensorsStore {
                     }
                 }
             });
+    }
+
+    /// Unconditionally evict all non-Engram weight shards from the Linux page cache.
+    ///
+    /// Intended for 100% VRAM-resident deployments (`loaded_uva_experts == 0`) where non-Engram
+    /// model weight shards are never read again after upload, reclaiming ~270 GB of Linux page
+    /// cache so DDR5-resident Engram tables stay hot in host RAM.
+    /// Returns `(n_shards_evicted, total_bytes_evicted)`.
+    #[cfg(target_os = "linux")]
+    pub fn evict_non_engram_page_cache(&self) -> (usize, u64) {
+        let mut n_evicted = 0usize;
+        let mut total_bytes = 0u64;
+        for idx in 0..self.shards.len() {
+            if !self.is_engram_shard[idx] {
+                let mmap = &self.shards[idx];
+                // SAFETY: `mmap` is a live mapping of `mmap.len()` bytes owned by this store;
+                // `MADV_DONTNEED` unmaps clean file-backed PTEs.
+                unsafe {
+                    madvise(
+                        mmap.as_ptr().cast::<std::ffi::c_void>().cast_mut(),
+                        mmap.len(),
+                        MADV_DONTNEED,
+                    );
+                }
+                // SAFETY: `shard_files[idx]` is the open file `mmap` was mapped from;
+                // `POSIX_FADV_DONTNEED` drops clean page-cache pages across the full shard.
+                unsafe {
+                    posix_fadvise(
+                        self.shard_files[idx].as_raw_fd(),
+                        0,
+                        0,
+                        POSIX_FADV_DONTNEED,
+                    );
+                }
+                n_evicted += 1;
+                total_bytes = total_bytes
+                    .saturating_add(u64::try_from(mmap.len()).unwrap_or(u64::MAX));
+            }
+        }
+        (n_evicted, total_bytes)
+    }
+
+    /// No-op on non-Linux targets; returns `(0, 0)`.
+    #[cfg(not(target_os = "linux"))]
+    pub fn evict_non_engram_page_cache(&self) -> (usize, u64) {
+        (0, 0)
+    }
+
+    /// Return the distinct shard file paths containing `"engram.embed"` tensors and their byte sizes.
+    pub fn engram_embed_shard_paths(&self) -> Vec<(PathBuf, u64)> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (idx, &is_eng) in self.is_engram_shard.iter().enumerate() {
+            if is_eng {
+                let path = &self.shard_paths[idx];
+                if seen.insert(path.clone()) {
+                    let size_bytes = u64::try_from(self.shards[idx].len()).unwrap_or(u64::MAX);
+                    out.push((path.clone(), size_bytes));
+                }
+            }
+        }
+        out
     }
 
     /// Two-stage eviction (`MADV_DONTNEED` unmaps PTEs, then `posix_fadvise` drops file page cache)
@@ -610,7 +1008,7 @@ mod tests {
         if !dir.join("model.safetensors.index.json").exists() {
             return;
         }
-        let store = SafetensorsStore::open(&dir, hw::DEFAULT_HOT_EXPERTS_PER_LAYER)
+        let store = SafetensorsStore::open(&dir, 330)
             .expect("open real safetensors store");
         let summary = store.residency_summary();
         assert!(summary.total_tensors > 90_000);
@@ -624,5 +1022,54 @@ mod tests {
         // Verify zero-copy access to a real weight tensor.
         let sink = store.tensor_bytes("layers.0.attn.attn_sink").unwrap();
         assert_eq!(sink.len(), 64 * 4);
+    }
+
+    #[test]
+    fn parses_engram_ram_warm_mode_env_values() {
+        assert_eq!(parse_engram_ram_warm_mode(None), EngramRamWarmMode::Async);
+        assert_eq!(parse_engram_ram_warm_mode(Some("1")), EngramRamWarmMode::Async);
+        assert_eq!(parse_engram_ram_warm_mode(Some("async")), EngramRamWarmMode::Async);
+        assert_eq!(parse_engram_ram_warm_mode(Some("SYNC")), EngramRamWarmMode::Sync);
+        assert_eq!(parse_engram_ram_warm_mode(Some("0")), EngramRamWarmMode::Disabled);
+        assert_eq!(parse_engram_ram_warm_mode(Some("false")), EngramRamWarmMode::Disabled);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn warms_small_shards_and_skips_when_exceeding_ram() {
+        use std::io::Write;
+
+        assert_eq!(warm_engram_shards_into_ram(&[]), (0, 0.0));
+        let huge = vec![(PathBuf::from("/dev/null"), u64::MAX / 2)];
+        assert_eq!(warm_engram_shards_into_ram(&huge), (0, 0.0));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ds-weights-warm-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let p0 = tmp_dir.join("engram0.bin");
+        let p1 = tmp_dir.join("engram1.bin");
+        let payload = vec![0x5Au8; 2 * 1024 * 1024];
+        for p in [&p0, &p1] {
+            let mut f = File::create(p).expect("create temp engram shard");
+            f.write_all(&payload).expect("write temp engram shard");
+        }
+
+        let expected = u64::try_from(payload.len() * 2).expect("payload fits u64");
+        let (read_bytes, elapsed_s) = warm_engram_shards_into_ram(&[
+            (p0.clone(), u64::try_from(payload.len()).expect("len fits u64")),
+            (p1.clone(), u64::try_from(payload.len()).expect("len fits u64")),
+        ]);
+        let _ = std::fs::remove_file(&p0);
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_dir(&tmp_dir);
+
+        if host_mem_available_bytes()
+            .is_some_and(|avail| avail >= expected.saturating_add(ENGRAM_WARM_HEADROOM_BYTES))
+        {
+            assert_eq!(read_bytes, expected, "should read all bytes of both shards");
+            assert!(elapsed_s >= 0.0, "elapsed time must be non-negative");
+        }
     }
 }

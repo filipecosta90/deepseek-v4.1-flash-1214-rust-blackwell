@@ -173,6 +173,30 @@ pub mod ffi {
             n_elems: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 37B: Returns device pointer to `local_ctrl[rank]` (`[24..31]` tile counters, `[32]` target gen).
+        pub fn ds_p2p_get_w2_ctrl_ptr(rank: i32) -> *mut u32;
+        /// Wave 37B: Fused PCIe P2P AllReduce + optional Masked TopK-Sum (`src_mode=2`) + HC-Post + RMSNorm (+ MXFP8 prequant).
+        pub fn ds_p2p_allreduce_hc_post_norm_5120_bf16(
+            rank: i32,
+            src_bf16: *const u16,
+            src_f32: *const f32,
+            experts: *const DsMxfp4ExpertPtrs,
+            moe_indices: *const i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            src_mode: i32,
+            residual: *const u16,
+            post_mix: *const f32,
+            comb_mix: *const f32,
+            out_hc: *mut u16,
+            next_pre_mix: *const f32,
+            norm_weight: *const u16,
+            out_norm: *mut u16,
+            n_tokens: i32,
+            out_extra: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
         /// 1-shot direct PCIe P2P FP32 AllReduce in-place across arbitrary `N` GPUs.
         pub fn ds_p2p_allreduce_f32_inplace(
             rank: i32,
@@ -290,6 +314,85 @@ pub mod ffi {
             full_vocab: i32,
             m_rank: i32,
             markov_sharded: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 36B: Zero-gather sharded exact nucleus (`top_p < 1.0`) / Gumbel-Max / greedy sampler.
+        pub fn ds_p2p_sharded_sample_top_p_f32(
+            rank: i32,
+            local_logits: *const f32,
+            inv_temps: *const f32,
+            top_ps: *const f32,
+            rng_seeds: *const u64,
+            out_ids: *mut u32,
+            m: i32,
+            vocab_off: i32,
+            local_vocab: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 36B: Zero-gather sharded stochastic DSpark Markov + exact `top_p < 1.0` nucleus sampler (`out_toks`, `out_q_probs`, `out_q_meta_3f`).
+        pub fn ds_p2p_sharded_markov_sample_top_p_f32(
+            rank: i32,
+            local_logits: *mut f32,
+            m_embed: *const u16,
+            m_head: *const u16,
+            prev_toks: *const u32,
+            temperatures: *const f32,
+            top_ps: *const f32,
+            rng_seeds: *const u64,
+            out_toks: *mut u32,
+            out_q_probs: *mut f32,
+            out_q_meta_3f: *mut f32,
+            q_meta_stride: i32,
+            n_streams: i32,
+            row_stride: i32,
+            tok_stride: i32,
+            vocab_off: i32,
+            local_vocab: i32,
+            full_vocab: i32,
+            m_rank: i32,
+            markov_sharded: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Track 40A: Chained `DSpark-K + SA-16/FleetCorpusSa` zero-gather sharded exact Leviathan/Chen
+        /// rejection verifier supporting per-lane `dspark_k_limits` (`< k_steps`), strided `draft_local_logits`
+        /// (`draft_k_stride`), and exact nucleus (`top_p < 1.0`) residual / point-mass masking.
+        pub fn ds_p2p_sharded_reject_verify_chained_top_p_f32(
+            rank: i32,
+            target_local_logits: *const f32,
+            draft_local_logits: *const f32,
+            draft_ids: *const u32,
+            draft_q_probs: *const f32,
+            dspark_k_limits: *const u32,
+            temperatures: *const f32,
+            top_ps: *const f32,
+            draft_q_meta_3f: *const f32,
+            rng_seeds: *const u64,
+            out_tokens: *mut u32,
+            out_counts: *mut u32,
+            n_streams: i32,
+            k_steps: i32,
+            draft_k_stride: i32,
+            vocab_off: i32,
+            local_vocab: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 36B: Zero-gather sharded exact Leviathan/Chen speculative rejection verifier supporting `top_p < 1.0`.
+        pub fn ds_p2p_sharded_reject_verify_top_p_f32(
+            rank: i32,
+            target_local_logits: *const f32,
+            draft_local_logits: *const f32,
+            draft_ids: *const u32,
+            draft_q_probs: *const f32,
+            temperatures: *const f32,
+            top_ps: *const f32,
+            draft_q_meta_3f: *const f32,
+            rng_seeds: *const u64,
+            out_tokens: *mut u32,
+            out_counts: *mut u32,
+            n_streams: i32,
+            k_steps: i32,
+            vocab_off: i32,
+            local_vocab: i32,
             stream: DsStream,
         ) -> i32;
         /// Wave 34A: Zero-gather sharded exact Leviathan/Chen speculative rejection verifier + residual/bonus sampler.
@@ -479,6 +582,20 @@ pub mod ffi {
             zero_src_f32: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 37B: Tile-signaled single-batch overlapped variable-length Ring Reduce-Scatter (`W2 -> Ring RS`).
+        pub fn ds_p2p_reducescatter_var_ring_tiled_add_f32_to_bf16(
+            rank: i32,
+            work_bf16: *mut u16,
+            src_f32: *mut f32,
+            local_dst: *mut u16,
+            rank_token_counts: *const i32,
+            group_ws: *const i32,
+            hidden_dim: i32,
+            n_slices: i32,
+            signals_per_tile: i32,
+            zero_src_f32: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Claims the fixed GB300 ATS device, reports its free/total HBM, and must be the first CUDA call of the process.
         pub fn ds_cuda_init_gb300(
             out_device_id: *mut i32,
@@ -517,6 +634,15 @@ pub mod ffi {
         pub fn ds_cuda_memcpy_d2d(
             dst: *mut c_void,
             src: *const c_void,
+            bytes: usize,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38A: Queues an asynchronous peer-to-peer copy (`cudaMemcpyPeerAsync`) across GPUs.
+        pub fn ds_cuda_memcpy_peer(
+            dst: *mut c_void,
+            dst_dev: i32,
+            src: *const c_void,
+            src_dev: i32,
             bytes: usize,
             stream: DsStream,
         ) -> i32;
@@ -870,6 +996,23 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 37B: Multi-layer fused `DSpark` MXFP8 KV norm + `RoPE` scatter across all `n_mtp_layers` in 1 launch.
+        pub fn ds_kv_norm_rope_scatter_multi_layer_mxfp8(
+            src_kv: *const u16,
+            kv_norm_w_all: *const u16,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            window_kv_base: *mut u8,
+            layer_stride_bytes: usize,
+            n_mtp_layers: i32,
+            window_size: i32,
+            n_tokens: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
         /// Compresses the KV pair by `compress_ratio`, pool-norms it and emits the BF16 compressed MLA latent.
         pub fn ds_compressor_pool_norm_bf16(
             comp_kv_f32: *const f32,
@@ -943,6 +1086,78 @@ pub mod ffi {
             index_head_dim: i32,
             rope_dim: i32,
             eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Linear MXFP8 KV norm+RoPE writer (`528` B/tok) for CP4 sequence-parallel KV All-Gather.
+        pub fn ds_kv_norm_rope_linear_mxfp8(
+            kv_src: *const u16,
+            src_stride: i32,
+            kv_norm_w: *const u16,
+            rope_cos_sin: *const f32,
+            pos_ids: *const i32,
+            dst_linear: *mut u8,
+            n_tokens: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Scatters linear `[n_tokens, 528]` MXFP8 window KV into ring `[(start_pos + tok) % ring_cap]`.
+        pub fn ds_prefill_win_kv_scatter_linear_to_ring(
+            src_linear: *const u8,
+            dst_ring: *mut u8,
+            start_pos: i32,
+            n_tokens: i32,
+            ring_cap: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Packs FP4 compressed KV (`288` B) + MXFP4 index K (`68` B) + `12` B pad (`368` B/entry) linearly for CP4 All-Gather.
+        pub fn ds_indexer_append_k_and_rope_latent_fp4_pack_linear(
+            idx_k_raw_f32: *const f32,
+            idx_k_norm_w: *const u16,
+            comp_latent: *const u16,
+            rope_cos_sin: *const f32,
+            pos_ids: *const i32,
+            dst_packed: *mut u8,
+            base_comp_slot: i32,
+            n_tokens: i32,
+            ratio: i32,
+            head_dim: i32,
+            index_head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Scatters packed `368` B/entry FP4 KV rows into paged `index_k_pool` & `compress_kv_pool`.
+        pub fn ds_paged_kv_scatter_packed_fp4(
+            src_packed: *const u8,
+            index_k_pool: *mut u8,
+            compress_kv_pool: *mut u8,
+            page_table: *const i32,
+            max_pages: i32,
+            slot: i32,
+            base_comp_slot: i32,
+            n_comp: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Packs one odd-end `ratio==2` dangling-even compressor state pair (`4096` B) for CP4 sync.
+        pub fn ds_comp_state_pack_dangling_pair(
+            comp_kv_state: *const f32,
+            comp_sc_state: *const f32,
+            dst_4k: *mut u8,
+            slot: i32,
+            pair_ring: i32,
+            head_dim: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Scatters one `4096` B dangling-even compressor state pair into `comp_{kv,sc}_state`.
+        pub fn ds_comp_state_scatter_dangling_pair(
+            src_4k: *const u8,
+            comp_kv_state: *mut f32,
+            comp_sc_state: *mut f32,
+            slot: i32,
+            pair_ring: i32,
+            head_dim: i32,
             stream: DsStream,
         ) -> i32;
         /// Wave 25: In-place 1-warp/tok RoPE shift of ONLY the 64 RoPE dims in paged FP4 KV pools.
@@ -1858,6 +2073,92 @@ pub mod ffi {
         ) -> i32;
         /// Records this device's max local routed experts per layer (including Wave 23C replicas) for `sm120_ep_max_tiles`.
         pub fn ds_moe_set_ep_max_local_experts(max_local_experts: i32);
+        /// Wave 38B: Returns `SAGE_PREFILL_NVFP4_ACT` mode (`0` W4A8, `1` W13 NVFP4, `2` W4A4-MX default).
+        pub fn ds_moe_prefill_nvfp4_act_mode() -> i32;
+        /// Wave 38B: Quantize local BF16 activations + pack router indices/weights into compact NVFP4+route rows (`2928` B/tok).
+        pub fn ds_moe_pack_bf16_to_nvfp4_routes(
+            a_bf16: *const u16,
+            moe_indices: *const i32,
+            moe_weights: *const f32,
+            packed_dst: *mut u8,
+            m: i32,
+            hidden_dim: i32,
+            topk: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Unpack gathered NVFP4+route rows into internal `(a_fp4, a_sf)` + `moe_indices`/`moe_weights`.
+        pub fn ds_moe_unpack_nvfp4_routes(
+            packed_src: *const u8,
+            moe_indices_dst: *mut i32,
+            moe_weights_dst: *mut f32,
+            m: i32,
+            hidden_dim: i32,
+            topk: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Explicit `nvf4_mode` + `prequant_nvfp4` pre-quantized SM120 routed MoE W13+SwiGLU.
+        pub fn ds_moe_prefill_mxfp4_w13_prequant_mode(
+            experts: *const DsMxfp4ExpertPtrs,
+            moe_indices: *const i32,
+            moe_weights: *const f32,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            nvf4_mode: i32,
+            prequant_nvfp4: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Returns exact `signals_per_tile` used by `ds_moe_prefill_mxfp4_w2_tiled_signal_prequant_mode`.
+        pub fn ds_moe_w2_tiled_signals_per_tile_mode(
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            n_slices: i32,
+            nvf4_mode: i32,
+        ) -> i32;
+        /// Wave 38B: Explicit `nvf4_mode` tile-signaled SM120 routed MoE W2 (overlapped with Q8 Ring RS).
+        pub fn ds_moe_prefill_mxfp4_w2_tiled_signal_prequant_mode(
+            experts: *const DsMxfp4ExpertPtrs,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            w2_ctrl: *mut u32,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            n_slices: i32,
+            nvf4_mode: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 38B: Explicit `nvf4_mode` general-M prefill MoE forward (prefill-only W4A4-MX without touching decode).
+        pub fn ds_moe_prefill_mxfp4_forward_mode(
+            a_bf16: *const u16,
+            experts: *const DsMxfp4ExpertPtrs,
+            hbm_mask: *const u64,
+            moe_indices: *const i32,
+            moe_weights: *const f32,
+            a_f16_ws: *mut u16,
+            w13_bf16_ws: *mut u16,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            group_ws: *mut i32,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            nvf4_mode: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Quantize local BF16 activations + pack router indices/weights into compact MXFP8+route rows for Ring AG.
         pub fn ds_moe_pack_bf16_to_mxfp8_routes(
             a_bf16: *const u16,
@@ -1921,6 +2222,31 @@ pub mod ffi {
             inter_dim: i32,
             col_block_off: i32,
             col_block_cnt: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 37B: Returns device pointer to the current GPU's `group_ws` (`group_ws[0] == num_tiles`).
+        pub fn ds_moe_get_group_ws_ptr() -> *const i32;
+        /// Wave 37B: Returns exact `signals_per_tile` (`gridDim.y`) used by `ds_moe_prefill_mxfp4_w2_tiled_signal_prequant`.
+        pub fn ds_moe_w2_tiled_signals_per_tile(
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            n_slices: i32,
+        ) -> i32;
+        /// Wave 37B: Slice-major tile-signaled SM120 MoE W2 incrementing `w2_ctrl[24 + slice]` per retiring CTA.
+        pub fn ds_moe_prefill_mxfp4_w2_tiled_signal_prequant(
+            experts: *const DsMxfp4ExpertPtrs,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            w2_ctrl: *mut u32,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            n_slices: i32,
             stream: DsStream,
         ) -> i32;
         /// Prefill `MoE` stage 1: writes FP32 `[M, topk, hidden_dim]` partials (all routes must be valid), converts the activation, partitions active tiles into HBM and cold-UVA ranges, publishes cold-expert metadata, records `routes_ready_ev` and launches the HBM-only fused `MoE`.
@@ -2143,6 +2469,30 @@ pub mod ffi {
         pub fn ds_fp8_swizzled_scale_bytes(n: i32, k: i32) -> usize;
         /// Reports the swizzled UE4M3 scale bytes needed for an `[n, k]` FP4 matrix.
         pub fn ds_fp4_ue4m3_swizzled_scale_bytes(n: i32, k: i32) -> usize;
+        /// Wave 36A: Extracts a K-column slice `[n, k_len]` from an FP8 block-32 matrix and 128x4-swizzles its scales.
+        pub fn ds_extract_fp8_kslice_and_swizzle(
+            w_src: *const c_void,
+            s_src: *const c_void,
+            w_dst: *mut c_void,
+            s_sw_dst: *mut c_void,
+            n: i32,
+            k_full: i32,
+            k_start: i32,
+            k_len: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 36A: Extracts an intermediate slice `[2 * inter_len, k]` from a stacked FP8 W13 matrix and 128x4-swizzles its scales.
+        pub fn ds_extract_fp8_w13_slice_and_swizzle(
+            w13_src: *const c_void,
+            s13_src: *const c_void,
+            w_dst: *mut c_void,
+            s_sw_dst: *mut c_void,
+            inter_full: i32,
+            k: i32,
+            inter_start: i32,
+            inter_len: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Converts MXFP4 UE8M0 block scales into the UE4M3 swizzle layout cuBLASLt requires.
         pub fn ds_swizzle_mxfp4_ue8m0_to_ue4m3(
             src_ue8m0: *const u8,
@@ -2256,6 +2606,19 @@ pub mod ffi {
         ) -> i32;
         /// Fused `RMSNorm` + MXFP8 GEMM for contiguous rows at the full layer width.
         pub fn ds_cublaslt_rmsnorm_mxfp8_gemm_bf16(
+            a_bf16: *const u16,
+            norm_w: *const u16,
+            b_fp8: *const u8,
+            b_scale_swizzled: *const u8,
+            c_bf16: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 37B: Fused `RMSNorm` + MXFP8 GEMM on the `aux` cuBLASLt workspace/stream (merged 3-layer `DSpark` `main_kv_proj`).
+        pub fn ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_aux(
             a_bf16: *const u16,
             norm_w: *const u16,
             b_fp8: *const u8,
@@ -2564,6 +2927,18 @@ pub mod ffi {
             params: *const f32,
             out_tokens: *mut u32,
             out_count: *mut u32,
+            vocab: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 36C: Single-stream exact rejection sample for any `k_drafts` in `1..=7` reusing saved draft metadata (`slots 8..8+k_drafts`).
+        pub fn ds_dspark_reject_sample_reuse_k_f32(
+            target_logits: *const f32,
+            draft_logits: *const f32,
+            draft_ids: *const u32,
+            params: *const f32,
+            out_tokens: *mut u32,
+            out_count: *mut u32,
+            k_drafts: i32,
             vocab: i32,
             stream: DsStream,
         ) -> i32;
@@ -5706,6 +6081,461 @@ mod tests {
                 p_true[i]
             );
         }
+    }
+
+    fn p2p_splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    fn p2p_rng_u01(seed: u64, salt: u64) -> f32 {
+        let h = p2p_splitmix64(seed ^ p2p_splitmix64(salt));
+        (u64_sh(h >> 40) + 0.5) * (1.0 / 16_777_216.0)
+    }
+
+    fn collect_reject_seeds(step: u64, threshold: f32, count: usize, start: u64) -> Vec<u64> {
+        let mut out = Vec::with_capacity(count);
+        let mut s = start;
+        while out.len() < count {
+            s = s.wrapping_add(1);
+            if p2p_rng_u01(s, 0xA11C_E000u64 + step) >= threshold {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential test sets up 4 chained lanes across single/multi-GPU shards at top_p=1.0 and 0.85"
+    )]
+    #[test]
+    fn test_chained_dspark_sa_reject_verify_exact() {
+        const N_STREAMS: usize = 4;
+        const K_STEPS: usize = 15;
+        const DRAFT_K_STRIDE: usize = 5;
+        const STRIDE_T: usize = K_STEPS + 1;
+        const LOCAL_VOCAB: usize = 1024;
+        const N_SEEDS: usize = 64;
+
+        let mesh = Sm120Mesh::init(None, 4 * 1024 * 1024).expect("SM120 P2P mesh init");
+        let n_gpus = mesh.world_size();
+        let vocab = n_gpus * LOCAL_VOCAB;
+
+        // 5 distinct tokens spanning different GPU shards when `n_gpus > 1`.
+        let tok_a = 13u32;
+        let tok_b = u32::try_from((1 % n_gpus) * LOCAL_VOCAB + 137).expect("tok_b fits u32");
+        let tok_c = u32::try_from((2 % n_gpus) * LOCAL_VOCAB + 521).expect("tok_c fits u32");
+        let tok_d = u32::try_from((3 % n_gpus) * LOCAL_VOCAB + 907).expect("tok_d fits u32");
+        let tok_e = u32::try_from((1 % n_gpus) * LOCAL_VOCAB + 777).expect("tok_e fits u32");
+        let tok_cycle = [tok_a, tok_b, tok_c, tok_d, tok_e];
+
+        let mut h_target = vec![-40.0f32; N_STREAMS * STRIDE_T * vocab];
+        let mut h_draft = vec![-40.0f32; N_STREAMS * DRAFT_K_STRIDE * vocab];
+        let mut h_draft_ids = vec![0u32; N_STREAMS * K_STEPS];
+        let mut h_draft_q_probs = vec![1.0f32; N_STREAMS * K_STEPS];
+        let h_dk_limits: [u32; N_STREAMS] = [5, 5, 5, 0];
+        let h_temps: [f32; N_STREAMS] = [1.0, 1.0, 1.0, 1.0];
+
+        let set_target = |buf: &mut [f32], lane: usize, step: usize, tok: u32, val: f32| {
+            buf[(lane * STRIDE_T + step) * vocab + z32(tok)] = val;
+        };
+        let set_draft = |buf: &mut [f32], lane: usize, step: usize, tok: u32, val: f32| {
+            buf[(lane * DRAFT_K_STRIDE + step) * vocab + z32(tok)] = val;
+        };
+
+        // Lane 0 (dk=5): accepts all 5 DSpark + all 10 SA tokens + bonus (out_count == 16).
+        for j in 0..K_STEPS {
+            let dj = tok_cycle[j % tok_cycle.len()];
+            h_draft_ids[j] = dj;
+            h_draft_q_probs[j] = if j < 5 { 0.8 } else { 1.0 };
+            set_target(&mut h_target, 0, j, dj, 10.0);
+        }
+        // Bonus distribution: p = {tok_b: 0.60, tok_c: 0.30, tok_d: 0.10} -> top_p=0.85 nucleus = {tok_b, tok_c}.
+        set_target(&mut h_target, 0, K_STEPS, tok_b, nar32(0.60f64.ln()));
+        set_target(&mut h_target, 0, K_STEPS, tok_c, nar32(0.30f64.ln()));
+        set_target(&mut h_target, 0, K_STEPS, tok_d, nar32(0.10f64.ln()));
+
+        // Lane 1 (dk=5): accepts steps 0..2, rejects inside DSpark at step 2 (< 5),
+        // exercising `draft_local_logits` residual `max(0, p - q)`.
+        for j in 0..2 {
+            let dj = tok_cycle[j];
+            h_draft_ids[K_STEPS + j] = dj;
+            h_draft_q_probs[K_STEPS + j] = 0.9;
+            set_target(&mut h_target, 1, j, dj, 10.0);
+        }
+        h_draft_ids[K_STEPS + 2] = tok_a;
+        h_draft_q_probs[K_STEPS + 2] = 0.25;
+        // Target p at step 2: {tok_c: 0.50, tok_b: 0.40, tok_d: 0.10}, p(tok_a)=0 => always rejects at step 2.
+        // Draft  q at step 2: {tok_b: 0.70, tok_a: 0.25, tok_e: 0.05} => suppresses tok_b completely in max(0, p - q)!
+        // Residual support: top_p=1.0 -> {tok_c, tok_d}; top_p=0.85 -> {tok_c} ONLY!
+        set_target(&mut h_target, 1, 2, tok_c, nar32(0.50f64.ln()));
+        set_target(&mut h_target, 1, 2, tok_b, nar32(0.40f64.ln()));
+        set_target(&mut h_target, 1, 2, tok_d, nar32(0.10f64.ln()));
+        set_draft(&mut h_draft, 1, 2, tok_b, nar32(0.70f64.ln()));
+        set_draft(&mut h_draft, 1, 2, tok_a, nar32(0.25f64.ln()));
+        set_draft(&mut h_draft, 1, 2, tok_e, nar32(0.05f64.ln()));
+
+        // Lane 2 (dk=5): accepts all 5 DSpark + 2 SA tokens (0..7), rejects inside SA tail at step 7 (>= 5).
+        // Masks ONLY `draft_ids[2, 7] == tok_b` (highest target prob 0.55!): MUST NEVER emit `tok_b` across 64 seeds!
+        for j in 0..7 {
+            let dj = tok_cycle[(j + 1) % tok_cycle.len()];
+            h_draft_ids[2 * K_STEPS + j] = dj;
+            h_draft_q_probs[2 * K_STEPS + j] = if j < 5 { 0.85 } else { 1.0 };
+            set_target(&mut h_target, 2, j, dj, 10.0);
+        }
+        h_draft_ids[2 * K_STEPS + 7] = tok_b;
+        h_draft_q_probs[2 * K_STEPS + 7] = 1.0;
+        // Target p at step 7: {tok_b: 0.55, tok_c: 0.25, tok_d: 0.15, tok_e: 0.05} -> top_p=0.85 nucleus = {tok_b, tok_c, tok_d}.
+        set_target(&mut h_target, 2, 7, tok_b, nar32(0.55f64.ln()));
+        set_target(&mut h_target, 2, 7, tok_c, nar32(0.25f64.ln()));
+        set_target(&mut h_target, 2, 7, tok_d, nar32(0.15f64.ln()));
+        set_target(&mut h_target, 2, 7, tok_e, nar32(0.05f64.ln()));
+
+        // Lane 3 (dk=0): pure point-mass SA lane with `draft_k_stride = 5` and poisoned all-NaN draft logits.
+        // Rejects at step 2 (< draft_k_stride), proving Step 2's `q_z = 0.0f` skips draft hist1/hist2 and Step 3a masks ONLY `tok_b`!
+        for step in 0..DRAFT_K_STRIDE {
+            let base = (3 * DRAFT_K_STRIDE + step) * vocab;
+            h_draft[base..base + vocab].fill(f32::NAN);
+        }
+        for j in 0..2 {
+            let dj = tok_cycle[(j + 2) % tok_cycle.len()];
+            h_draft_ids[3 * K_STEPS + j] = dj;
+            h_draft_q_probs[3 * K_STEPS + j] = 1.0;
+            set_target(&mut h_target, 3, j, dj, 10.0);
+        }
+        h_draft_ids[3 * K_STEPS + 2] = tok_b;
+        h_draft_q_probs[3 * K_STEPS + 2] = 1.0;
+        set_target(&mut h_target, 3, 2, tok_b, nar32(0.55f64.ln()));
+        set_target(&mut h_target, 3, 2, tok_c, nar32(0.25f64.ln()));
+        set_target(&mut h_target, 3, 2, tok_d, nar32(0.15f64.ln()));
+        set_target(&mut h_target, 3, 2, tok_e, nar32(0.05f64.ln()));
+
+        // Precomputed exact `draft_q_meta_3f` for Lane 1 step 2 at top_p=0.85 (testing `draft_k_stride` indexing).
+        let mut h_q_meta = vec![0.0f32; N_STREAMS * DRAFT_K_STRIDE * 3];
+        let qm_off = (DRAFT_K_STRIDE + 2) * 3;
+        h_q_meta[qm_off] = nar32(0.70f64.ln());
+        h_q_meta[qm_off + 1] = nar32(0.25f64.ln() - 0.01);
+        h_q_meta[qm_off + 2] = nar32(1.0 + 0.25 / 0.70);
+
+        // Pick 64 RNG seeds per lane guaranteeing rejection at step 7 (Lane 2) and step 2 (Lane 3)
+        // even though `p(tok_b)` is 0.55 (top_p=1.0) / 0.5789 (top_p=0.85).
+        let seeds_lane2 = collect_reject_seeds(7, 0.65, N_SEEDS, 0x40A0_2000u64);
+        let seeds_lane3 = collect_reject_seeds(2, 0.65, N_SEEDS, 0x40A0_3000u64);
+
+        // Allocate per-rank sharded buffers + streams.
+        let mut streams = Vec::with_capacity(n_gpus);
+        let mut d_targets = Vec::with_capacity(n_gpus);
+        let mut d_drafts = Vec::with_capacity(n_gpus);
+        let mut d_ids = Vec::with_capacity(n_gpus);
+        let mut d_q_probs = Vec::with_capacity(n_gpus);
+        let mut d_dk = Vec::with_capacity(n_gpus);
+        let mut d_temps = Vec::with_capacity(n_gpus);
+        let mut d_q_meta = Vec::with_capacity(n_gpus);
+        let mut d_top_ps = Vec::with_capacity(n_gpus);
+        let mut d_seeds = Vec::with_capacity(n_gpus);
+        let mut d_out_toks = Vec::with_capacity(n_gpus);
+        let mut d_out_cnts = Vec::with_capacity(n_gpus);
+
+        for r in 0..n_gpus {
+            mesh.set_rank_device(r).expect("set rank device");
+            let st = CudaStream::new_with_priority(StreamPriority::High).expect("create stream");
+            let v_off = r * LOCAL_VOCAB;
+            let mut loc_t = vec![0.0f32; N_STREAMS * STRIDE_T * LOCAL_VOCAB];
+            for row in 0..(N_STREAMS * STRIDE_T) {
+                let src = &h_target[row * vocab + v_off..row * vocab + v_off + LOCAL_VOCAB];
+                loc_t[row * LOCAL_VOCAB..(row + 1) * LOCAL_VOCAB].copy_from_slice(src);
+            }
+            let mut loc_d = vec![0.0f32; N_STREAMS * DRAFT_K_STRIDE * LOCAL_VOCAB];
+            for row in 0..(N_STREAMS * DRAFT_K_STRIDE) {
+                let src = &h_draft[row * vocab + v_off..row * vocab + v_off + LOCAL_VOCAB];
+                loc_d[row * LOCAL_VOCAB..(row + 1) * LOCAL_VOCAB].copy_from_slice(src);
+            }
+            d_targets.push(DeviceBuf::from_slice(&loc_t, &st).expect("upload target logits"));
+            d_drafts.push(DeviceBuf::from_slice(&loc_d, &st).expect("upload draft logits"));
+            d_ids.push(DeviceBuf::from_slice(&h_draft_ids, &st).expect("upload draft_ids"));
+            d_q_probs.push(DeviceBuf::from_slice(&h_draft_q_probs, &st).expect("upload draft_q_probs"));
+            d_dk.push(DeviceBuf::from_slice(&h_dk_limits, &st).expect("upload dspark_k_limits"));
+            d_temps.push(DeviceBuf::from_slice(&h_temps, &st).expect("upload temps"));
+            d_q_meta.push(DeviceBuf::from_slice(&h_q_meta, &st).expect("upload draft_q_meta"));
+            d_top_ps.push(DeviceBuf::<f32>::alloc(N_STREAMS).expect("alloc top_ps"));
+            d_seeds.push(DeviceBuf::<u64>::alloc(N_STREAMS).expect("alloc seeds"));
+            d_out_toks.push(DeviceBuf::<u32>::alloc(N_STREAMS * STRIDE_T).expect("alloc out_tokens"));
+            d_out_cnts.push(DeviceBuf::<u32>::alloc(N_STREAMS).expect("alloc out_counts"));
+            st.sync().expect("sync setup");
+            streams.push(st);
+        }
+
+        // Run BOTH `top_p = 1.0` and `top_p = 0.85` (plus `top_p = 0.85` with `draft_q_meta_3f`).
+        for (top_p, use_q_meta) in [(1.0f32, false), (0.85f32, false), (0.85f32, true)] {
+            let h_tp = [top_p; N_STREAMS];
+            for r in 0..n_gpus {
+                mesh.set_rank_device(r).expect("set rank device");
+                d_top_ps[r]
+                    .copy_from_host(&h_tp, &streams[r])
+                    .expect("upload top_ps");
+                streams[r].sync().expect("sync top_ps");
+            }
+
+            let mut lane0_b = 0usize;
+            let mut lane0_c = 0usize;
+            let mut lane2_c = 0usize;
+            let mut lane2_d = 0usize;
+            let mut lane3_c = 0usize;
+            let mut lane3_d = 0usize;
+
+            for si in 0..N_SEEDS {
+                let si_u64 = u64::try_from(si).expect("seed index fits u64");
+                let h_sd = [
+                    0x40A0_0001u64.wrapping_add(si_u64),
+                    0x40A0_1001u64.wrapping_add(si_u64),
+                    seeds_lane2[si],
+                    seeds_lane3[si],
+                ];
+                for r in 0..n_gpus {
+                    mesh.set_rank_device(r).expect("set rank device");
+                    d_seeds[r]
+                        .copy_from_host(&h_sd, &streams[r])
+                        .expect("upload seeds");
+                    streams[r].sync().expect("sync seeds");
+                }
+
+                std::thread::scope(|sc| {
+                    for r in 0..n_gpus {
+                        let dev_id = mesh.gpu_ids[r];
+                        let target_buf = &d_targets[r];
+                        let draft_buf = &d_drafts[r];
+                        let draft_ids_buf = &d_ids[r];
+                        let draft_q_probs_buf = &d_q_probs[r];
+                        let dk_limits_buf = &d_dk[r];
+                        let temps_buf = &d_temps[r];
+                        let top_ps_buf = &d_top_ps[r];
+                        let q_meta_buf = &d_q_meta[r];
+                        let seeds_buf = &d_seeds[r];
+                        let out_toks_buf = &d_out_toks[r];
+                        let out_cnts_buf = &d_out_cnts[r];
+                        let st = &streams[r];
+                        sc.spawn(move || {
+                            check_cuda(
+                                // SAFETY: `dev_id` is a valid SM120 ordinal from `mesh`.
+                                unsafe { ffi::ds_cuda_set_device(dev_id) },
+                                "ds_cuda_set_device",
+                            )
+                            .expect("set device");
+                            let qm_ptr = if use_q_meta {
+                                q_meta_buf.as_ptr()
+                            } else {
+                                std::ptr::null()
+                            };
+                            check_cuda(
+                                // SAFETY: all per-rank device buffers stay alive across `st.sync()`
+                                // and match `(N_STREAMS, K_STEPS, DRAFT_K_STRIDE, LOCAL_VOCAB)`.
+                                unsafe {
+                                    ffi::ds_p2p_sharded_reject_verify_chained_top_p_f32(
+                                        d32(r),
+                                        target_buf.as_ptr(),
+                                        draft_buf.as_ptr(),
+                                        draft_ids_buf.as_ptr(),
+                                        draft_q_probs_buf.as_ptr(),
+                                        dk_limits_buf.as_ptr(),
+                                        temps_buf.as_ptr(),
+                                        top_ps_buf.as_ptr(),
+                                        qm_ptr,
+                                        seeds_buf.as_ptr(),
+                                        out_toks_buf.as_ptr().cast_mut(),
+                                        out_cnts_buf.as_ptr().cast_mut(),
+                                        d32(N_STREAMS),
+                                        d32(K_STEPS),
+                                        d32(DRAFT_K_STRIDE),
+                                        d32(r * LOCAL_VOCAB),
+                                        d32(LOCAL_VOCAB),
+                                        st.raw(),
+                                    )
+                                },
+                                "ds_p2p_sharded_reject_verify_chained_top_p_f32",
+                            )
+                            .expect("chained reject verify launch");
+                            st.sync().expect("sync verify");
+                        });
+                    }
+                });
+
+                let mut ref_toks = Vec::new();
+                let mut ref_cnts = Vec::new();
+                for r in 0..n_gpus {
+                    mesh.set_rank_device(r).expect("set rank device");
+                    let mut got_toks = vec![0u32; N_STREAMS * STRIDE_T];
+                    let mut got_cnts = vec![0u32; N_STREAMS];
+                    d_out_toks[r]
+                        .copy_to_host(&mut got_toks, &streams[r])
+                        .expect("read out_tokens");
+                    d_out_cnts[r]
+                        .copy_to_host(&mut got_cnts, &streams[r])
+                        .expect("read out_counts");
+                    streams[r].sync().expect("sync readback");
+                    if r == 0 {
+                        ref_toks = got_toks;
+                        ref_cnts = got_cnts;
+                    } else {
+                        assert_eq!(
+                            got_cnts, ref_cnts,
+                            "top_p={top_p} qmeta={use_q_meta} seed={si}: rank {r} out_counts diverged from rank 0"
+                        );
+                        for lane in 0..N_STREAMS {
+                            let c = z32(ref_cnts[lane]);
+                            assert_eq!(
+                                &got_toks[lane * STRIDE_T..lane * STRIDE_T + c],
+                                &ref_toks[lane * STRIDE_T..lane * STRIDE_T + c],
+                                "top_p={top_p} qmeta={use_q_meta} seed={si} lane={lane}: rank {r} out_tokens diverged from rank 0"
+                            );
+                        }
+                    }
+                }
+
+                // Lane 0: accepts all 5 DSpark + all 10 SA + bonus (`out_count == 16`).
+                assert_eq!(
+                    ref_cnts[0], 16,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 0 must accept all 15 + bonus"
+                );
+                assert_eq!(
+                    &ref_toks[..K_STEPS],
+                    &h_draft_ids[..K_STEPS],
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 0 accepted tokens mismatch"
+                );
+                let l0_bonus = ref_toks[K_STEPS];
+                if top_p < 0.99 {
+                    assert!(
+                        l0_bonus == tok_b || l0_bonus == tok_c,
+                        "top_p={top_p} seed={si}: lane 0 bonus {l0_bonus} outside nucleus {{{tok_b},{tok_c}}}"
+                    );
+                } else {
+                    assert!(
+                        l0_bonus == tok_b || l0_bonus == tok_c || l0_bonus == tok_d,
+                        "top_p={top_p} seed={si}: lane 0 bonus {l0_bonus} outside support {{{tok_b},{tok_c},{tok_d}}}"
+                    );
+                }
+                if l0_bonus == tok_b {
+                    lane0_b += 1;
+                } else if l0_bonus == tok_c {
+                    lane0_c += 1;
+                }
+
+                // Lane 1: rejects inside DSpark at step 2 (`out_count == 3`), uses `draft_local_logits` residual `max(0, p - q)`.
+                assert_eq!(
+                    ref_cnts[1], 3,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 1 must reject at step 2"
+                );
+                assert_eq!(
+                    &ref_toks[STRIDE_T..STRIDE_T + 2],
+                    &h_draft_ids[K_STEPS..K_STEPS + 2],
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 1 prefix mismatch"
+                );
+                let l1_res = ref_toks[STRIDE_T + 2];
+                assert_ne!(
+                    l1_res, tok_b,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 1 emitted tok_b despite q(tok_b) > p(tok_b)!"
+                );
+                assert_ne!(
+                    l1_res, tok_a,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 1 emitted rejected tok_a!"
+                );
+                if top_p < 0.99 {
+                    assert_eq!(
+                        l1_res, tok_c,
+                        "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 1 top_p=0.85 residual must be strictly tok_c"
+                    );
+                } else {
+                    assert!(
+                        l1_res == tok_c || l1_res == tok_d,
+                        "top_p={top_p} seed={si}: lane 1 residual {l1_res} outside {{{tok_c},{tok_d}}}"
+                    );
+                }
+
+                // Lane 2: accepts all 5 DSpark + 2 SA, rejects inside SA tail at step 7 (`out_count == 8`).
+                // Masks ONLY `draft_ids[2, 7] == tok_b`: MUST NEVER emit `tok_b` across all 64 RNG seeds!
+                assert_eq!(
+                    ref_cnts[2], 8,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 2 must reject at step 7"
+                );
+                assert_eq!(
+                    &ref_toks[2 * STRIDE_T..2 * STRIDE_T + 7],
+                    &h_draft_ids[2 * K_STEPS..2 * K_STEPS + 7],
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 2 prefix mismatch"
+                );
+                let l2_res = ref_toks[2 * STRIDE_T + 7];
+                assert_ne!(
+                    l2_res, tok_b,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 2 SA-tail reject MUST mask draft_ids[7]=tok_b!"
+                );
+                if top_p < 0.99 {
+                    assert!(
+                        l2_res == tok_c || l2_res == tok_d,
+                        "top_p={top_p} seed={si}: lane 2 top_p=0.85 residual {l2_res} outside {{{tok_c},{tok_d}}}"
+                    );
+                } else {
+                    assert!(
+                        l2_res == tok_c || l2_res == tok_d || l2_res == tok_e,
+                        "top_p={top_p} seed={si}: lane 2 residual {l2_res} outside {{{tok_c},{tok_d},{tok_e}}}"
+                    );
+                }
+                if l2_res == tok_c {
+                    lane2_c += 1;
+                } else if l2_res == tok_d {
+                    lane2_d += 1;
+                }
+
+                // Lane 3: `dk = 0` pure point-mass SA lane (`draft_k_stride = 5`, all-NaN draft logits).
+                assert_eq!(
+                    ref_cnts[3], 3,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 3 must reject at step 2"
+                );
+                assert_eq!(
+                    &ref_toks[3 * STRIDE_T..3 * STRIDE_T + 2],
+                    &h_draft_ids[3 * K_STEPS..3 * K_STEPS + 2],
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 3 prefix mismatch"
+                );
+                let l3_res = ref_toks[3 * STRIDE_T + 2];
+                assert_ne!(
+                    l3_res, tok_b,
+                    "top_p={top_p} qmeta={use_q_meta} seed={si}: lane 3 dk=0 SA reject MUST mask draft_ids[2]=tok_b!"
+                );
+                if top_p < 0.99 {
+                    assert!(
+                        l3_res == tok_c || l3_res == tok_d,
+                        "top_p={top_p} seed={si}: lane 3 top_p=0.85 residual {l3_res} outside {{{tok_c},{tok_d}}}"
+                    );
+                } else {
+                    assert!(
+                        l3_res == tok_c || l3_res == tok_d || l3_res == tok_e,
+                        "top_p={top_p} seed={si}: lane 3 residual {l3_res} outside {{{tok_c},{tok_d},{tok_e}}}"
+                    );
+                }
+                if l3_res == tok_c {
+                    lane3_c += 1;
+                } else if l3_res == tok_d {
+                    lane3_d += 1;
+                }
+            }
+
+            assert!(
+                lane0_b > 0 && lane0_c > 0,
+                "top_p={top_p} qmeta={use_q_meta}: lane 0 bonus collapsed (b={lane0_b}, c={lane0_c})"
+            );
+            assert!(
+                lane2_c > 0 && lane2_d > 0,
+                "top_p={top_p} qmeta={use_q_meta}: lane 2 SA-tail residual collapsed (c={lane2_c}, d={lane2_d})"
+            );
+            assert!(
+                lane3_c > 0 && lane3_d > 0,
+                "top_p={top_p} qmeta={use_q_meta}: lane 3 dk=0 SA residual collapsed (c={lane3_c}, d={lane3_d})"
+            );
+        }
+
+        // Restore device 0 for any subsequent tests.
+        // SAFETY: device 0 is always present after `Sm120Mesh::init` succeeded.
+        let _ = unsafe { ffi::ds_cuda_set_device(0) };
     }
 
     struct SplitMix64(u64);
@@ -11241,6 +12071,349 @@ mod tests {
                     min_win_rope_cos > 0.997 && min_win_full_cos > 0.9995,
                     "{table_name} delta={delta}: window_kv MXFP8 cos too low (rope={min_win_rope_cos:.6}, full={min_win_full_cos:.6})"
                 );
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end Wave 41B GPU exactness test for EXPERT_TP=4 (inter_dim=576) and EXPERT_TP=2 (inter_dim=1152) across grouped and prefill SM120 MoE kernels"
+    )]
+    fn test_moe_expert_tp4_and_tp2_matches_full_exact() {
+        let _dev = Gb300Device::init().expect("init Blackwell device");
+        let stream = CudaStream::new().expect("stream");
+        let mut rng = SplitMix64(0x41B0_5760_1152_2304);
+
+        let hidden_dim = 5120usize;
+        let full_inter = 2304usize;
+        let n_experts = 8usize;
+        let topk = 2usize;
+        let swiglu_limit = 7.0f32;
+
+        // Ensure sm120_ep_max_tiles allocates tiles for all n_experts even if a multi-GPU P2P test
+        // ran earlier in the same test binary.
+        // SAFETY: updates per-device host tile cap integer.
+        unsafe {
+            ffi::ds_moe_set_ep_max_local_experts(d32(n_experts));
+        }
+
+        let w1_row_bytes = hidden_dim / 2;
+        let w1_sc_row_bytes = hidden_dim / 32;
+        let w2_full_row_bytes = full_inter / 2;
+        let w2_sc_full_row_bytes = full_inter / 32;
+
+        // 1. Build synthetic deterministic MXFP4 experts on host (full_inter = 2304).
+        struct HostExpert {
+            w1: Vec<u8>,
+            w1_sc: Vec<u8>,
+            w2: Vec<u8>,
+            w2_sc: Vec<u8>,
+            w3: Vec<u8>,
+            w3_sc: Vec<u8>,
+        }
+        let mut host_experts = Vec::with_capacity(n_experts);
+        for _ in 0..n_experts {
+            let w1: Vec<u8> = (0..full_inter * w1_row_bytes)
+                .map(|_| rng.next_u8())
+                .collect();
+            let w1_sc: Vec<u8> = (0..full_inter * w1_sc_row_bytes)
+                .map(|_| 119u8 + u8::try_from(rng.next_usize(3)).unwrap())
+                .collect();
+            let w2: Vec<u8> = (0..hidden_dim * w2_full_row_bytes)
+                .map(|_| rng.next_u8())
+                .collect();
+            let w2_sc: Vec<u8> = (0..hidden_dim * w2_sc_full_row_bytes)
+                .map(|_| 120u8 + u8::try_from(rng.next_usize(3)).unwrap())
+                .collect();
+            let w3: Vec<u8> = (0..full_inter * w1_row_bytes)
+                .map(|_| rng.next_u8())
+                .collect();
+            let w3_sc: Vec<u8> = (0..full_inter * w1_sc_row_bytes)
+                .map(|_| 119u8 + u8::try_from(rng.next_usize(3)).unwrap())
+                .collect();
+            host_experts.push(HostExpert {
+                w1,
+                w1_sc,
+                w2,
+                w2_sc,
+                w3,
+                w3_sc,
+            });
+        }
+
+        // Upload full experts (inter_dim = 2304).
+        struct DevExpertBank {
+            _bufs: Vec<[DeviceBuf<u8>; 6]>,
+            ptrs_dev: DeviceBuf<ffi::DsMxfp4ExpertPtrs>,
+        }
+        let upload_shard = |tp: usize, rank: usize| -> DevExpertBank {
+            let local_inter = full_inter / tp;
+            let row_start = rank * local_inter;
+            let w2_col_bytes = local_inter / 2;
+            let w2_col_start = rank * w2_col_bytes;
+            let w2_sc_col_bytes = local_inter / 32;
+            let w2_sc_col_start = rank * w2_sc_col_bytes;
+
+            let mut bufs = Vec::with_capacity(n_experts);
+            let mut ptrs = Vec::with_capacity(n_experts);
+            for exp in &host_experts {
+                // W1/W3: row-sliced [row_start .. row_start + local_inter)
+                let w1_slice = &exp.w1[row_start * w1_row_bytes..(row_start + local_inter) * w1_row_bytes];
+                let w1_sc_slice =
+                    &exp.w1_sc[row_start * w1_sc_row_bytes..(row_start + local_inter) * w1_sc_row_bytes];
+                let w3_slice = &exp.w3[row_start * w1_row_bytes..(row_start + local_inter) * w1_row_bytes];
+                let w3_sc_slice =
+                    &exp.w3_sc[row_start * w1_sc_row_bytes..(row_start + local_inter) * w1_sc_row_bytes];
+
+                // W2/W2_sc: col-sliced per row [w2_col_start .. w2_col_start + w2_col_bytes)
+                let mut w2_shard = Vec::with_capacity(hidden_dim * w2_col_bytes);
+                let mut w2_sc_shard = Vec::with_capacity(hidden_dim * w2_sc_col_bytes);
+                for h in 0..hidden_dim {
+                    let r_off = h * w2_full_row_bytes + w2_col_start;
+                    w2_shard.extend_from_slice(&exp.w2[r_off..r_off + w2_col_bytes]);
+                    let s_off = h * w2_sc_full_row_bytes + w2_sc_col_start;
+                    w2_sc_shard.extend_from_slice(&exp.w2_sc[s_off..s_off + w2_sc_col_bytes]);
+                }
+
+                let w1_d = DeviceBuf::from_slice(w1_slice, &stream).unwrap();
+                let w1_sc_d = DeviceBuf::from_slice(w1_sc_slice, &stream).unwrap();
+                let w2_d = DeviceBuf::from_slice(&w2_shard, &stream).unwrap();
+                let w2_sc_d = DeviceBuf::from_slice(&w2_sc_shard, &stream).unwrap();
+                let w3_d = DeviceBuf::from_slice(w3_slice, &stream).unwrap();
+                let w3_sc_d = DeviceBuf::from_slice(w3_sc_slice, &stream).unwrap();
+                ptrs.push(ffi::DsMxfp4ExpertPtrs {
+                    w1: w1_d.as_ptr(),
+                    w1_scale: w1_sc_d.as_ptr(),
+                    w2: w2_d.as_ptr(),
+                    w2_scale: w2_sc_d.as_ptr(),
+                    w3: w3_d.as_ptr(),
+                    w3_scale: w3_sc_d.as_ptr(),
+                    is_hbm: 1,
+                });
+                bufs.push([w1_d, w1_sc_d, w2_d, w2_sc_d, w3_d, w3_sc_d]);
+            }
+            let ptrs_dev = DeviceBuf::from_slice(&ptrs, &stream).unwrap();
+            DevExpertBank {
+                _bufs: bufs,
+                ptrs_dev,
+            }
+        };
+
+        let full_bank = upload_shard(1, 0);
+        let tp2_banks: Vec<DevExpertBank> = (0..2).map(|r| upload_shard(2, r)).collect();
+        let tp4_banks: Vec<DevExpertBank> = (0..4).map(|r| upload_shard(4, r)).collect();
+        stream.sync().unwrap();
+
+        // Pre-allocate shared activations & workspaces sized for max M = 3072.
+        let max_m = 3072usize;
+        let a_host_all: Vec<u16> = (0..max_m * hidden_dim)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.5)).to_bits())
+            .collect();
+        let a_dev_all = DeviceBuf::from_slice(&a_host_all, &stream).unwrap();
+        let mut a_f16_ws = DeviceBuf::<u16>::alloc(max_m * hidden_dim).unwrap();
+        let mut moe_act_ws = DeviceBuf::<u16>::alloc(max_m * topk * full_inter).unwrap();
+        let mut sub_out_f32 = DeviceBuf::<f32>::alloc(max_m * hidden_dim).unwrap();
+        let mut partial_f32 = DeviceBuf::<f32>::alloc(64 * topk * hidden_dim).unwrap();
+        let mut group_ws = DeviceBuf::<i32>::alloc(16_384).unwrap();
+
+        let make_routes = |m: usize, n_exp_sub: usize| -> (DeviceBuf<i32>, DeviceBuf<f32>) {
+            let mut idx_h = Vec::with_capacity(m * topk);
+            let mut w_h = Vec::with_capacity(m * topk);
+            for t in 0..m {
+                let (e0, e1) = if n_exp_sub == 2 {
+                    (0usize, 1usize)
+                } else if t < 30 && m >= 520 {
+                    // Skew a few tokens onto experts 0 & 1 so large-M runs hit both full M128/M64
+                    // tiles and partial tail tiles (<64 and 65..127).
+                    (0usize, 1usize)
+                } else {
+                    let a = (t * 5 + t / 7) % n_exp_sub;
+                    let b = (a + 1 + (t % (n_exp_sub - 1))) % n_exp_sub;
+                    (a, b)
+                };
+                idx_h.push(d32(e0));
+                idx_h.push(d32(e1));
+                let w0 = 0.55f32 + 0.01f32 * f32::from(u8::try_from(t % 17).unwrap());
+                w_h.push(w0);
+                w_h.push(1.0f32 - w0);
+            }
+            (
+                DeviceBuf::from_slice(&idx_h, &stream).unwrap(),
+                DeviceBuf::from_slice(&w_h, &stream).unwrap(),
+            )
+        };
+
+        let assert_tp_matches = |label: &str, m: usize, tp: usize, full: &[f32], sum: &[f32]| {
+            let n = m * hidden_dim;
+            let mut max_abs = 0.0f32;
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut diff_sq = 0.0f64;
+            for i in 0..n {
+                let a = sum[i];
+                let b = full[i];
+                assert!(
+                    a.is_finite() && b.is_finite(),
+                    "{label} m={m} tp={tp}: non-finite output at idx {i} (sum={a}, full={b})"
+                );
+                max_abs = max_abs.max((a - b).abs());
+                let af = f64::from(a);
+                let bf = f64::from(b);
+                dot += af * bf;
+                na += af * af;
+                nb += bf * bf;
+                let d = af - bf;
+                diff_sq += d * d;
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+            let rel_l2 = diff_sq.sqrt() / nb.sqrt().max(1e-12);
+            assert!(
+                nb.sqrt() > 1.0,
+                "{label} m={m} tp={tp}: degenerate near-zero reference norm {}",
+                nb.sqrt()
+            );
+            assert!(
+                max_abs < 1e-2 && rel_l2 < 1e-3 && cos > 0.9999,
+                "{label} m={m} tp={tp} mismatch: max_abs={max_abs:.6}, rel_l2={rel_l2:.6}, cos={cos:.8}"
+            );
+        };
+
+        // 2. Test ds_moe_grouped_mxfp4_forward for m = 1 (bf_m1), m = 6 & 32 (Swap-AB),
+        //    and (m = 16, n_exp_sub = 2) to explicitly exercise bf_stream!
+        for &(m, n_exp_sub, path_label) in &[
+            (1usize, n_experts, "grouped_bf_m1"),
+            (6usize, n_experts, "grouped_swap_ab_m6"),
+            (16usize, 2usize, "grouped_bf_stream_m16"),
+            (32usize, n_experts, "grouped_swap_ab_m32"),
+        ] {
+            let (idx_d, w_d) = make_routes(m, n_exp_sub);
+            let mut run_grouped = |bank: &DevExpertBank, inter: usize| -> Vec<f32> {
+                sub_out_f32.zero_async(&stream).unwrap();
+                check_cuda(
+                    // SAFETY: all device pointers and workspaces sized for m tokens.
+                    unsafe {
+                        ffi::ds_moe_grouped_mxfp4_forward(
+                            a_dev_all.as_ptr(),
+                            bank.ptrs_dev.as_ptr(),
+                            idx_d.as_ptr(),
+                            w_d.as_ptr(),
+                            moe_act_ws.as_mut_ptr(),
+                            sub_out_f32.as_mut_ptr(),
+                            partial_f32.as_mut_ptr(),
+                            group_ws.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            d32(m),
+                            d32(topk),
+                            d32(n_exp_sub),
+                            d32(hidden_dim),
+                            d32(inter),
+                            swiglu_limit,
+                            stream.raw(),
+                        )
+                    },
+                    path_label,
+                )
+                .unwrap();
+                let mut host = vec![0.0f32; m * hidden_dim];
+                // SAFETY: host length m * hidden_dim <= sub_out_f32 capacity.
+                check_cuda(
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2h(
+                            host.as_mut_ptr().cast(),
+                            sub_out_f32.as_ptr().cast(),
+                            m * hidden_dim * std::mem::size_of::<f32>(),
+                            stream.raw(),
+                        )
+                    },
+                    "d2h_grouped",
+                )
+                .unwrap();
+                stream.sync().unwrap();
+                host
+            };
+
+            let full_out = run_grouped(&full_bank, full_inter);
+            for (tp, banks) in [(2usize, &tp2_banks), (4usize, &tp4_banks)] {
+                let local_inter = full_inter / tp;
+                let mut sum_out = vec![0.0f32; m * hidden_dim];
+                for bank in banks {
+                    let part = run_grouped(bank, local_inter);
+                    for (acc, &v) in sum_out.iter_mut().zip(&part) {
+                        *acc += v;
+                    }
+                }
+                assert_tp_matches(path_label, m, tp, &full_out, &sum_out);
+            }
+        }
+
+        // 3. Test ds_moe_prefill_mxfp4_forward_mode (nvf4_mode=0) across:
+        //    m = 6 (Swap-AB), m = 64 (M64_p64), m = 520 (multi-tile M64_p64), m = 3072 (M128_p64 + dual M64_p64).
+        for &(m, path_label) in &[
+            (6usize, "prefill_swap_ab_m6"),
+            (64usize, "prefill_m64_p64_m64"),
+            (520usize, "prefill_m64_p64_m520"),
+            (3072usize, "prefill_m128_p64_m3072"),
+        ] {
+            let (idx_d, w_d) = make_routes(m, n_experts);
+            let mut run_prefill = |bank: &DevExpertBank, inter: usize| -> Vec<f32> {
+                check_cuda(
+                    // SAFETY: all device pointers and workspaces sized for m <= 3072 tokens.
+                    unsafe {
+                        ffi::ds_moe_prefill_mxfp4_forward_mode(
+                            a_dev_all.as_ptr(),
+                            bank.ptrs_dev.as_ptr(),
+                            std::ptr::null(),
+                            idx_d.as_ptr(),
+                            w_d.as_ptr(),
+                            a_f16_ws.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            moe_act_ws.as_mut_ptr(),
+                            sub_out_f32.as_mut_ptr(),
+                            group_ws.as_mut_ptr(),
+                            d32(m),
+                            d32(topk),
+                            d32(n_experts),
+                            d32(hidden_dim),
+                            d32(inter),
+                            swiglu_limit,
+                            0,
+                            stream.raw(),
+                        )
+                    },
+                    path_label,
+                )
+                .unwrap();
+                let mut host = vec![0.0f32; m * hidden_dim];
+                // SAFETY: host length m * hidden_dim <= sub_out_f32 capacity.
+                check_cuda(
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2h(
+                            host.as_mut_ptr().cast(),
+                            sub_out_f32.as_ptr().cast(),
+                            m * hidden_dim * std::mem::size_of::<f32>(),
+                            stream.raw(),
+                        )
+                    },
+                    "d2h_prefill",
+                )
+                .unwrap();
+                stream.sync().unwrap();
+                host
+            };
+
+            let full_out = run_prefill(&full_bank, full_inter);
+            for (tp, banks) in [(2usize, &tp2_banks), (4usize, &tp4_banks)] {
+                let local_inter = full_inter / tp;
+                let mut sum_out = vec![0.0f32; m * hidden_dim];
+                for bank in banks {
+                    let part = run_prefill(bank, local_inter);
+                    for (acc, &v) in sum_out.iter_mut().zip(&part) {
+                        *acc += v;
+                    }
+                }
+                assert_tp_matches(path_label, m, tp, &full_out, &sum_out);
             }
         }
     }

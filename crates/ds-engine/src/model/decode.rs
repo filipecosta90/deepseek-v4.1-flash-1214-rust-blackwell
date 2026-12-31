@@ -1,6 +1,6 @@
 
 use crate::alined::alined_slice_mut;
-use super::{ensure, Gb300ModelRunner, Result, ds41, save_hot_expert_cache, idx_usize, EXP_STRIDE, pack_expert_into_slot, ffi, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF, check_cuda, GB300_ACTUAL_MAX_CONTEXT_TOKENS, validate_forward_step_inputs, CudaGraphExec, init_rng_state, Context, validate_forward_real_step_inputs, FlightGuard, FlightPhase, FlightSubop, uva_store_release, EngramHasher, UvaPinnedBuf, bf16, EngramFlagGuard, next_uniform_f32, MAX_RUNNER_TOKENS, CudaStream, WINDOW_RING_CAP, LmHeadMode, PROGRESSIVE_LM_HEAD_MAX_M, is_progressive_lm_head_eligible};
+use super::{ensure, Gb300ModelRunner, Result, ds41, save_hot_expert_cache, idx_usize, pack_expert_into_slot_with_layout, ffi, check_cuda, GB300_ACTUAL_MAX_CONTEXT_TOKENS, validate_forward_step_inputs, CudaGraphExec, init_rng_state, Context, validate_forward_real_step_inputs, FlightGuard, FlightPhase, FlightSubop, uva_store_release, EngramHasher, UvaPinnedBuf, bf16, EngramFlagGuard, next_uniform_f32, MAX_RUNNER_TOKENS, CudaStream, WINDOW_RING_CAP, LmHeadMode, PROGRESSIVE_LM_HEAD_MAX_M, is_progressive_lm_head_eligible};
 use crate::nums::{addr_ptr, count_i32, dim_usize, dim_i16, id_usize};
 
 
@@ -37,6 +37,7 @@ impl Gb300ModelRunner {
             return Ok(());
         }
         self.swap_step_clock = self.swap_step_clock.wrapping_add(1);
+        let exp_layout = self.expert_layout;
         let now_step = self.swap_step_clock;
         // Per J-M-Recipes gracetier Card A5 & v26 Card AR6: ~500-step EWMA memory + 3.0x hysteresis
         // eliminates swap-barrier ping-pong thrashing on mixed multi-stream traffic.
@@ -184,9 +185,9 @@ impl Gb300ModelRunner {
                         continue;
                     };
                     let dst_sl = &mut uva_slab_mut.as_mut_slice()
-                        [spare_slot * EXP_STRIDE..(spare_slot + 1) * EXP_STRIDE];
+                        [spare_slot * exp_layout.stride..(spare_slot + 1) * exp_layout.stride];
                     let ep = format!("layers.{lid}.ffn.experts.{e_evict}");
-                    if pack_expert_into_slot(store, &ep, dst_sl).is_err() {
+                    if pack_expert_into_slot_with_layout(store, &ep, dst_sl, exp_layout).is_err() {
                         continue;
                     }
                     layer.uva_backing_slot[e_evict] = dim_i16(spare_slot);
@@ -202,20 +203,21 @@ impl Gb300ModelRunner {
                 let cold_uva_slot = dim_usize(layer.uva_backing_slot[e_cold]);
 
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let evict_uva_base = unsafe { uva_slab.as_ptr().add(evict_uva_slot * EXP_STRIDE) };
+                let evict_uva_base =
+                    unsafe { uva_slab.as_ptr().add(evict_uva_slot * exp_layout.stride) };
                 let ptr_uva = ffi::DsMxfp4ExpertPtrs {
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w1: unsafe { evict_uva_base.add(EXP_W1_OFF) },
+                    w1: unsafe { evict_uva_base.add(exp_layout.w1_off) },
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w1_scale: unsafe { evict_uva_base.add(EXP_W1_SC_OFF) },
+                    w1_scale: unsafe { evict_uva_base.add(exp_layout.w1_sc_off) },
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w2: unsafe { evict_uva_base.add(EXP_W2_OFF) },
+                    w2: unsafe { evict_uva_base.add(exp_layout.w2_off) },
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w2_scale: unsafe { evict_uva_base.add(EXP_W2_SC_OFF) },
+                    w2_scale: unsafe { evict_uva_base.add(exp_layout.w2_sc_off) },
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w3: unsafe { evict_uva_base.add(EXP_W3_OFF) },
+                    w3: unsafe { evict_uva_base.add(exp_layout.w3_off) },
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w3_scale: unsafe { evict_uva_base.add(EXP_W3_SC_OFF) },
+                    w3_scale: unsafe { evict_uva_base.add(exp_layout.w3_sc_off) },
                     is_hbm: 0,
                 };
                 #[expect(
@@ -238,9 +240,11 @@ impl Gb300ModelRunner {
                 }
 
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let dst_hbm_ptr = unsafe { hbm_slab.as_mut_ptr().add(hbm_slot * EXP_STRIDE) };
+                let dst_hbm_ptr =
+                    unsafe { hbm_slab.as_mut_ptr().add(hbm_slot * exp_layout.stride) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let src_uva_ptr = unsafe { uva_slab.as_ptr().add(cold_uva_slot * EXP_STRIDE) };
+                let src_uva_ptr =
+                    unsafe { uva_slab.as_ptr().add(cold_uva_slot * exp_layout.stride) };
                 layer.uva_miss_hits[e_cold] = 0;
                 dma_jobs[started] = (dst_hbm_ptr, src_uva_ptr, lid, e_cold, hbm_slot);
                 started += 1;
@@ -344,9 +348,9 @@ impl Gb300ModelRunner {
                         continue;
                     };
                     let dst_sl = &mut uva_slab_mut.as_mut_slice()
-                        [spare_slot * EXP_STRIDE..(spare_slot + 1) * EXP_STRIDE];
+                        [spare_slot * exp_layout.stride..(spare_slot + 1) * exp_layout.stride];
                     let ep = format!("layers.{lid}.ffn.experts.{e_evict}");
-                    if pack_expert_into_slot(store, &ep, dst_sl).is_err() {
+                    if pack_expert_into_slot_with_layout(store, &ep, dst_sl, exp_layout).is_err() {
                         continue;
                     }
                     layer.uva_backing_slot[e_evict] = dim_i16(spare_slot);
@@ -362,20 +366,21 @@ impl Gb300ModelRunner {
                 let cold_uva_slot = dim_usize(layer.uva_backing_slot[e_cold]);
 
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let evict_uva_base = unsafe { uva_slab.as_ptr().add(evict_uva_slot * EXP_STRIDE) };
+                let evict_uva_base =
+                    unsafe { uva_slab.as_ptr().add(evict_uva_slot * exp_layout.stride) };
                 let ptr_uva = ffi::DsMxfp4ExpertPtrs {
-                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
-                    w1: unsafe { evict_uva_base.add(EXP_W1_OFF) },
-                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
-                    w1_scale: unsafe { evict_uva_base.add(EXP_W1_SC_OFF) },
-                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
-                    w2: unsafe { evict_uva_base.add(EXP_W2_OFF) },
-                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
-                    w2_scale: unsafe { evict_uva_base.add(EXP_W2_SC_OFF) },
-                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
-                    w3: unsafe { evict_uva_base.add(EXP_W3_OFF) },
-                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
-                    w3_scale: unsafe { evict_uva_base.add(EXP_W3_SC_OFF) },
+                    // SAFETY: fixed offset `< exp_layout.stride` stays inside this expert slot.
+                    w1: unsafe { evict_uva_base.add(exp_layout.w1_off) },
+                    // SAFETY: fixed offset `< exp_layout.stride` stays inside this expert slot.
+                    w1_scale: unsafe { evict_uva_base.add(exp_layout.w1_sc_off) },
+                    // SAFETY: fixed offset `< exp_layout.stride` stays inside this expert slot.
+                    w2: unsafe { evict_uva_base.add(exp_layout.w2_off) },
+                    // SAFETY: fixed offset `< exp_layout.stride` stays inside this expert slot.
+                    w2_scale: unsafe { evict_uva_base.add(exp_layout.w2_sc_off) },
+                    // SAFETY: fixed offset `< exp_layout.stride` stays inside this expert slot.
+                    w3: unsafe { evict_uva_base.add(exp_layout.w3_off) },
+                    // SAFETY: fixed offset `< exp_layout.stride` stays inside this expert slot.
+                    w3_scale: unsafe { evict_uva_base.add(exp_layout.w3_sc_off) },
                     is_hbm: 0,
                 };
                 #[expect(
@@ -398,9 +403,11 @@ impl Gb300ModelRunner {
                 }
 
                 // SAFETY: `hbm_slot < hbm_len` stays inside `hbm_slab`.
-                let dst_hbm_ptr = unsafe { hbm_slab.as_mut_ptr().add(hbm_slot * EXP_STRIDE) };
+                let dst_hbm_ptr =
+                    unsafe { hbm_slab.as_mut_ptr().add(hbm_slot * exp_layout.stride) };
                 // SAFETY: `cold_uva_slot` stays inside `uva_slab`.
-                let src_uva_ptr = unsafe { uva_slab.as_ptr().add(cold_uva_slot * EXP_STRIDE) };
+                let src_uva_ptr =
+                    unsafe { uva_slab.as_ptr().add(cold_uva_slot * exp_layout.stride) };
                 layer.uva_miss_hits[e_cold] = 0;
                 dma_jobs[started] = (dst_hbm_ptr, src_uva_ptr, lid, e_cold, hbm_slot);
                 started += 1;
@@ -443,7 +450,7 @@ impl Gb300ModelRunner {
                 },
                 "async_swap_evict_patch",
             )?;
-            // 2. Now launch all 18.8MB H2D copies on swap_stream completely decoupled from self.stream!
+            // 2. Now launch all H2D copies on swap_stream completely decoupled from self.stream!
             for &(dst_hbm_ptr, src_uva_ptr, lid, e_cold, hbm_slot) in &dma_jobs[..started] {
                 check_cuda(
                     // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
@@ -451,7 +458,7 @@ impl Gb300ModelRunner {
                         ffi::ds_cuda_memcpy_h2d(
                             dst_hbm_ptr.cast(),
                             src_uva_ptr.cast(),
-                            EXP_STRIDE,
+                            exp_layout.stride,
                             self.swap_stream.raw(),
                         )
                     },
@@ -980,14 +987,14 @@ impl Gb300ModelRunner {
                 }
                 if !batch_reject_rows.is_empty() {
                     let dsp = self.dspark.as_ref().context("dspark not loaded")?;
-                    let k_prob_draft = ds41::DSPARK_BLOCK_SIZE;
+                    let k_prob_draft = crate::dspark_control::DSPARK_MAX_K;
                     for row in batch_reject_rows {
                         check_cuda(
                             #[expect(
                                 clippy::multiple_unsafe_ops_per_block,
                                 reason = "offset arithmetic and launcher are one stream-ordered step"
                             )]
-                            // SAFETY: live HBM/UVA slabs owned by `self` and sized for `B <= 8, k <= 5`.
+                            // SAFETY: live HBM/UVA slabs owned by `self` and sized for `B <= 8, k <= DSPARK_MAX_K`.
                             unsafe {
                                 ffi::ds_dspark_reject_sample_k_reuse_f32(
                                     self.scratch.logits.as_ptr().add(row.row_off * vocab),
@@ -997,17 +1004,22 @@ impl Gb300ModelRunner {
                                     dsp.d_batch_draft_ids
                                         .as_ptr()
                                         .add(row.stream_idx * k_prob_draft),
-                                    dsp.d_reject_params.as_ptr().add(row.stream_idx * 8),
+                                    dsp.d_reject_params
+                                        .as_ptr()
+                                        .add(row.stream_idx * super::DSPARK_REJECT_PARAMS_STRIDE),
                                     dsp.d_reject_tokens
                                         .as_ptr()
                                         .cast_mut()
-                                        .add(row.stream_idx * 6),
+                                        .add(row.stream_idx * (k_prob_draft + 1)),
                                     dsp.d_reject_count
                                         .as_ptr()
                                         .cast_mut()
                                         .add(row.stream_idx),
                                     count_i32(row.k_steps),
-                                    count_i32(12 + row.stream_idx * k_prob_draft),
+                                    count_i32(
+                                        super::DSPARK_BATCH_META_BASE
+                                            + row.stream_idx * k_prob_draft,
+                                    ),
                                     count_i32(vocab),
                                     s,
                                 )
@@ -1108,14 +1120,14 @@ impl Gb300ModelRunner {
                 }
                 if !batch_reject_rows.is_empty() {
                     let dsp = self.dspark.as_ref().context("dspark not loaded")?;
-                    let k_prob_draft = ds41::DSPARK_BLOCK_SIZE;
+                    let k_prob_draft = crate::dspark_control::DSPARK_MAX_K;
                     for row in batch_reject_rows {
                         check_cuda(
                             #[expect(
                                 clippy::multiple_unsafe_ops_per_block,
                                 reason = "offset arithmetic and launcher are one stream-ordered step"
                             )]
-                            // SAFETY: live HBM/UVA slabs owned by `self` and sized for `B <= 8, k <= 5`.
+                            // SAFETY: live HBM/UVA slabs owned by `self` and sized for `B <= 8, k <= DSPARK_MAX_K`.
                             unsafe {
                                 ffi::ds_dspark_reject_sample_k_reuse_f32(
                                     self.scratch.logits.as_ptr().add(row.row_off * vocab),
@@ -1125,17 +1137,22 @@ impl Gb300ModelRunner {
                                     dsp.d_batch_draft_ids
                                         .as_ptr()
                                         .add(row.stream_idx * k_prob_draft),
-                                    dsp.d_reject_params.as_ptr().add(row.stream_idx * 8),
+                                    dsp.d_reject_params
+                                        .as_ptr()
+                                        .add(row.stream_idx * super::DSPARK_REJECT_PARAMS_STRIDE),
                                     dsp.d_reject_tokens
                                         .as_ptr()
                                         .cast_mut()
-                                        .add(row.stream_idx * 6),
+                                        .add(row.stream_idx * (k_prob_draft + 1)),
                                     dsp.d_reject_count
                                         .as_ptr()
                                         .cast_mut()
                                         .add(row.stream_idx),
                                     count_i32(row.k_steps),
-                                    count_i32(12 + row.stream_idx * k_prob_draft),
+                                    count_i32(
+                                        super::DSPARK_BATCH_META_BASE
+                                            + row.stream_idx * k_prob_draft,
+                                    ),
                                     count_i32(vocab),
                                     s,
                                 )
@@ -1152,7 +1169,7 @@ impl Gb300ModelRunner {
         }
         if !self.pending_swaps.is_empty() || b <= 16 {
             flight.set_subop(FlightSubop::HotSwap);
-            let max_sw = if b == 6 {
+            let max_sw = if b == 6 || b == 8 {
                 12
             } else if b <= 8 {
                 4
@@ -1161,7 +1178,7 @@ impl Gb300ModelRunner {
             } else {
                 0
             };
-            let min_h = if b <= 6 { 1 } else { 2 };
+            let min_h = if b <= 8 { 1 } else { 2 };
             self.step_async_hot_swap(max_sw, min_h)?;
         }
 
@@ -1174,55 +1191,76 @@ impl Gb300ModelRunner {
         Ok(next_tokens)
     }
 
-    /// Execute ONE fused B=6 stochastic verify + on-GPU exact DSpark-5 rejection-sampling step in
-    /// ONE CUDA Graph launch (`verify_prob_graph_b6`):
+    /// Execute ONE fused `B = k_steps + 1` (`k_steps in 1..=7`) stochastic verify + on-GPU exact
+    /// `DSpark` rejection-sampling step in ONE CUDA Graph launch (`verify_prob_graphs[&b]`):
     /// - Skips dead `argmax` on Layer 39
-    /// - Overlaps `ds_dspark_reject_sample_f32` on `stream` with `dspark_seed_wkv_aux` on `aux_stream`
+    /// - Overlaps `ds_dspark_reject_sample_reuse_k_f32` on `stream` with `dspark_seed_wkv_aux` on `aux_stream`
     /// - Eliminates 1 full CPU-GPU `stream.sync()` + 9 ungraphed kernel launches per decode step!
     #[expect(
         clippy::too_many_arguments,
-        reason = "the B=6 verifi step needs the row shape, positions, KV table and stream in one call site"
-    )]    #[expect(
+        reason = "the stochastic verify step needs the width, row shape, positions, KV table and RNG state in one call site"
+    )]
+    #[expect(
         clippy::too_many_lines,
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
     )]
-    pub(super) fn forward_real_verify_prob_b6(
+    pub(super) fn forward_real_verify_prob_k(
         &mut self,
-        token_ids: &[u32; 6],
-        pos_ids: &[i32; 6],
-        seq_slots: &[i32; 6],
-        engram_histories: &[[i64; 3]; 6],
+        k_steps: usize,
+        token_ids: &[u32],
+        pos_ids: &[i32],
+        seq_slots: &[i32],
+        engram_histories: &[[i64; 3]],
         temperature: f32,
         top_p: f32,
         rng_state: &mut u64,
-    ) -> Result<(usize, [u32; 6])> {
+    ) -> Result<(usize, [u32; crate::dspark_control::DSPARK_MAX_K + 1])> {
+        const MAX_VERIFY_B: usize = crate::dspark_control::DSPARK_MAX_K + 1;
+        ensure!(
+            (1..=crate::dspark_control::DSPARK_MAX_K).contains(&k_steps),
+            "forward_real_verify_prob_k k_steps ({k_steps}) must be in 1..={}",
+            crate::dspark_control::DSPARK_MAX_K
+        );
+        let b = k_steps + 1;
+        ensure!(
+            token_ids.len() == b
+                && pos_ids.len() == b
+                && seq_slots.len() == b
+                && engram_histories.len() == b,
+            "forward_real_verify_prob_k slice lengths ({}, {}, {}, {}) must equal b={b}",
+            token_ids.len(),
+            pos_ids.len(),
+            seq_slots.len(),
+            engram_histories.len()
+        );
+        let dummy_temps = [0.0f32; MAX_VERIFY_B];
+        let dummy_top_ps = [1.0f32; MAX_VERIFY_B];
         if self.dp_attn_enabled {
-            let b = 6usize;
             {
                 let dsp = self.dspark.as_mut().context("dspark not loaded")?;
                 let p = dsp.d_reject_params.as_mut_slice();
                 p[0] = temperature;
                 p[1] = top_p;
-                for i in 0..5 {
+                for i in 0..k_steps {
                     p[2 + i] = next_uniform_f32(rng_state);
                 }
-                p[7] = next_uniform_f32(rng_state);
+                p[2 + k_steps] = next_uniform_f32(rng_state);
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-            let mut dummy_rngs = [0u64; 6];
+            let mut dummy_rngs = [0u64; MAX_VERIFY_B];
             let reject_rows = [BatchRejectRow {
                 stream_idx: usize::MAX,
                 row_off: 0,
-                k_steps: 5,
+                k_steps,
             }];
             let _ = self.dp_forward_real_step_inner(
                 token_ids,
                 pos_ids,
                 seq_slots,
                 engram_histories,
-                &[0.0f32; 6],
-                &[1.0f32; 6],
-                &mut dummy_rngs,
+                &dummy_temps[..b],
+                &dummy_top_ps[..b],
+                &mut dummy_rngs[..b],
                 false,
                 false,
                 true,
@@ -1231,21 +1269,18 @@ impl Gb300ModelRunner {
             )?;
             let dsp = self.dspark.as_ref().context("dspark not loaded")?;
             let cnt = id_usize(dsp.d_reject_count.as_slice()[0]).clamp(1, b);
-            let mut toks = [0u32; 6];
-            toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[..b]);
-            self.validate_output_tokens("dspark_verify_prob_b6_dp", &toks[..cnt])?;
+            let mut toks = [0u32; MAX_VERIFY_B];
+            toks[..b].copy_from_slice(&dsp.d_reject_tokens.as_slice()[..b]);
+            self.validate_output_tokens("dspark_verify_prob_k_dp", &toks[..cnt])?;
             return Ok((cnt, toks));
         }
-        let b = 6usize;
-        let dummy_temps = [0.0f32; 6];
-        let dummy_top_ps = [1.0f32; 6];
         validate_forward_real_step_inputs(
             token_ids,
             pos_ids,
             seq_slots,
             engram_histories,
-            &dummy_temps,
-            &dummy_top_ps,
+            &dummy_temps[..b],
+            &dummy_top_ps[..b],
             self.scratch.max_batch,
             self.scratch.max_seq_len,
         )?;
@@ -1269,10 +1304,10 @@ impl Gb300ModelRunner {
             let p = dsp.d_reject_params.as_mut_slice();
             p[0] = temperature;
             p[1] = top_p;
-            for i in 0..5 {
+            for i in 0..k_steps {
                 p[2 + i] = next_uniform_f32(rng_state);
             }
-            p[7] = next_uniform_f32(rng_state);
+            p[2 + k_steps] = next_uniform_f32(rng_state);
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
@@ -1311,10 +1346,11 @@ impl Gb300ModelRunner {
             )
         };
 
+        let lm_mode = LmHeadMode::DsparkRejectReuse { k_drafts: k_steps };
         let has_graph = self
             .dspark
             .as_ref()
-            .is_some_and(|d| d.verify_prob_graph_b6.is_some());
+            .is_some_and(|d| d.verify_prob_graphs.contains_key(&b));
         if let Some(ref mut pool) = self.ep_pool {
             let tids_arr = Self::pack_slice::<u32, MAX_RUNNER_TOKENS>(token_ids);
             let pos_arr = Self::pack_slice::<i32, MAX_RUNNER_TOKENS>(pos_ids);
@@ -1325,7 +1361,7 @@ impl Gb300ModelRunner {
                 pos_ids: pos_arr,
                 seq_slots: slots_arr,
                 use_prog: false,
-                lm_head_mode: LmHeadMode::DsparkRejectB6,
+                lm_head_mode: lm_mode,
                 is_verify_prob_b6: true,
             });
         }
@@ -1335,10 +1371,9 @@ impl Gb300ModelRunner {
             }
             self.dspark
                 .as_ref()
-                .expect("dspark loaded for the B=6 verifi-graph path")
-                .verify_prob_graph_b6
-                .as_ref()
-                .expect("the B=6 verifi-prob graph was captured at load")                .launch(&self.stream)?;
+                .expect("dspark loaded for the verify-prob graph path")
+                .verify_prob_graphs[&b]
+                .launch(&self.stream)?;
             let _ = self.stream.is_idle();
             flight.set_subop(FlightSubop::EngramGather);
             if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
@@ -1386,7 +1421,7 @@ impl Gb300ModelRunner {
             let n_layers = self.layers.len();
             for lid in 0..n_layers {
                 self.record_layer_pre_moe(lid, b, true, &self.stream)?;
-                self.record_layer_post_moe_opts(lid, b, true, LmHeadMode::DsparkRejectB6, &self.stream)?;
+                self.record_layer_post_moe_opts(lid, b, true, lm_mode, &self.stream)?;
             }
             self.stream.sync()?;
             let single_gpu_cold = self.ep_size == 1
@@ -1399,15 +1434,17 @@ impl Gb300ModelRunner {
                 let graph = CudaGraphExec::capture(&self.stream, |st| {
                     for lid in 0..n_layers {
                         self.record_layer_pre_moe(lid, b, true, st)?;
-                        self.record_layer_post_moe_opts(lid, b, true, LmHeadMode::DsparkRejectB6, st)?;
+                        self.record_layer_post_moe_opts(lid, b, true, lm_mode, st)?;
                     }
                     Ok(())
                 })?;
                 self.dspark
                     .as_mut()
-                    .expect("dspark loaded for the B=6 verifi-graph path")
-                    .verify_prob_graph_b6 = Some(graph);
-            }        }
+                    .expect("dspark loaded for the verify-prob graph path")
+                    .verify_prob_graphs
+                    .insert(b, graph);
+            }
+        }
 
         // Kick async hot-swaps AFTER sync so DMA overlaps behind next step's draft_prob_graph!
         if let Some(ref pool) = self.ep_pool {
@@ -1417,13 +1454,44 @@ impl Gb300ModelRunner {
         self.step_async_hot_swap(12, 1)?;
 
         let (cnt, toks) = {
-            let dsp = self.dspark.as_ref().expect("dspark loaded for the rejet path");            let cnt = id_usize(dsp.d_reject_count.as_slice()[0]).clamp(1, 6);
-            let mut toks = [0u32; 6];
-            toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[..6]);
+            let dsp = self.dspark.as_ref().expect("dspark loaded for the reject path");
+            let cnt = id_usize(dsp.d_reject_count.as_slice()[0]).clamp(1, b);
+            let mut toks = [0u32; MAX_VERIFY_B];
+            toks[..b].copy_from_slice(&dsp.d_reject_tokens.as_slice()[..b]);
             (cnt, toks)
         };
-        self.validate_output_tokens("dspark_verify_prob_b6", &toks[..cnt])?;
+        self.validate_output_tokens("dspark_verify_prob_k", &toks[..cnt])?;
         self.step_arena.reset();
+        Ok((cnt, toks))
+    }
+
+    /// Backward-compatible thin wrapper for `B = 6` (`k_steps = 5`) stochastic verify.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the B=6 verify wrapper preserves the exact 8-argument signature of existing callers"
+    )]
+    pub(super) fn forward_real_verify_prob_b6(
+        &mut self,
+        token_ids: &[u32; 6],
+        pos_ids: &[i32; 6],
+        seq_slots: &[i32; 6],
+        engram_histories: &[[i64; 3]; 6],
+        temperature: f32,
+        top_p: f32,
+        rng_state: &mut u64,
+    ) -> Result<(usize, [u32; 6])> {
+        let (cnt, full) = self.forward_real_verify_prob_k(
+            5,
+            token_ids,
+            pos_ids,
+            seq_slots,
+            engram_histories,
+            temperature,
+            top_p,
+            rng_state,
+        )?;
+        let mut toks = [0u32; 6];
+        toks.copy_from_slice(&full[..6]);
         Ok((cnt, toks))
     }
 
@@ -1652,15 +1720,16 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
-    /// Record `DSpark` KV seeding (`main_proj + main_norm + 3x (wkv + kv_norm_rope_scatter)`).
+    /// Record `DSpark` KV seeding (`main_proj` + fused `RMSNorm + main_kv_proj[1536, 5120]`
+    /// + 1-launch 3-layer `ds_kv_norm_rope_scatter_multi_layer_mxfp8`).
     pub(super) fn record_dspark_seed(&self, n_tokens: usize, stream: &CudaStream) -> Result<()> {
         let Some(ref dsp) = self.dspark else {
             return Ok(());
         };
         let s = stream.raw();
-        let d = count_i32(ds41::HIDDEN_SIZE);
+        let layer_stride_bytes = self.scratch.max_batch * WINDOW_RING_CAP * super::WIN_KV_BYTES;
         check_cuda(
-            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+            // SAFETY: live device buffers sized for `n_tokens`.
             unsafe {
                 ffi::ds_cublaslt_mxfp8_gemm_bf16(
                     dsp.main_hidden.as_ptr(),
@@ -1676,80 +1745,45 @@ impl Gb300ModelRunner {
             "dspark_main_proj",
         )?;
         check_cuda(
-            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+            // SAFETY: fused `RMSNorm(main_x_raw, main_norm)` + merged 3-layer `main_kv_proj[1536, 5120]`.
             unsafe {
-                ffi::ds_rmsnorm_bf16(
+                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16(
                     dsp.main_x_raw.as_ptr(),
                     dsp.main_norm.as_ptr(),
-                    dsp.main_x.as_ptr().cast_mut(),
+                    dsp.main_kv_proj.weight.as_ptr(),
+                    dsp.main_kv_proj.scale_swizzled.as_ptr(),
+                    dsp.main_kv_raw.as_ptr().cast_mut(),
                     count_i32(n_tokens),
-                    d,
+                    count_i32(dsp.main_kv_proj.n),
+                    count_i32(dsp.main_kv_proj.k),
                     ds41::RMS_NORM_EPS,
                     s,
                 )
             },
-            "dspark_main_norm",
+            "dspark_main_kv_proj",
         )?;
-        for (m_lid, layer) in dsp.layers.iter().enumerate() {
-            let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * super::WIN_KV_BYTES;
-            check_cuda(
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "the GEMM launcher computes its slab offsets in the argument list, and those offsets and the lauch are one devic step on the same stream"
-                )]
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    if m_lid == 0 {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                            dsp.main_x.as_ptr(),
-                            layer.wkv.weight.as_ptr(),
-                            layer.wkv.scale_swizzled.as_ptr(),
-                            dsp.main_kv_raw.as_ptr().cast_mut(),
-                            count_i32(n_tokens),
-                            count_i32(layer.wkv.n),
-                            count_i32(layer.wkv.k),
-                            s,
-                        )
-                    } else {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
-                            layer.wkv.weight.as_ptr(),
-                            layer.wkv.scale_swizzled.as_ptr(),
-                            dsp.main_kv_raw.as_ptr().cast_mut(),
-                            count_i32(n_tokens),
-                            count_i32(layer.wkv.n),
-                            count_i32(layer.wkv.k),
-                            s,
-                        )
-                    }
-                },
-                "dspark_seed_wkv",
-            )?;
-            check_cuda(
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                )]
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
-                        dsp.main_kv_raw.as_ptr(),
-                        count_i32(ds41::HEAD_DIM),
-                        layer.kv_norm.as_ptr(),
-                        self.rope_cos_sin_sw.as_ptr(),
-                        dsp.d_seed_pos.as_ptr(),
-                        dsp.d_seed_slots.as_ptr(),
-                        dsp.window_kv.as_ptr().cast_mut().add(win_off),
-                        count_i32(WINDOW_RING_CAP),
-                        count_i32(n_tokens),
-                        count_i32(ds41::HEAD_DIM),
-                        count_i32(ds41::QK_ROPE_HEAD_DIM),
-                        ds41::RMS_NORM_EPS,
-                        s,
-                    )
-                },
-                "dspark_seed_kv_scatter",
-            )?;
-        }
+        check_cuda(
+            // SAFETY: 1-launch 3-layer MXFP8 KV norm + RoPE + scatter across all `NUM_MTP_LAYERS`.
+            unsafe {
+                ffi::ds_kv_norm_rope_scatter_multi_layer_mxfp8(
+                    dsp.main_kv_raw.as_ptr(),
+                    dsp.main_kv_norm.as_ptr(),
+                    self.rope_cos_sin_sw.as_ptr(),
+                    dsp.d_seed_pos.as_ptr(),
+                    dsp.d_seed_slots.as_ptr(),
+                    dsp.window_kv.as_ptr().cast_mut(),
+                    layer_stride_bytes,
+                    count_i32(ds41::NUM_MTP_LAYERS),
+                    count_i32(WINDOW_RING_CAP),
+                    count_i32(n_tokens),
+                    count_i32(ds41::HEAD_DIM),
+                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                    ds41::RMS_NORM_EPS,
+                    s,
+                )
+            },
+            "dspark_seed_kv_scatter_multi",
+        )?;
         Ok(())
     }
 
@@ -1775,14 +1809,12 @@ impl Gb300ModelRunner {
             let has_graph = self
                 .dspark
                 .as_ref()
-                .is_some_and(|d| d.verify_prob_graph_b6.is_some());
+                .is_some_and(|d| d.verify_prob_graphs.contains_key(&b));
             if has_graph {
                 self.dspark
                     .as_ref()
                     .expect("dspark loaded")
-                    .verify_prob_graph_b6
-                    .as_ref()
-                    .expect("verify_prob_graph_b6 captured")
+                    .verify_prob_graphs[&b]
                     .launch(&self.stream)?;
                 let _ = self.stream.is_idle();
                 self.stream.sync()?;
@@ -1800,7 +1832,11 @@ impl Gb300ModelRunner {
                     }
                     Ok(())
                 })?;
-                self.dspark.as_mut().expect("dspark loaded").verify_prob_graph_b6 = Some(g);
+                self.dspark
+                    .as_mut()
+                    .expect("dspark loaded")
+                    .verify_prob_graphs
+                    .insert(b, g);
             }
             return Ok(());
         }

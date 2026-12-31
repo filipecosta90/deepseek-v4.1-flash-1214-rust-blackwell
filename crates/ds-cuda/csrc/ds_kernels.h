@@ -21,6 +21,13 @@ int ds_cuda_host_unregister(void* ptr);
 int ds_cuda_memcpy_h2d(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes, ds_stream_t stream);
+int ds_cuda_memcpy_peer(
+    void* dst,
+    int dst_dev,
+    const void* src,
+    int src_dev,
+    size_t bytes,
+    ds_stream_t stream);
 int ds_cuda_memcpy_default(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memset_async(void* dst, int val, size_t bytes, ds_stream_t stream);
 int ds_zero_u16_strided(
@@ -319,6 +326,22 @@ int ds_kv_norm_rope_scatter_strided_mxfp8(
     float eps,
     ds_stream_t stream);
 
+int ds_kv_norm_rope_scatter_multi_layer_mxfp8(
+    const uint16_t* src_kv,
+    const uint16_t* kv_norm_w_all,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    uint8_t* window_kv_base,
+    size_t layer_stride_bytes,
+    int n_mtp_layers,
+    int window_size,
+    int n_tokens,
+    int head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
 int ds_prefill_window_kv_prepare_mxfp8(
     const uint8_t* src_ring_slot,
     uint8_t* dst_prefill_ring,
@@ -412,6 +435,73 @@ int ds_indexer_append_k_and_rope_latent_fp4_paged(
     int index_head_dim,
     int rope_dim,
     float eps,
+    ds_stream_t stream);
+
+// Wave 38B: CP4 sequence-parallel compact linear KV pack/scatter & dangling-even sync.
+int ds_kv_norm_rope_linear_mxfp8(
+    const uint16_t* kv_src,
+    int src_stride,
+    const uint16_t* kv_norm_w,
+    const float* rope_cos_sin,
+    const int32_t* pos_ids,
+    uint8_t* dst_linear,
+    int n_tokens,
+    int head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
+int ds_prefill_win_kv_scatter_linear_to_ring(
+    const uint8_t* src_linear,
+    uint8_t* dst_ring,
+    int start_pos,
+    int n_tokens,
+    int ring_cap,
+    ds_stream_t stream);
+
+int ds_indexer_append_k_and_rope_latent_fp4_pack_linear(
+    const float* idx_k_raw_f32,
+    const uint16_t* idx_k_norm_w,
+    const uint16_t* comp_latent,
+    const float* rope_cos_sin,
+    const int32_t* pos_ids,
+    uint8_t* dst_packed,
+    int base_comp_slot,
+    int n_tokens,
+    int ratio,
+    int head_dim,
+    int index_head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
+int ds_paged_kv_scatter_packed_fp4(
+    const uint8_t* src_packed,
+    uint8_t* index_k_pool,
+    uint8_t* compress_kv_pool,
+    const int32_t* page_table,
+    int max_pages,
+    int slot,
+    int base_comp_slot,
+    int n_comp,
+    ds_stream_t stream);
+
+int ds_comp_state_pack_dangling_pair(
+    const float* comp_kv_state,
+    const float* comp_sc_state,
+    uint8_t* dst_4k,
+    int slot,
+    int pair_ring,
+    int head_dim,
+    ds_stream_t stream);
+
+int ds_comp_state_scatter_dangling_pair(
+    const uint8_t* src_4k,
+    float* comp_kv_state,
+    float* comp_sc_state,
+    int slot,
+    int pair_ring,
+    int head_dim,
     ds_stream_t stream);
 
 // Wave 25: RoPE-Decoupled CacheSlide in-place / copy+shift FP4 & MXFP8 kernels.
@@ -1309,6 +1399,79 @@ int ds_moe_prefill_mxfp4_forward(
 
 // Packed MXFP8 + route All-Gather helpers for DP=N high-concurrency MoE (1.92x less PCIe!).
 void ds_moe_set_ep_max_local_experts(int max_local_experts);
+int ds_moe_prefill_nvfp4_act_mode(void);
+int ds_moe_pack_bf16_to_nvfp4_routes(
+    const uint16_t* a_bf16,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint8_t* packed_dst,
+    int m,
+    int hidden_dim,
+    int topk,
+    ds_stream_t stream);
+int ds_moe_unpack_nvfp4_routes(
+    const uint8_t* packed_src,
+    int32_t* moe_indices_dst,
+    float* moe_weights_dst,
+    int m,
+    int hidden_dim,
+    int topk,
+    ds_stream_t stream);
+int ds_moe_prefill_mxfp4_w13_prequant_mode(
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    int nvf4_mode,
+    int prequant_nvfp4,
+    ds_stream_t stream);
+int ds_moe_w2_tiled_signals_per_tile_mode(
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    int n_slices,
+    int nvf4_mode);
+int ds_moe_prefill_mxfp4_w2_tiled_signal_prequant_mode(
+    const DsMxfp4ExpertPtrs* experts,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    uint32_t* w2_ctrl,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    int n_slices,
+    int nvf4_mode,
+    ds_stream_t stream);
+int ds_moe_prefill_mxfp4_forward_mode(
+    const uint16_t* a_bf16,
+    const DsMxfp4ExpertPtrs* experts,
+    const uint64_t* hbm_mask,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* a_f16_ws,
+    uint16_t* w13_bf16_ws,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int32_t* group_ws,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    int nvf4_mode,
+    ds_stream_t stream);
 int ds_moe_pack_bf16_to_mxfp8_routes(
     const uint16_t* a_bf16,
     const int32_t* moe_indices,
@@ -1367,6 +1530,29 @@ int ds_moe_prefill_mxfp4_w2_colslice_prequant(
     int inter_dim,
     int col_block_off,
     int col_block_cnt,
+    ds_stream_t stream);
+
+const int32_t* ds_moe_get_group_ws_ptr(void);
+
+int ds_moe_w2_tiled_signals_per_tile(
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    int n_slices);
+
+int ds_moe_prefill_mxfp4_w2_tiled_signal_prequant(
+    const DsMxfp4ExpertPtrs* experts,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    uint32_t* w2_ctrl,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    int n_slices,
     ds_stream_t stream);
 
 // Split HBM / Cold-UVA prefill MoE Stage 1 (M <= 8192):
@@ -1581,6 +1767,26 @@ int ds_cublaslt_init(void);
 void ds_cublaslt_set_allow_autotune(int allow);
 size_t ds_fp8_swizzled_scale_bytes(int n, int k);
 size_t ds_fp4_ue4m3_swizzled_scale_bytes(int n, int k);
+int ds_extract_fp8_kslice_and_swizzle(
+    const void* w_src,
+    const void* s_src,
+    void* w_dst,
+    void* s_sw_dst,
+    int n,
+    int k_full,
+    int k_start,
+    int k_len,
+    ds_stream_t stream);
+int ds_extract_fp8_w13_slice_and_swizzle(
+    const void* w13_src,
+    const void* s13_src,
+    void* w_dst,
+    void* s_sw_dst,
+    int inter_full,
+    int k,
+    int inter_start,
+    int inter_len,
+    ds_stream_t stream);
 int ds_swizzle_fp8_blk32_scales(
     const uint8_t* src_blk32,
     uint8_t* dst_swizzled,
@@ -1630,6 +1836,18 @@ int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
     float eps,
     ds_stream_t stream);
 int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16(
+    const uint16_t* a_bf16,
+    const uint16_t* norm_w,
+    const uint8_t* b_fp8,
+    const uint8_t* b_scale_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    float eps,
+    ds_stream_t stream);
+
+int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_aux(
     const uint16_t* a_bf16,
     const uint16_t* norm_w,
     const uint8_t* b_fp8,
@@ -1848,6 +2066,17 @@ int ds_dspark_reject_sample_f32(
     int vocab,
     ds_stream_t stream);
 
+int ds_dspark_reject_sample_reuse_k_f32(
+    const float* target_logits,  // [k_drafts + 1, vocab]
+    const float* draft_logits,   // [k_drafts, vocab]
+    const uint32_t* draft_ids,   // [k_drafts]
+    const float* params,         // [10]: temp, top_p, u_acc[0..7], u_tail
+    uint32_t* out_tokens,        // [k_drafts + 1]
+    uint32_t* out_count,         // [1] in 1..=(k_drafts + 1)
+    int k_drafts,
+    int vocab,
+    ds_stream_t stream);
+
 int ds_dspark_reject_sample_b6_reuse_f32(
     const float* target_logits,  // [6, vocab]
     const float* draft_logits,   // [5, vocab]
@@ -2009,6 +2238,27 @@ int ds_p2p_allreduce_add_f32_to_bf16(
     uint16_t* dst_bf16,
     int n_elems,
     ds_stream_t stream);
+uint32_t* ds_p2p_get_w2_ctrl_ptr(int rank);
+int ds_p2p_allreduce_hc_post_norm_5120_bf16(
+    int rank,
+    const uint16_t* src_bf16,
+    const float* src_f32,
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    int topk,
+    int n_loaded_experts,
+    int src_mode,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
+    const float* next_pre_mix,
+    const uint16_t* norm_weight,
+    uint16_t* out_norm,
+    int n_tokens,
+    int out_extra,
+    float eps,
+    ds_stream_t stream);
 int ds_p2p_allreduce_f32_inplace(
     int rank,
     float* buf_f32,
@@ -2107,6 +2357,75 @@ int ds_p2p_sharded_markov_sample_gumbel_f32(
     int full_vocab,
     int m_rank,
     int markov_sharded,
+    ds_stream_t stream);
+int ds_p2p_sharded_sample_top_p_f32(
+    int rank,
+    const float* local_logits,
+    const float* inv_temps,
+    const float* top_ps,
+    const uint64_t* rng_seeds,
+    uint32_t* out_ids,
+    int m,
+    int vocab_off,
+    int local_vocab,
+    ds_stream_t stream);
+int ds_p2p_sharded_markov_sample_top_p_f32(
+    int rank,
+    float* local_logits,
+    const uint16_t* m_embed,
+    const uint16_t* m_head,
+    const uint32_t* prev_toks,
+    const float* temperatures,
+    const float* top_ps,
+    const uint64_t* rng_seeds,
+    uint32_t* out_toks,
+    float* out_q_probs,
+    float* out_q_meta_3f,
+    int q_meta_stride,
+    int n_streams,
+    int row_stride,
+    int tok_stride,
+    int vocab_off,
+    int local_vocab,
+    int full_vocab,
+    int m_rank,
+    int markov_sharded,
+    ds_stream_t stream);
+int ds_p2p_sharded_reject_verify_chained_top_p_f32(
+    int rank,
+    const float* target_local_logits,
+    const float* draft_local_logits,
+    const uint32_t* draft_ids,
+    const float* draft_q_probs,
+    const uint32_t* dspark_k_limits,
+    const float* temperatures,
+    const float* top_ps,
+    const float* draft_q_meta_3f,
+    const uint64_t* rng_seeds,
+    uint32_t* out_tokens,
+    uint32_t* out_counts,
+    int n_streams,
+    int k_steps,
+    int draft_k_stride,
+    int vocab_off,
+    int local_vocab,
+    ds_stream_t stream);
+int ds_p2p_sharded_reject_verify_top_p_f32(
+    int rank,
+    const float* target_local_logits,
+    const float* draft_local_logits,
+    const uint32_t* draft_ids,
+    const float* draft_q_probs,
+    const float* temperatures,
+    const float* top_ps,
+    const float* draft_q_meta_3f,
+    const uint64_t* rng_seeds,
+    uint32_t* out_tokens,
+    uint32_t* out_counts,
+    int n_streams,
+    int k_steps,
+    int vocab_off,
+    int local_vocab,
     ds_stream_t stream);
 int ds_p2p_sharded_reject_verify_f32(
     int rank,
@@ -2248,6 +2567,19 @@ int ds_p2p_reducescatter_var_bf16_zero_f32(
     uint16_t* local_dst,
     const int32_t* rank_counts,
     int hidden_dim,
+    int zero_src_f32,
+    ds_stream_t stream);
+
+int ds_p2p_reducescatter_var_ring_tiled_add_f32_to_bf16(
+    int rank,
+    uint16_t* work_bf16,
+    float* src_f32,
+    uint16_t* local_dst,
+    const int32_t* rank_token_counts,
+    const int32_t* group_ws,
+    int hidden_dim,
+    int n_slices,
+    int signals_per_tile,
     int zero_src_f32,
     ds_stream_t stream);
 
