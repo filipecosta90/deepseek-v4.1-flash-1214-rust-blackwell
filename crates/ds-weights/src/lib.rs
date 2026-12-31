@@ -35,6 +35,7 @@ unsafe extern "C" {
 const MADV_RANDOM: i32 = 1;
 const MADV_DONTNEED: i32 = 4;
 const SC_PAGESIZE: i32 = 30;
+const POSIX_FADV_RANDOM: i32 = 1;
 const POSIX_FADV_WILLNEED: i32 = 3;
 const POSIX_FADV_DONTNEED: i32 = 4;
 /// Only evict non-Engram shard page cache when Grace `MemAvailable` falls below 64 GiB.
@@ -119,14 +120,16 @@ const ENGRAM_WARM_READ_BUF_BYTES: usize = 8 * 1024 * 1024;
 fn warm_engram_chunk_slice(paths: &[(PathBuf, u64)], chunks: &[(usize, u64, u64)]) -> u64 {
     let mut buf = vec![0u8; ENGRAM_WARM_READ_BUF_BYTES];
     let mut local_read = 0u64;
-    let mut open_fds: Vec<Option<File>> = (0..paths.len()).map(|_| None).collect();
     for &(file_idx, chunk_start, chunk_len) in chunks {
-        if open_fds[file_idx].is_none() {
-            open_fds[file_idx] = File::open(&paths[file_idx].0).ok();
-        }
-        let Some(ref file) = open_fds[file_idx] else {
+        // Open and close a fresh fd per 1 GiB chunk with `POSIX_FADV_RANDOM` so Linux 7.0
+        // MGLRU does not treat a 24 GiB single-fd sequential stream as drop-behind cache.
+        let Ok(file) = File::open(&paths[file_idx].0) else {
             continue;
         };
+        // SAFETY: `file` is a live open file descriptor; `POSIX_FADV_RANDOM` is an advisory hint.
+        unsafe {
+            posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM);
+        }
         let mut pos = chunk_start;
         let chunk_end = chunk_start.saturating_add(chunk_len);
         while pos < chunk_end {
@@ -297,15 +300,76 @@ pub fn warm_engram_shards_into_ram(paths: &[(PathBuf, u64)]) -> (u64, f64) {
 
     run_pass(&chunks);
     // Verify via `mincore` and re-warm any chunks evicted during concurrent boot activity.
-    for _ in 0..2 {
+    // Pause briefly between missing-only top-up passes so Linux MGLRU settles before filling gaps.
+    for _ in 0..4 {
         let missing = find_missing_engram_chunks(&resolved, &chunks);
         if missing.is_empty() {
             break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
         run_pass(&missing);
     }
 
     (total_read.load(Ordering::Relaxed), t0.elapsed().as_secs_f64())
+}
+
+/// Measure the percentage (`0.0..=100.0`) of Engram shard pages currently resident in host RAM
+/// via Linux `mincore`.
+#[cfg(target_os = "linux")]
+pub fn engram_residency_pct(paths: &[(PathBuf, u64)]) -> f64 {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` returns the positive OS page size.
+    let ps_raw = unsafe { sysconf(SC_PAGESIZE) };
+    let Ok(page_size) = usize::try_from(ps_raw) else {
+        return 0.0;
+    };
+    if page_size == 0 {
+        return 0.0;
+    }
+    let mut resident = 0u64;
+    let mut total = 0u64;
+    let mut vec_buf: Vec<u8> = Vec::new();
+    for (path, _) in paths {
+        let Ok(file) = File::open(path) else {
+            continue;
+        };
+        // SAFETY: read-only mapping of immutable safetensors shard file.
+        let Ok(mm) = (unsafe { Mmap::map(&file) }) else {
+            continue;
+        };
+        let mut off = 0usize;
+        let step = usize::try_from(ENGRAM_WARM_CHUNK_BYTES).unwrap_or(1024 * 1024 * 1024);
+        while off < mm.len() {
+            let clamped_len = (mm.len() - off).min(step);
+            let n_pages = clamped_len.div_ceil(page_size);
+            vec_buf.resize(n_pages, 0);
+            // SAFETY: `[mm.as_ptr() + off, +clamped_len)` is page-aligned within `mm`.
+            let rc = unsafe {
+                mincore(
+                    mm.as_ptr().add(off).cast::<std::ffi::c_void>().cast_mut(),
+                    clamped_len,
+                    vec_buf.as_mut_ptr(),
+                )
+            };
+            if rc == 0 {
+                let res = vec_buf.iter().filter(|&&b| (b & 1) != 0).count();
+                resident = resident.saturating_add(u64::try_from(res).unwrap_or(0));
+                total = total.saturating_add(u64::try_from(n_pages).unwrap_or(0));
+            }
+            off = off.saturating_add(clamped_len);
+        }
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "residency percentage display only")]
+    let pct = 100.0 * (resident as f64) / (total as f64);
+    pct
+}
+
+/// No-op on non-Linux targets; returns `0.0`.
+#[cfg(not(target_os = "linux"))]
+pub fn engram_residency_pct(_paths: &[(PathBuf, u64)]) -> f64 {
+    0.0
 }
 
 /// No-op on non-Linux targets; returns `(0, 0.0)`.
@@ -944,7 +1008,7 @@ mod tests {
         if !dir.join("model.safetensors.index.json").exists() {
             return;
         }
-        let store = SafetensorsStore::open(&dir, hw::DEFAULT_HOT_EXPERTS_PER_LAYER)
+        let store = SafetensorsStore::open(&dir, 330)
             .expect("open real safetensors store");
         let summary = store.residency_summary();
         assert!(summary.total_tensors > 90_000);

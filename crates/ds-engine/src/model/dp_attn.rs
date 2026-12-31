@@ -1290,7 +1290,12 @@ impl Gb300ModelRunner {
                     // Pre-warm Tensor-Core DSpark Markov head GEMM (`beta=1.0`, `ldc = block * head_local_vocab`)
                     // on idle GPU before any P2P Ring collective to prevent cuBLASLt AB-BA deadlocks.
                     if self.head_weight.is_some() {
-                        for &blk in &[ds41::DSPARK_BLOCK_SIZE, crate::dspark_control::DSPARK_MAX_K] {
+                        for &blk in &[
+                            ds41::DSPARK_BLOCK_SIZE,
+                            7,
+                            9,
+                            crate::dspark_control::DSPARK_MAX_K,
+                        ] {
                             if !b_global.is_multiple_of(blk) {
                                 continue;
                             }
@@ -6542,17 +6547,22 @@ impl Gb300ModelRunner {
                                         dsp.d_batch_draft_ids
                                             .as_ptr()
                                             .add(row.stream_idx * k_prob_draft),
-                                        dsp.d_reject_params.as_ptr().add(row.stream_idx * 10),
+                                        dsp.d_reject_params.as_ptr().add(
+                                            row.stream_idx * super::DSPARK_REJECT_PARAMS_STRIDE,
+                                        ),
                                         dsp.d_reject_tokens
                                             .as_ptr()
                                             .cast_mut()
-                                            .add(row.stream_idx * 8),
+                                            .add(row.stream_idx * (k_prob_draft + 1)),
                                         dsp.d_reject_count
                                             .as_ptr()
                                             .cast_mut()
                                             .add(row.stream_idx),
                                         count_i32(row.k_steps),
-                                        count_i32(16 + row.stream_idx * k_prob_draft),
+                                        count_i32(
+                                            super::DSPARK_BATCH_META_BASE
+                                                + row.stream_idx * k_prob_draft,
+                                        ),
                                         count_i32(vocab),
                                         self.stream.raw(),
                                     )

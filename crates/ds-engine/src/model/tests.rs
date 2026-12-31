@@ -1397,17 +1397,26 @@
 
     #[test]
     fn parse_expert_tp_edge_cases() {
-        for raw in [None, Some(""), Some("  "), Some("0"), Some("false"), Some("FALSE"), Some("off"), Some("no"), Some(" No ")] {
+        for raw in [None, Some(""), Some("  "), Some("auto"), Some(" AUTO ")] {
+            assert_eq!(parse_expert_tp(raw, 4), 2, "default {raw:?} at ep_size=4 must select TP=2");
+            assert_eq!(parse_expert_tp(raw, 8), 2, "default {raw:?} at ep_size=8 must select TP=2");
+            assert_eq!(parse_expert_tp(raw, 1), 1, "default {raw:?} at ep_size=1 must select 1");
+            assert_eq!(parse_expert_tp(raw, 2), 1, "default {raw:?} at ep_size=2 must select 1");
+            assert_eq!(parse_expert_tp(raw, 3), 1, "default {raw:?} at ep_size=3 must select 1");
+            assert_eq!(parse_expert_tp(raw, 7), 1, "default {raw:?} at ep_size=7 must select 1");
+        }
+
+        for raw in [Some("0"), Some("1"), Some("false"), Some("FALSE"), Some("off"), Some("no"), Some(" No ")] {
             for ep_size in [1usize, 2, 4, 8] {
                 assert_eq!(
                     parse_expert_tp(raw, ep_size),
                     1,
-                    "disabled/unset SAGE_EXPERT_TP={raw:?} with ep_size={ep_size} must return 1"
+                    "disabled/EP=N SAGE_EXPERT_TP={raw:?} with ep_size={ep_size} must return 1"
                 );
             }
         }
 
-        for raw in [Some("1"), Some("true"), Some("TRUE"), Some("on"), Some(" On ")] {
+        for raw in [Some("true"), Some("TRUE"), Some("on"), Some(" On ")] {
             assert_eq!(parse_expert_tp(raw, 4), 4, "auto {raw:?} at ep_size=4 must select TP=4");
             assert_eq!(parse_expert_tp(raw, 8), 4, "auto {raw:?} at ep_size=8 must select TP=4");
             assert_eq!(parse_expert_tp(raw, 2), 2, "auto {raw:?} at ep_size=2 must select TP=2");

@@ -994,7 +994,7 @@ impl Gb300ModelRunner {
                                 clippy::multiple_unsafe_ops_per_block,
                                 reason = "offset arithmetic and launcher are one stream-ordered step"
                             )]
-                            // SAFETY: live HBM/UVA slabs owned by `self` and sized for `B <= 8, k <= 7`.
+                            // SAFETY: live HBM/UVA slabs owned by `self` and sized for `B <= 8, k <= DSPARK_MAX_K`.
                             unsafe {
                                 ffi::ds_dspark_reject_sample_k_reuse_f32(
                                     self.scratch.logits.as_ptr().add(row.row_off * vocab),
@@ -1004,17 +1004,22 @@ impl Gb300ModelRunner {
                                     dsp.d_batch_draft_ids
                                         .as_ptr()
                                         .add(row.stream_idx * k_prob_draft),
-                                    dsp.d_reject_params.as_ptr().add(row.stream_idx * 10),
+                                    dsp.d_reject_params
+                                        .as_ptr()
+                                        .add(row.stream_idx * super::DSPARK_REJECT_PARAMS_STRIDE),
                                     dsp.d_reject_tokens
                                         .as_ptr()
                                         .cast_mut()
-                                        .add(row.stream_idx * 8),
+                                        .add(row.stream_idx * (k_prob_draft + 1)),
                                     dsp.d_reject_count
                                         .as_ptr()
                                         .cast_mut()
                                         .add(row.stream_idx),
                                     count_i32(row.k_steps),
-                                    count_i32(16 + row.stream_idx * k_prob_draft),
+                                    count_i32(
+                                        super::DSPARK_BATCH_META_BASE
+                                            + row.stream_idx * k_prob_draft,
+                                    ),
                                     count_i32(vocab),
                                     s,
                                 )
@@ -1122,7 +1127,7 @@ impl Gb300ModelRunner {
                                 clippy::multiple_unsafe_ops_per_block,
                                 reason = "offset arithmetic and launcher are one stream-ordered step"
                             )]
-                            // SAFETY: live HBM/UVA slabs owned by `self` and sized for `B <= 8, k <= 7`.
+                            // SAFETY: live HBM/UVA slabs owned by `self` and sized for `B <= 8, k <= DSPARK_MAX_K`.
                             unsafe {
                                 ffi::ds_dspark_reject_sample_k_reuse_f32(
                                     self.scratch.logits.as_ptr().add(row.row_off * vocab),
@@ -1132,17 +1137,22 @@ impl Gb300ModelRunner {
                                     dsp.d_batch_draft_ids
                                         .as_ptr()
                                         .add(row.stream_idx * k_prob_draft),
-                                    dsp.d_reject_params.as_ptr().add(row.stream_idx * 10),
+                                    dsp.d_reject_params
+                                        .as_ptr()
+                                        .add(row.stream_idx * super::DSPARK_REJECT_PARAMS_STRIDE),
                                     dsp.d_reject_tokens
                                         .as_ptr()
                                         .cast_mut()
-                                        .add(row.stream_idx * 8),
+                                        .add(row.stream_idx * (k_prob_draft + 1)),
                                     dsp.d_reject_count
                                         .as_ptr()
                                         .cast_mut()
                                         .add(row.stream_idx),
                                     count_i32(row.k_steps),
-                                    count_i32(16 + row.stream_idx * k_prob_draft),
+                                    count_i32(
+                                        super::DSPARK_BATCH_META_BASE
+                                            + row.stream_idx * k_prob_draft,
+                                    ),
                                     count_i32(vocab),
                                     s,
                                 )
@@ -1234,7 +1244,7 @@ impl Gb300ModelRunner {
                 for i in 0..k_steps {
                     p[2 + i] = next_uniform_f32(rng_state);
                 }
-                p[9] = next_uniform_f32(rng_state);
+                p[2 + k_steps] = next_uniform_f32(rng_state);
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             let mut dummy_rngs = [0u64; MAX_VERIFY_B];
@@ -1297,7 +1307,7 @@ impl Gb300ModelRunner {
             for i in 0..k_steps {
                 p[2 + i] = next_uniform_f32(rng_state);
             }
-            p[9] = next_uniform_f32(rng_state);
+            p[2 + k_steps] = next_uniform_f32(rng_state);
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.

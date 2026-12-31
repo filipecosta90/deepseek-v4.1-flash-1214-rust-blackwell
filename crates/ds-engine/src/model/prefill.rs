@@ -7173,13 +7173,13 @@ impl Gb300ModelRunner {
                 for (s_idx, it) in items.iter_mut().enumerate() {
                     let k_s = verify_lens[s_idx] - 1;
                     if it.temperature > 1e-4 && k_s >= 1 {
-                        let base = s_idx * 10;
+                        let base = s_idx * super::DSPARK_REJECT_PARAMS_STRIDE;
                         p[base] = it.temperature;
                         p[base + 1] = it.top_p;
-                        for i in 0..MAX_K {
+                        for i in 0..k_s {
                             p[base + 2 + i] = next_uniform_f32(&mut it.rng_state);
                         }
-                        p[base + 9] = next_uniform_f32(&mut it.rng_state);
+                        p[base + 2 + k_s] = next_uniform_f32(&mut it.rng_state);
                         batch_reject_rows.push(super::decode::BatchRejectRow {
                             stream_idx: s_idx,
                             row_off: row_offsets[s_idx],
@@ -7332,11 +7332,7 @@ impl Gb300ModelRunner {
                 );
             }
             if draft_us > 0 && chosen_k > 0 {
-                let draft_block = if chosen_k > ds41::DSPARK_BLOCK_SIZE {
-                    MAX_K
-                } else {
-                    ds41::DSPARK_BLOCK_SIZE
-                };
+                let draft_block = super::dspark::dspark_block_for_k(chosen_k);
                 self.dspark_controller.observe_dp_draft_bucket(
                     max_rank_cnt.saturating_mul(draft_block),
                     crate::nums::wide_f64(draft_us),

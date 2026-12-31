@@ -1147,18 +1147,36 @@ impl ExpertLayout {
 }
 
 /// Parses `SAGE_EXPERT_TP` against `ep_size`, returning the routed-expert TP factor in `{1, 2, 4}`.
+///
+/// Default (`None` / `""` / `"auto"`): selects `TP=2 × EP=(N/2)` (`local_inter=1152`, 0 half-tile
+/// padding waste) on `ep_size >= 4 && ep_size % 2 == 0` (proven fastest across `C=1`, `kvpark30k`,
+/// and `C=4096` on 4× RTX PRO 6000 Max-Q), and `1` (`EP=N`) on `< 4` or odd GPU counts.
+/// Explicit overrides: `"0"`/`"1"`/`"off"`/`"false"` -> `1` (`EP=N`), `"2"` -> `2`, `"4"` -> `4`,
+/// `"true"`/`"on"` -> max legal TP (`4` if divisible by 4, else `2` if even, else `1`).
 pub(super) fn parse_expert_tp(raw: Option<&str>, ep_size: usize) -> usize {
     let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
-        return 1;
+        return if ep_size >= 4 && ep_size.is_multiple_of(2) {
+            2
+        } else {
+            1
+        };
     };
+    if s.eq_ignore_ascii_case("auto") {
+        return if ep_size >= 4 && ep_size.is_multiple_of(2) {
+            2
+        } else {
+            1
+        };
+    }
     if s == "0"
+        || s == "1"
         || s.eq_ignore_ascii_case("false")
         || s.eq_ignore_ascii_case("off")
         || s.eq_ignore_ascii_case("no")
     {
         return 1;
     }
-    if s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") {
+    if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") {
         return if ep_size >= 4 && ep_size.is_multiple_of(4) {
             4
         } else if ep_size >= 2 && ep_size.is_multiple_of(2) {
@@ -3076,15 +3094,21 @@ pub(crate) fn schedule_dspark_varlen_by_confidence<const K: usize>(
 
 /// Maximum concurrent streams drafted together in one batched `DSpark` decode step (`DP=N`).
 pub const DSPARK_MAX_BATCH_STREAMS: usize = 1024;
-/// Maximum parallel draft tokens across `DSPARK_MAX_BATCH_STREAMS` (`1024 * 7 = 7168`).
+/// Maximum parallel draft tokens across `DSPARK_MAX_BATCH_STREAMS` (`1024 * 11 = 11264`).
 pub const DSPARK_MAX_BATCH_TOKENS: usize =
     DSPARK_MAX_BATCH_STREAMS * crate::dspark_control::DSPARK_MAX_K;
-/// Maximum concurrent streams for legacy full-vocab stochastic (`temp > 0`) `draft_logits_batch` staging (`8 * 7 = 56`).
+/// Maximum concurrent streams for legacy full-vocab stochastic (`temp > 0`) `draft_logits_batch` staging (`8 * 11 = 88`).
 pub const DSPARK_MAX_PROB_BATCH_STREAMS: usize = 8;
 /// Maximum concurrent streams for zero-gather DP-Attention sharded stochastic batched `DSpark` (`256 * 7 = 1792`).
 pub const DSPARK_MAX_DP_PROB_BATCH_STREAMS: usize = 256;
 /// Maximum per-rank local draft tokens in `DsparkBatchScratch` under `DP=N` (`64 * 7 = 448` -> ~102 MiB).
-pub const DSPARK_MAX_LOCAL_BATCH_TOKENS: usize = 64 * crate::dspark_control::DSPARK_MAX_K;
+/// `C = 1` single-stream `K <= 11` uses at most `11 <= 448` tokens, while `C >= 2` batched DP stays `<= 7`.
+pub const DSPARK_MAX_LOCAL_BATCH_TOKENS: usize = 64 * crate::dspark_control::DSPARK_MAX_DP_BATCH_K;
+/// Per-stream float stride in `d_reject_params`: `[temp, top_p, u_acc[0..DSPARK_MAX_K], u_tail]`.
+pub const DSPARK_REJECT_PARAMS_STRIDE: usize = crate::dspark_control::DSPARK_MAX_K + 3;
+/// Base slot in `g_mb_ws->meta` for stashed batched draft `DsDistMeta` (disjoint from `[0..12)` target
+/// verify rows and `[12..24)` single-stream draft rows; `24 + 8 * 11 = 112 <= MB_MAX_ROWS = 128`).
+pub const DSPARK_BATCH_META_BASE: usize = 24;
 
 /// Env toggle for Wave 34.5 zero-gather DP-Attention sharded stochastic batched `DSpark`-5 (`SAGE_DP_PROB_DSPARK`, default ON).
 #[inline]
@@ -5195,7 +5219,9 @@ impl DsparkState {
             d_prob_temp: UvaPinnedBuf::alloc(1)?,
             d_prob_top_p: UvaPinnedBuf::alloc(1)?,
             d_prob_rng_u: UvaPinnedBuf::alloc(max_k)?,
-            d_reject_params: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS * 10)?,
+            d_reject_params: UvaPinnedBuf::alloc(
+                DSPARK_MAX_BATCH_STREAMS * DSPARK_REJECT_PARAMS_STRIDE,
+            )?,
             d_reject_tokens: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS * (max_k + 1))?,
             d_reject_count: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS)?,
             dp_prob_max_streams: 0,
@@ -6334,14 +6360,14 @@ impl Gb300ModelRunner {
                                         continue;
                                     }
                                     let cluster_needed = streams
-                                        * crate::dspark_control::DSPARK_MAX_K
+                                        * crate::dspark_control::DSPARK_MAX_DP_BATCH_K
                                         * max_local_vocab
                                         * std::mem::size_of::<f32>();
                                     if remaining_cluster_free
                                         >= cluster_needed.saturating_add(reserve_b)
                                     {
                                         let elems = streams
-                                            * crate::dspark_control::DSPARK_MAX_K
+                                            * crate::dspark_control::DSPARK_MAX_DP_BATCH_K
                                             * head_local_vocab;
                                         dsp.dp_prob_draft_local_logits =
                                             Some(DeviceBuf::<f32>::alloc(elems)?);
@@ -6613,6 +6639,7 @@ impl Gb300ModelRunner {
                 ds_weights::EngramRamWarmMode::Sync => {
                     let (warmed_bytes, elapsed_s) =
                         ds_weights::warm_engram_shards_into_ram(&engram_paths);
+                    let residency_pct = ds_weights::engram_residency_pct(&engram_paths);
                     let warmed_gib = wide_f64(warmed_bytes) / (1024.0 * 1024.0 * 1024.0);
                     let bw_gbs = if elapsed_s > 0.0 {
                         (wide_f64(warmed_bytes) / 1e9) / elapsed_s
@@ -6626,6 +6653,7 @@ impl Gb300ModelRunner {
                         warmed_gib = format_args!("{warmed_gib:.2}"),
                         elapsed_s = format_args!("{elapsed_s:.2}"),
                         bw_gbs = format_args!("{bw_gbs:.2}"),
+                        residency_pct = format_args!("{residency_pct:.1}"),
                         mode = "sync",
                         "Evicted dead non-Engram shards & warmed DDR5-resident Engram tables"
                     );
@@ -6643,8 +6671,14 @@ impl Gb300ModelRunner {
                         let _ = std::thread::Builder::new()
                             .name("engram-ddr5-warmer".to_string())
                             .spawn(move || {
+                                // Wave 42: Let `warmup_real_b1()` and OS page-cache reclamation after
+                                // `evict_non_engram_page_cache()` fully settle before warming DDR5 Engram
+                                // shards so residency reaches 100.0% cleanly on boot.
+                                std::thread::sleep(std::time::Duration::from_secs(5));
                                 let (warmed_bytes, elapsed_s) =
                                     ds_weights::warm_engram_shards_into_ram(&engram_paths);
+                                let residency_pct =
+                                    ds_weights::engram_residency_pct(&engram_paths);
                                 let warmed_gib =
                                     wide_f64(warmed_bytes) / (1024.0 * 1024.0 * 1024.0);
                                 let bw_gbs = if elapsed_s > 0.0 {
@@ -6656,6 +6690,7 @@ impl Gb300ModelRunner {
                                     warmed_gib = format_args!("{warmed_gib:.2}"),
                                     elapsed_s = format_args!("{elapsed_s:.2}"),
                                     bw_gbs = format_args!("{bw_gbs:.2}"),
+                                    residency_pct = format_args!("{residency_pct:.1}"),
                                     "Background DDR5-resident Engram warming finished"
                                 );
                             });

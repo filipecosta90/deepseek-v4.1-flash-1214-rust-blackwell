@@ -15,28 +15,37 @@
 
 use crate::nums::{size_f64, wide_f64};
 
-/// Maximum `DSpark` speculative draft depth (`0..7`, Wave 36C adaptive `K=7 -> K=0`).
-pub const DSPARK_MAX_K: usize = 7;
+/// Maximum `DSpark` speculative draft depth (`0..11`, Wave 42 opt-in `K=11 -> K=0` for `C=1`).
+pub const DSPARK_MAX_K: usize = 11;
+
+/// Default `SAGE_DSPARK_MAX_K` ceiling (`7`, so `B = K + 1 = 8` stays inside a single SM120
+/// Swap-AB `N = 8` MoE tile without doubling expert weight reads; set `SAGE_DSPARK_MAX_K=11`
+/// to opt into `K = 9/11`).
+pub const DSPARK_DEFAULT_MAX_K: usize = 7;
+
+/// Maximum batched DP-Attention (`C >= 2`) `DSpark` speculative draft depth (`0..7`), keeping
+/// multi-stream `dp_prob_draft_local_logits` (`256 * 7`) and `DsparkBatchScratch` (`64 * 7`) lean.
+pub const DSPARK_MAX_DP_BATCH_K: usize = 7;
 
 /// Maximum chained `DSpark + SA-16` verify draft tokens (`DSpark-5 + SA-10 = 15`, `vlen <= 16`).
 pub const MAX_CHAINED_VERIFY_K: usize = 15;
 
-/// Base Copy-Draft ladder width (`5 -> 15 -> 31`) preserved independently of `DSPARK_MAX_K = 7`.
+/// Base Copy-Draft ladder width (`5 -> 15 -> 31`) preserved independently of `DSPARK_MAX_K = 11`.
 pub const COPY_LADDER_BASE_K: usize = 5;
 
 /// Maximum lossless Copy-Draft width (`k = 31`, verify batch `B = 32`).
 pub const COPY_DRAFT_MAX_K: usize = 31;
 
 /// Legal graphed `DSpark` widths for single-stream greedy decode (`0` = plain B=1 decode).
-pub const GREEDY_WIDTHS: [usize; 6] = [0, 1, 2, 3, 5, 7];
+pub const GREEDY_WIDTHS: [usize; 8] = [0, 1, 2, 3, 5, 7, 9, 11];
 
 /// Progressive lossless Copy-Draft / PLD width ladder for single-stream greedy decode
 /// (corresponding to graphed verify batch sizes `B in {2, 3, 4, 6, 8, 16, 32}`).
 pub const COPY_PLD_WIDTHS: [usize; 7] = [1, 2, 3, 5, 7, 15, 31];
 
 /// Legal graphed `DSpark` widths for single-stream stochastic decode (`0` = plain B=1,
-/// `1..=7` = fused `verify_prob_graphs[&(k + 1)]`).
-pub const STOCHASTIC_WIDTHS: [usize; 6] = [0, 1, 2, 3, 5, 7];
+/// `1..=11` = fused `verify_prob_graphs[&(k + 1)]` / zero-gather sharded verify).
+pub const STOCHASTIC_WIDTHS: [usize; 8] = [0, 1, 2, 3, 5, 7, 9, 11];
 
 /// Symmetric DP-Attention CUDA Graph per-rank local batch buckets (`1..=8` exact, coarse ladder
 /// `16..=2048`), shared with `dp_attn.rs` for padded-graph cost pricing (`local-inference-lab/vllm`
@@ -89,9 +98,11 @@ pub const fn dp_ctx_bucket(avg_pos: usize) -> usize {
     }
 }
 
-/// Reads the `SAGE_DSPARK_MAX_K` environment override once (default [`DSPARK_MAX_K`] = `7`).
+/// Reads the `SAGE_DSPARK_MAX_K` environment override once (default [`DSPARK_DEFAULT_MAX_K`] = `7`,
+/// max [`DSPARK_MAX_K`] = `11`).
 ///
-/// Setting `SAGE_DSPARK_MAX_K=5` restores the legacy `K=5` ceiling; `0` disables `DSpark`.
+/// Setting `SAGE_DSPARK_MAX_K=11` opts into extended `K = 9/11` `C = 1` speculation;
+/// `SAGE_DSPARK_MAX_K=5` restores the legacy `K=5` ceiling; `0` disables `DSpark`.
 #[must_use]
 pub fn dspark_max_k_env() -> usize {
     static MAX_K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -99,7 +110,7 @@ pub fn dspark_max_k_env() -> usize {
         std::env::var("SAGE_DSPARK_MAX_K")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(DSPARK_MAX_K, |v| v.min(DSPARK_MAX_K))
+            .map_or(DSPARK_DEFAULT_MAX_K, |v| v.min(DSPARK_MAX_K))
     })
 }
 
@@ -583,19 +594,19 @@ impl DepthCalibrator {
     }
 }
 
-/// Adaptive `DSpark` (`K=7 -> K=0`) width controller, padded-graph DP cost pricer, CPU PLD
+/// Adaptive `DSpark` (`K=11 -> K=0`) width controller, padded-graph DP cost pricer, CPU PLD
 /// competitor & online confidence calibrator.
 #[derive(Debug, Clone)]
 pub struct DsparkController {
-    /// Per-depth acceptance & confidence calibration for greedy decode (`depths 0..7`).
+    /// Per-depth acceptance & confidence calibration for greedy decode (`depths 0..11`).
     depths_greedy: [DepthCalibrator; DSPARK_MAX_K],
-    /// Per-depth acceptance & confidence calibration for stochastic decode (`depths 0..7`).
+    /// Per-depth acceptance & confidence calibration for stochastic decode (`depths 0..11`).
     depths_stoch: [DepthCalibrator; DSPARK_MAX_K],
-    /// Cost windows indexed by width `k in 0..=7` (`0` = plain B=1 decode, `1..=7` = `DSpark` total).
+    /// Cost windows indexed by width `k in 0..=11` (`0` = plain B=1 decode, `1..=11` = `DSpark` total).
     costs_us: [CostWindow; DSPARK_MAX_K + 1],
     /// CPU PLD per-n-gram conditional acceptance buckets (`[0]` = 3-gram, `[1]` = 4-gram).
     pld_buckets: [PldBucket; 2],
-    /// CPU PLD B=1 verify-only step costs (`draft_us = 0`), indexed by `k in 0..=7`.
+    /// CPU PLD B=1 verify-only step costs (`draft_us = 0`), indexed by `k in 0..=11`.
     pld_costs_us: [CostWindow; DSPARK_MAX_K + 1],
     /// Batched `DSpark` total step costs (`draft_us + verify_us`), indexed by `nb in 0..=256`.
     batch_dspark_costs_us: [CostWindow; MAX_TRACKED_BATCH + 1],
@@ -652,9 +663,10 @@ impl DsparkController {
         },
     };
 
-    /// Initial per-depth acceptance priors (`0..7`): optimistic for native `0..5`, conservative for
-    /// extrapolated depths `5..7` (`0.55, 0.45`) so `K=7` is probed and wins only when empirical
-    /// acceptance beats its extra draft + verify cost.
+    /// Initial per-depth acceptance priors (`0..11`): optimistic for native `0..5`, conservative
+    /// for extrapolated depths `5..7` (`0.55, 0.45`) and `7..11` (`0.42, 0.36, 0.30, 0.25`) so
+    /// low-acceptance prose never wastes cycles on `K=7/9/11`, while high-acceptance coding probes
+    /// and escalates to `K=9/11` when empirical `E[tok]/us` strictly beats `K=7`.
     const INITIAL_DEPTHS: [DepthCalibrator; DSPARK_MAX_K] = [
         DepthCalibrator::new(0.85),
         DepthCalibrator::new(0.80),
@@ -663,12 +675,16 @@ impl DsparkController {
         DepthCalibrator::new(0.65),
         DepthCalibrator::new(0.55),
         DepthCalibrator::new(0.45),
+        DepthCalibrator::new(0.42),
+        DepthCalibrator::new(0.36),
+        DepthCalibrator::new(0.30),
+        DepthCalibrator::new(0.25),
     ];
 
-    /// Create a fresh controller with optimistic `DSpark` (`0..5`) + conservative `K=7` (`5..7`) &
-    /// PLD priors so cold-start begins safely at `k = 5`, lets 4-gram PLD compete immediately on
-    /// repeated spans, and adapts cleanly across `K in {0, 1, 2, 3, 5, 7}` once empirical
-    /// acceptance and step costs arrive.
+    /// Create a fresh controller with optimistic `DSpark` (`0..5`) + conservative `K=7/9/11`
+    /// (`5..11`) & PLD priors so cold-start begins safely at `k = 5`, lets 4-gram PLD compete
+    /// immediately on repeated spans, and adapts cleanly across `K in {0, 1, 2, 3, 5, 7, 9, 11}`
+    /// once empirical acceptance and step costs arrive.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -677,9 +693,13 @@ impl DsparkController {
             costs_us: [Self::EMPTY_COST; DSPARK_MAX_K + 1],
             pld_buckets: [
                 // 3-gram fallback prior (conservative until proven)
-                PldBucket::new([0.65, 0.60, 0.55, 0.50, 0.45, 0.40, 0.35]),
+                PldBucket::new([
+                    0.65, 0.60, 0.55, 0.50, 0.45, 0.40, 0.35, 0.30, 0.25, 0.20, 0.15,
+                ]),
                 // 4-gram match prior (strong signal on repeated code/JSON/edit spans)
-                PldBucket::new([0.82, 0.78, 0.74, 0.70, 0.65, 0.60, 0.55]),
+                PldBucket::new([
+                    0.82, 0.78, 0.74, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.40, 0.35,
+                ]),
             ],
             pld_costs_us: [Self::EMPTY_COST; DSPARK_MAX_K + 1],
             batch_dspark_costs_us: [Self::EMPTY_COST; MAX_TRACKED_BATCH + 1],
@@ -783,7 +803,11 @@ impl DsparkController {
                 4 => 1.08,
                 5 => 1.10,
                 6 => 1.12,
-                _ => 1.14,
+                7 => 1.14,
+                8 => 1.16,
+                9 => 1.18,
+                10 => 1.20,
+                _ => 1.22,
             };
             return (c0 * mult).max(1.0);
         }
@@ -796,7 +820,11 @@ impl DsparkController {
                 4 => 0.83,
                 5 => 0.84,
                 6 => 0.86,
-                _ => 0.88,
+                7 => 0.88,
+                8 => 0.90,
+                9 => 0.92,
+                10 => 0.94,
+                _ => 0.96,
             };
             return (c5 * mult).max(1.0);
         }
@@ -807,7 +835,11 @@ impl DsparkController {
             4 => 8_800.0,
             5 => 8_950.0,
             6 => 9_100.0,
-            _ => 9_250.0,
+            7 => 9_250.0,
+            8 => 9_400.0,
+            9 => 9_550.0,
+            10 => 9_700.0,
+            _ => 9_850.0,
         }
     }
 
@@ -879,7 +911,11 @@ impl DsparkController {
                 4 => (c5 * 0.98).max(1.0),
                 5 => c5,
                 6 => (c5 * 1.08).max(1.0),
-                _ => (c5 * 1.15).max(1.0),
+                7 => (c5 * 1.15).max(1.0),
+                8 => (c5 * 1.22).max(1.0),
+                9 => (c5 * 1.28).max(1.0),
+                10 => (c5 * 1.34).max(1.0),
+                _ => (c5 * 1.40).max(1.0),
             };
         }
         if let Some(c0) = self.costs_us[0].median() {
@@ -891,7 +927,11 @@ impl DsparkController {
                 4 => c0 * 1.26,
                 5 => c0 * 1.28,
                 6 => c0 * 1.38,
-                _ => c0 * 1.47,
+                7 => c0 * 1.47,
+                8 => c0 * 1.56,
+                9 => c0 * 1.64,
+                10 => c0 * 1.72,
+                _ => c0 * 1.79,
             };
         }
         match k_clamped {
@@ -902,7 +942,11 @@ impl DsparkController {
             4 => 10_300.0,
             5 => 10_500.0,
             6 => 11_350.0,
-            _ => 12_100.0,
+            7 => 12_100.0,
+            8 => 12_800.0,
+            9 => 13_450.0,
+            10 => 14_100.0,
+            _ => 14_700.0,
         }
     }
 
@@ -1006,17 +1050,18 @@ impl DsparkController {
         base + seq_markov + tok_cost
     }
 
-    /// Padded-graph cost-priced adaptive `DSpark` `K` selector (`K in {0, 1, 2, 3, 5, 7}`) for
-    /// DP-Attention batches (`local-inference-lab/vllm` #748 & `B12X` inspired).
+    /// Padded-graph cost-priced adaptive `DSpark` `K` selector (`K in {0, 1, 2, 3, 5, 7, 9, 11}`
+    /// for `C = 1`, capped at `DSPARK_MAX_DP_BATCH_K = 7` for `C >= 2`) for DP-Attention batches
+    /// (`local-inference-lab/vllm` #748 & `B12X` inspired).
     ///
     /// Evaluates every legal candidate `k` by pricing its true padded CUDA Graph bucket
     /// `B_pad_v = dp_pad_local_b_shared(max_rank_cnt * (k + 1), local_cap)` plus batched draft
     /// overhead against `E[committed_tokens(k, is_stochastic)]`:
     /// - Returns `0` (plain decode) when high concurrency + compute-bound verify beats fixed `K`.
-    /// - Caps `k <= 5` when `nb > 32` so we never waste OOD `block=7` draft compute at high C.
+    /// - Caps `k <= 7` when `nb >= 2` and `k <= 5` when `nb > 32` so multi-stream buffers stay lean.
     /// - Applies 1.03x switching hysteresis and 2% periodic exploration probing (`k = 0` when
     ///   plain bucket is unmeasured, or wider legal `k` when narrowed).
-    /// - Honors `SAGE_DSPARK_FIXED_K` (for A/B debugging) and `SAGE_DSPARK_MAX_K` (default `7`).
+    /// - Honors `SAGE_DSPARK_FIXED_K` (for A/B debugging) and `SAGE_DSPARK_MAX_K` (default `11`).
     #[expect(
         clippy::too_many_arguments,
         reason = "adaptive DP-Attention K selector needs batch, rank, capacity, context, sampling, and max-K bounds"
@@ -1038,8 +1083,44 @@ impl DsparkController {
         has_top_p: bool,
         max_k_allowed: usize,
     ) -> usize {
+        self.choose_dp_adaptive_dspark_k_capped(
+            nb,
+            max_rank_cnt,
+            ep_n,
+            local_cap,
+            scratch_max_batch,
+            ctx_bucket,
+            is_stochastic,
+            has_top_p,
+            max_k_allowed.min(dspark_max_k_env()),
+        )
+    }
+
+    /// Core DP-Attention adaptive `DSpark` `K` selector with explicit `max_k_allowed` ceiling
+    /// (used by [`Self::choose_dp_adaptive_dspark_k`] and deterministic unit tests).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "adaptive DP-Attention K selector needs batch, rank, capacity, context, sampling, and max-K bounds"
+    )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "two independent sampling flags (`is_stochastic`, `has_top_p`) govern exactness and calibration regime"
+    )]
+    #[must_use]
+    pub fn choose_dp_adaptive_dspark_k_capped(
+        &mut self,
+        nb: usize,
+        max_rank_cnt: usize,
+        ep_n: usize,
+        local_cap: usize,
+        scratch_max_batch: usize,
+        ctx_bucket: usize,
+        is_stochastic: bool,
+        has_top_p: bool,
+        max_k_allowed: usize,
+    ) -> usize {
         let cb = ctx_bucket.min(2);
-        let eff_max_k = max_k_allowed.min(dspark_max_k_env()).min(DSPARK_MAX_K);
+        let eff_max_k = max_k_allowed.min(DSPARK_MAX_K);
         if nb == 0 || max_rank_cnt == 0 || eff_max_k == 0 {
             self.last_dp_k = 0;
             return 0;
@@ -1050,6 +1131,9 @@ impl DsparkController {
                 return true;
             }
             if k > eff_max_k {
+                return false;
+            }
+            if nb >= 2 && k > DSPARK_MAX_DP_BATCH_K {
                 return false;
             }
             if nb > 32 && k > COPY_LADDER_BASE_K {
@@ -1074,7 +1158,7 @@ impl DsparkController {
             return k;
         }
 
-        const CANDIDATES: [usize; 6] = [0, 1, 2, 3, 5, 7];
+        const CANDIDATES: [usize; GREEDY_WIDTHS.len()] = GREEDY_WIDTHS;
         let mut best_k = 0usize;
         let mut best_tps = -1.0f64;
         let mut last_k_tps: Option<f64> = None;
@@ -1158,12 +1242,24 @@ impl DsparkController {
         chosen_k
     }
 
-    /// Choose the single-stream draft width `k` (`0` = plain B=1 decode, or `1/2/3/5/7` `DSpark`)
+    /// Choose the single-stream draft width `k` (`0` = plain B=1 decode, or `1/2/3/5/7/9/11` `DSpark`)
     /// maximizing committed tokens per second, subject to `max_extra` (remaining output/context
-    /// budget) and the 1% wider-width / plain-reference exploration budget.
+    /// budget), `SAGE_DSPARK_MAX_K` (default `7`, opt-in up to `11`), and the 1% exploration budget.
     #[must_use]
     pub fn choose_b1_width(&mut self, mode: DsparkSamplingMode, max_extra: usize) -> usize {
-        let eff_max = max_extra.min(dspark_max_k_env()).min(DSPARK_MAX_K);
+        self.choose_b1_width_capped(mode, max_extra, dspark_max_k_env())
+    }
+
+    /// Core single-stream draft width selector with explicit `max_k` ceiling (used by
+    /// [`Self::choose_b1_width`] and deterministic unit tests).
+    #[must_use]
+    pub fn choose_b1_width_capped(
+        &mut self,
+        mode: DsparkSamplingMode,
+        max_extra: usize,
+        max_k: usize,
+    ) -> usize {
+        let eff_max = max_extra.min(max_k).min(DSPARK_MAX_K);
         if eff_max == 0 {
             return 0;
         }
@@ -1180,14 +1276,25 @@ impl DsparkController {
                 .max()
                 .unwrap_or(0);
         }
-        // Wave 37C (`R38 Sieve` tune): gate OOD `k > 5` on stochastic streams unless native `E[5]`
-        // acceptance is high (`>= 3.6` committed tokens) so low-acceptance `T=1.0` reasoning prose
-        // (`~2.5-2.9` tok/step) never wastes extra draft + B=8 verify latency on `K=7`.
-        let allow_ood_k7 = !is_stoch || self.expected_committed_tokens_for(COPY_LADDER_BASE_K, true) >= 3.6;
+        // Wave 37C / Wave 42 progressive OOD gating:
+        // - `k > 5` on stochastic streams requires strong native `E[5] >= 3.6` so low-acceptance
+        //   `T=1.0` reasoning prose (`~2.5-2.9` tok/step) never wastes extra latency on `K=7`.
+        // - `k > 7` (`K=9`) requires `E[7] >= 5.0` and `k > 9` (`K=11`) requires `E[9] >= 6.2`,
+        //   so extended depths only engage on sustained high-acceptance stretches.
+        let exp5 = self.expected_committed_tokens_for(COPY_LADDER_BASE_K, is_stoch);
+        let exp7 = self.expected_committed_tokens_for(7, is_stoch);
+        let exp9 = self.expected_committed_tokens_for(9, is_stoch);
+        let allow_ood_k7 = !is_stoch || exp5 >= 3.6;
+        let allow_ood_k9 = allow_ood_k7 && exp7 >= 5.0;
+        let allow_ood_k11 = allow_ood_k9 && exp9 >= 6.2;
         let mut best_k = 0usize;
         let mut best_tps = -1.0f64;
         for &k in candidates {
-            if k > eff_max || (k > COPY_LADDER_BASE_K && !allow_ood_k7) {
+            if k > eff_max
+                || (k > COPY_LADDER_BASE_K && !allow_ood_k7)
+                || (k > 7 && !allow_ood_k9)
+                || (k > 9 && !allow_ood_k11)
+            {
                 continue;
             }
             let tps = self.expected_committed_tokens_for(k, is_stoch)
@@ -1198,14 +1305,15 @@ impl DsparkController {
             }
         }
 
-        // Exploration (1% look budget): if we narrowed below the widest legal candidate,
-        // periodically probe wider so recovery from a low-acceptance `<think>` stretch happens
-        // automatically. Probe `k = 5` first when `best_k < 5`, and only probe OOD `k = 7` when
-        // `best_k >= 5` AND native `E[5]` acceptance is strong (`>= 4.0` committed tokens).
-        let probe_cap = if best_k >= COPY_LADDER_BASE_K
-            && self.expected_committed_tokens_for(COPY_LADDER_BASE_K, is_stoch) >= 4.0
-        {
+        // Exploration (1% look budget): progressively probe one rung wider when empirical
+        // acceptance proves strong (`5 -> 7` at `E[5] >= 4.0`, `7 -> 9` at `E[7] >= 5.5`,
+        // `9 -> 11` at `E[9] >= 6.8`), recovering to `k = 5` first when narrowed below `5`.
+        let probe_cap = if best_k >= 9 && exp9 >= 6.8 {
             eff_max
+        } else if best_k >= 7 && exp7 >= 5.5 {
+            eff_max.min(9)
+        } else if best_k >= COPY_LADDER_BASE_K && exp5 >= 4.0 {
+            eff_max.min(7)
         } else {
             eff_max.min(COPY_LADDER_BASE_K)
         };
@@ -1783,7 +1891,7 @@ impl DsparkController {
         }
     }
 
-    /// Choose the smallest graphed draft length (`1`, `2`, `3`, `5`, or `7`) capped by `max_k`.
+    /// Choose the smallest graphed draft length (`1`, `2`, `3`, `5`, `7`, `9`, or `11`) capped by `max_k`.
     #[must_use]
     pub fn choose_batch_draft_k_capped(&self, max_extra: usize, max_k: usize) -> usize {
         let cap = max_extra.min(max_k).min(DSPARK_MAX_K);
@@ -1792,7 +1900,9 @@ impl DsparkController {
             2 => 2,
             3 => 3,
             4..=6 => 5,
-            _ => 7,
+            7..=8 => 7,
+            9..=10 => 9,
+            _ => 11,
         }
     }
 
@@ -2260,7 +2370,7 @@ mod tests {
     #[test]
     fn cold_start_calibration_preserves_raw_confidences() {
         let ctrl = DsparkController::new();
-        let raw = [0.92, 0.81, 0.64, 0.45, 0.22, 0.15, 0.10];
+        let raw = [0.92, 0.81, 0.64, 0.45, 0.22, 0.15, 0.10, 0.08, 0.06, 0.04, 0.02];
         assert_eq!(ctrl.calibrate_confidences(raw), raw);
     }
 
@@ -2269,20 +2379,16 @@ mod tests {
         let mut ctrl = DsparkController::new();
         // Feed 200 samples where depth 0 emits raw confidence 0.90 but only accepts 25% of the time,
         // while raw confidence 0.30 accepts 60% of the time (testing monotonicity repair!).
+        let mut hi_raw = [0.0f32; DSPARK_MAX_K];
+        hi_raw[0] = 0.90;
+        let mut lo_raw = [0.0f32; DSPARK_MAX_K];
+        lo_raw[0] = 0.30;
         for i in 0..200 {
-            ctrl.observe_batch_stream(
-                1,
-                usize::from(i % 4 == 0),
-                [0.90, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            );
-            ctrl.observe_batch_stream(
-                1,
-                usize::from(i % 5 < 3),
-                [0.30, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            );
+            ctrl.observe_batch_stream(1, usize::from(i % 4 == 0), hi_raw);
+            ctrl.observe_batch_stream(1, usize::from(i % 5 < 3), lo_raw);
         }
-        let low = ctrl.calibrate_confidences([0.30, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])[0];
-        let high = ctrl.calibrate_confidences([0.90, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])[0];
+        let low = ctrl.calibrate_confidences(lo_raw)[0];
+        let high = ctrl.calibrate_confidences(hi_raw)[0];
         // Overconfident 0.90 must calibrate well below 0.90, AND stay >= lower bin (monotonic!).
         assert!(high < 0.70, "expected calibrated high < 0.70, got {high}");
         assert!(
@@ -2334,8 +2440,10 @@ mod tests {
             ctrl.observe_plain_step(8_000);
         }
         // Start with a hard high-entropy `<think>` stretch: 0 accepted drafts across 12 rounds.
+        let mut low_confs = [0.1f32; DSPARK_MAX_K];
+        low_confs[0] = 0.2;
         for _ in 0..12 {
-            ctrl.observe_dspark_step(5, 0, [0.2, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1], 10_500);
+            ctrl.observe_dspark_step(5, 0, low_confs, 10_500);
         }
         // Controller MUST drop to k = 0 (plain decode: 1/8ms > ~1.0/10.5ms)!
         assert_eq!(ctrl.choose_b1_width(DsparkSamplingMode::Stochastic, 5), 0);
@@ -2363,13 +2471,15 @@ mod tests {
     #[test]
     fn greedy_b1_can_choose_intermediate_width_when_tail_acceptance_collapses() {
         let mut ctrl = DsparkController::new();
+        let mut confs = [0.05f32; DSPARK_MAX_K];
+        confs[0] = 0.95;
         for _ in 0..3 {
             ctrl.observe_plain_step(8_000);
-            ctrl.observe_dspark_step(1, 1, [0.95, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05], 8_600);
-            ctrl.observe_dspark_step(5, 1, [0.95, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05], 11_000);
+            ctrl.observe_dspark_step(1, 1, confs, 8_600);
+            ctrl.observe_dspark_step(5, 1, confs, 11_000);
         }
         for _ in 0..12 {
-            ctrl.observe_dspark_step(5, 1, [0.95, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05], 11_000);
+            ctrl.observe_dspark_step(5, 1, confs, 11_000);
         }
         // Depth 0 accepts ~95%, depth 1 accepts ~0% -> k=1 (~1.95 tok / 8.6ms) beats k=5 (~1.95 tok / 11.0ms) and k=0 (1 tok / 8.0ms)!
         ctrl.look_budget_us = 0.0;
@@ -2383,7 +2493,12 @@ mod tests {
         for _ in 0..3 {
             ctrl.observe_plain_step(8_200);
             // DSpark k=5: ~3.5 tokens in 10.5 ms (~333 tok/s)
-            ctrl.observe_dspark_step(5, 2, [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2], 10_500);
+            ctrl.observe_dspark_step(
+                5,
+                2,
+                [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.15, 0.1, 0.1, 0.1],
+                10_500,
+            );
             // PLD k=5 (4-gram): 5 accepted -> 6 tokens in 8.8 ms (~682 tok/s, draft_us = 0!)
             ctrl.observe_pld_step(4, 5, 5, 8_800);
         }
@@ -2541,7 +2656,12 @@ mod tests {
         }
         // Poison `costs_us[5]` with a 300ms cold-capture outlier so Plain (`k=0`) beats `k=5`.
         for _ in 0..3 {
-            ctrl.observe_dspark_step(5, 2, [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2], 300_000);
+            ctrl.observe_dspark_step(
+                5,
+                2,
+                [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.15, 0.1, 0.1, 0.1],
+                300_000,
+            );
         }
         ctrl.look_budget_us = 0.0;
         assert_eq!(
@@ -2569,7 +2689,12 @@ mod tests {
         let mut ctrl = DsparkController::new();
         for _ in 0..3 {
             ctrl.observe_plain_step(8_200);
-            ctrl.observe_dspark_step(5, 2, [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2], 10_500);
+            ctrl.observe_dspark_step(
+                5,
+                2,
+                [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.15, 0.1, 0.1, 0.1],
+                10_500,
+            );
         }
         assert_eq!(
             ctrl.copy_ladder_k(),
@@ -2930,8 +3055,9 @@ mod tests {
     }
 
     #[test]
-    fn copy_draft_ladder_base_k_5_preserved_with_dspark_max_k_7() {
-        assert_eq!(DSPARK_MAX_K, 7);
+    fn copy_draft_ladder_base_k_5_preserved_with_dspark_max_k_11() {
+        assert_eq!(DSPARK_MAX_K, 11);
+        assert_eq!(DSPARK_MAX_DP_BATCH_K, 7);
         assert_eq!(COPY_LADDER_BASE_K, 5);
         assert_eq!(dp_pad_local_b_shared(6, 1024), 6);
         assert_eq!(dp_pad_local_b_shared(8, 1024), 8);
@@ -2946,7 +3072,7 @@ mod tests {
         assert_eq!(
             ctrl.copy_ladder_k(),
             15,
-            "k_wide=5 with acc>=4 must escalate CopyDraft ladder 5 -> 15 even when DSPARK_MAX_K=7"
+            "k_wide=5 with acc>=4 must escalate CopyDraft ladder 5 -> 15 even when DSPARK_MAX_K=11"
         );
         ctrl.observe_pld_step(4, 15, 12, 9_800);
         assert_eq!(
@@ -2971,14 +3097,14 @@ mod tests {
                 DsparkSamplingMode::Stochastic,
                 5,
                 2,
-                [0.7, 0.5, 0.3, 0.2, 0.1, 0.1, 0.1],
+                [0.7, 0.5, 0.3, 0.2, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
                 10_500,
             );
             ctrl.observe_dspark_step_mode(
                 DsparkSamplingMode::Stochastic,
                 5,
                 1,
-                [0.6, 0.3, 0.2, 0.1, 0.1, 0.1, 0.1],
+                [0.6, 0.3, 0.2, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
                 10_500,
             );
         }
@@ -2995,7 +3121,7 @@ mod tests {
 
     #[test]
     fn echo_waterfill_c1_coding_chains_dspark5_plus_sa10_to_vlen16() {
-        assert_eq!(DSPARK_MAX_K, 7, "neural DSPARK_MAX_K must remain 7");
+        assert_eq!(DSPARK_MAX_K, 11, "neural DSPARK_MAX_K must be 11");
         assert_eq!(
             MAX_CHAINED_VERIFY_K, 15,
             "MAX_CHAINED_VERIFY_K must be 15 (vlen <= 16)"
@@ -3008,7 +3134,7 @@ mod tests {
             sa_chain_k: 10,
             sa_ngram_len: 8,
             lane_accept_ewma: 0.85,
-            dspark_confs: [0.95, 0.92, 0.90, 0.88, 0.85, 0.0, 0.0],
+            dspark_confs: [0.95, 0.92, 0.90, 0.88, 0.85, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
         let lens = allocate_echo_waterfill_lens(&[coding_c1], 4, 1024, true);
         assert_eq!(
@@ -3033,7 +3159,7 @@ mod tests {
             sa_chain_k: 10,
             sa_ngram_len: 4,
             lane_accept_ewma: 0.18,
-            dspark_confs: [0.30, 0.20, 0.15, 0.10, 0.05, 0.0, 0.0],
+            dspark_confs: [0.30, 0.20, 0.15, 0.10, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
         let lens_low = allocate_echo_waterfill_lens(&[low_c1], 4, 1024, true);
         assert_eq!(
@@ -3062,7 +3188,7 @@ mod tests {
                 sa_chain_k: 0,
                 sa_ngram_len: 0,
                 lane_accept_ewma: 0.15,
-                dspark_confs: [0.25, 0.15, 0.10, 0.05, 0.05, 0.0, 0.0],
+                dspark_confs: [0.25, 0.15, 0.10, 0.05, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             });
             lanes.push(EchoLaneSpec {
                 dp_rank: rank,
@@ -3071,7 +3197,7 @@ mod tests {
                 sa_chain_k: 0,
                 sa_ngram_len: 0,
                 lane_accept_ewma: 0.18,
-                dspark_confs: [0.25, 0.15, 0.10, 0.05, 0.05, 0.0, 0.0],
+                dspark_confs: [0.25, 0.15, 0.10, 0.05, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             });
             lanes.push(EchoLaneSpec {
                 dp_rank: rank,
@@ -3080,7 +3206,7 @@ mod tests {
                 sa_chain_k: 0,
                 sa_ngram_len: 0,
                 lane_accept_ewma: 0.30,
-                dspark_confs: [0.55, 0.40, 0.25, 0.15, 0.10, 0.0, 0.0],
+                dspark_confs: [0.55, 0.40, 0.25, 0.15, 0.10, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             });
             lanes.push(EchoLaneSpec {
                 dp_rank: rank,
@@ -3089,7 +3215,7 @@ mod tests {
                 sa_chain_k: 10,
                 sa_ngram_len: 10,
                 lane_accept_ewma: 0.85,
-                dspark_confs: [0.95, 0.93, 0.90, 0.88, 0.85, 0.0, 0.0],
+                dspark_confs: [0.95, 0.93, 0.90, 0.88, 0.85, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             });
         }
 
@@ -3155,7 +3281,7 @@ mod tests {
                     sa_chain_k: 10,
                     sa_ngram_len: 10,
                     lane_accept_ewma: 0.90,
-                    dspark_confs: [0.95, 0.94, 0.93, 0.92, 0.90, 0.0, 0.0],
+                    dspark_confs: [0.95, 0.94, 0.93, 0.92, 0.90, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 });
             }
         }
@@ -3185,7 +3311,7 @@ mod tests {
                     sa_chain_k: if i >= 6 { 10 } else { 0 },
                     sa_ngram_len: if i >= 6 { 8 } else { 0 },
                     lane_accept_ewma: if i < 2 { 0.85 } else { 0.65 },
-                    dspark_confs: [0.90, 0.85, 0.80, 0.75, 0.70, 0.0, 0.0],
+                    dspark_confs: [0.90, 0.85, 0.80, 0.75, 0.70, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 });
             }
         }
@@ -3216,5 +3342,103 @@ mod tests {
             allocate_echo_waterfill_lens(&[], 4, 1024, true).is_empty(),
             "empty lane slice must return empty Vec"
         );
+    }
+
+    #[test]
+    fn wave42_dspark_escalates_to_k9_k11_on_high_acceptance_and_stays_le5_on_half_acceptance() {
+        // 1. High-acceptance coding (`>= 0.92` per-depth): progressively probes and escalates
+        //    to `K = 9` and `K = 11` on BOTH greedy and stochastic `B = 1` streams!
+        for mode in [DsparkSamplingMode::Greedy, DsparkSamplingMode::Stochastic] {
+            let mut ctrl = DsparkController::new();
+            // Cold start must remain safely at K=5 (conservative 0.42/0.36/0.30/0.25 tail priors).
+            assert_eq!(
+                ctrl.choose_b1_width(mode, DSPARK_MAX_K),
+                COPY_LADDER_BASE_K,
+                "cold start in {mode:?} must stay at K=5"
+            );
+
+            // Feed empirical `>= 0.92` acceptance across depths 0..9 (11 of 12 rounds accept 9/9,
+            // 1 round accepts 8/9 -> ~92%+ per depth), while depths 9..11 stay at conservative priors.
+            for i in 0..24 {
+                let acc = if i % 12 == 0 { 8 } else { 9 };
+                ctrl.observe_dspark_step_mode(mode, 9, acc, [0.95; DSPARK_MAX_K], 13_450);
+            }
+            ctrl.look_budget_us = 0.0;
+            // Default cap (`DSPARK_DEFAULT_MAX_K = 7`) stays cleanly capped at K=7 (1-pass Swap-AB).
+            assert_eq!(
+                ctrl.choose_b1_width_capped(mode, DSPARK_MAX_K, DSPARK_DEFAULT_MAX_K),
+                DSPARK_DEFAULT_MAX_K,
+                "{mode:?} under default cap must stay at K=7"
+            );
+            let k_at_9 = ctrl.choose_b1_width_capped(mode, DSPARK_MAX_K, DSPARK_MAX_K);
+            assert_eq!(
+                k_at_9, 9,
+                "{mode:?} with >=0.92 acceptance across depths 0..9 must select K=9, got {k_at_9}"
+            );
+
+            // Feed empirical `>= 0.92` acceptance across all 11 depths -> must escalate to K=11!
+            for i in 0..24 {
+                let acc = if i % 12 == 0 { 10 } else { 11 };
+                ctrl.observe_dspark_step_mode(mode, 11, acc, [0.95; DSPARK_MAX_K], 14_700);
+            }
+            ctrl.look_budget_us = 0.0;
+            let k_at_11 = ctrl.choose_b1_width_capped(mode, DSPARK_MAX_K, DSPARK_MAX_K);
+            assert_eq!(
+                k_at_11, 11,
+                "{mode:?} with >=0.92 acceptance across depths 0..11 must escalate to K=11, got {k_at_11}"
+            );
+        }
+
+        // 2. DP-Attention adaptive selector: C=1 (`nb=1`) unlocks K=11 when opted in,
+        //    stays at K=7 under default cap, and batched `C >= 2` (`nb=8`) stays capped at 7!
+        let mut dp_ctrl = DsparkController::new();
+        for _ in 0..12 {
+            dp_ctrl.observe_dp_batch_acceptance(11, &[11, 11, 11, 11], false);
+        }
+        let k_dp_c1_default = dp_ctrl.choose_dp_adaptive_dspark_k_capped(
+            1, 1, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_dp_c1_default, DSPARK_DEFAULT_MAX_K,
+            "C=1 DP adaptive under default cap must stay at K=7"
+        );
+        let k_dp_c1 = dp_ctrl.choose_dp_adaptive_dspark_k_capped(
+            1, 1, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K,
+        );
+        assert_eq!(
+            k_dp_c1, 11,
+            "C=1 DP adaptive with high acceptance must unlock K=11"
+        );
+        let k_dp_c8 = dp_ctrl.choose_dp_adaptive_dspark_k_capped(
+            8, 2, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K,
+        );
+        assert_eq!(
+            k_dp_c8, DSPARK_MAX_DP_BATCH_K,
+            "C=8 batched DP adaptive must stay capped at DSPARK_MAX_DP_BATCH_K=7"
+        );
+
+        // 3. Moderate 0.50 acceptance (alternating 0/1/2 accepted): MUST stay <= 5 on BOTH
+        //    greedy and stochastic even with abundant look budget!
+        for mode in [DsparkSamplingMode::Greedy, DsparkSamplingMode::Stochastic] {
+            let mut ctrl = DsparkController::new();
+            for i in 0..40 {
+                // Geometric(p=0.50) empirical sequence: 50% accept depth 0, 25% depth 1, 12.5% depth 2.
+                let acc = match i % 8 {
+                    0..=3 => 0,
+                    4..=5 => 1,
+                    6 => 2,
+                    _ => 3,
+                };
+                ctrl.observe_dspark_step_mode(mode, 5, acc, [0.5; DSPARK_MAX_K], 10_500);
+            }
+            ctrl.look_budget_us = 100_000.0;
+            for _ in 0..20 {
+                let k = ctrl.choose_b1_width(mode, DSPARK_MAX_K);
+                assert!(
+                    k <= COPY_LADDER_BASE_K,
+                    "{mode:?} with 0.50 acceptance must stay <= K=5, got k={k}"
+                );
+            }
+        }
     }
 }

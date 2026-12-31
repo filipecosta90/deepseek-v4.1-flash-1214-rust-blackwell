@@ -9985,7 +9985,7 @@ __global__ void __launch_bounds__(SAMPLE_THREADS, 1) dspark_reject_decide_f32_ke
 
     if (s_invalid) return;
 
-    float u_tail = params[9];
+    float u_tail = params[2 + k_drafts];
     int k = s_rej_k;
     if (k < k_drafts) {
         const DsDistMeta mp = meta[k];
@@ -10036,7 +10036,7 @@ static DsDistMeta* g_dspark_reject_meta_arr[DS_MAX_GPUS] = {};
 // dspark_reject_sample at T>0) by spreading V=129,280 across 64 CTAs (16,384
 // threads -> only 8 expf() calls per thread!) while staying 100% CUDA-Graph safe.
 
-constexpr int MB_MAX_ROWS = 96;
+constexpr int MB_MAX_ROWS = 128;
 constexpr int MB_MAX_BLKS = 160;
 constexpr int MB_THREADS  = 256;
 constexpr int MB_WARPS    = MB_THREADS / 32;
@@ -11133,7 +11133,7 @@ __global__ void __launch_bounds__(MB_THREADS, 1) mb_reject_tail_pick_kernel(
             out_tokens[k] = mp.argmax_idx;
             out_count[0] = static_cast<uint32_t>(k + 1);
         } else {
-            double target = static_cast<double>(fminf(fmaxf(params[9], 0.0f), 0.99999994f)) * tot;
+            double target = static_cast<double>(fminf(fmaxf(params[2 + k_drafts], 0.0f), 0.99999994f)) * tot;
             double acc = 0.0;
             int wb = n_blks - 1;
             for (int b = 0; b < n_blks; ++b) {
@@ -11398,7 +11398,7 @@ extern "C" int ds_dspark_reject_sample_k_f32(
     int k_drafts,
     int vocab,
     ds_stream_t stream) {
-    if (k_drafts < 1 || k_drafts > 7) return 1;
+    if (k_drafts < 1 || k_drafts > 11) return 1;
     auto st = static_cast<cudaStream_t>(stream);
     if (vocab >= 4096) {
         ensure_mb_ws();
@@ -11421,7 +11421,7 @@ extern "C" int ds_dspark_reject_sample_k_f32(
         return static_cast<int>(cudaGetLastError());
     }
     if (!g_dspark_reject_meta) {
-        cudaMalloc(&g_dspark_reject_meta, 15 * sizeof(DsDistMeta));
+        cudaMalloc(&g_dspark_reject_meta, 23 * sizeof(DsDistMeta));
     }
     dspark_reject_prep_f32_kernel<<<2 * k_drafts + 1, SAMPLE_THREADS, 0, st>>>(
         target_logits, draft_logits, params, g_dspark_reject_meta, k_drafts, vocab);
@@ -11455,11 +11455,11 @@ extern "C" int ds_dspark_stash_draft_meta(
     int dst_base,
     int k_drafts,
     ds_stream_t stream) {
-    if (k_drafts < 1 || k_drafts > 7) return 1;
+    if (k_drafts < 1 || k_drafts > 11) return 1;
     ensure_mb_ws();
     auto st = static_cast<cudaStream_t>(stream);
-    // Single-stream draft saves to slots 8..8+k_drafts (never colliding with 0..8 verify rows!).
-    mb_copy_draft_meta_kernel<<<1, 32, 0, st>>>(g_mb_ws, dst_base, 8, k_drafts);
+    // Single-stream draft saves to slots 12..12+k_drafts (never colliding with 0..12 verify rows!).
+    mb_copy_draft_meta_kernel<<<1, 32, 0, st>>>(g_mb_ws, dst_base, 12, k_drafts);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -11474,7 +11474,7 @@ extern "C" int ds_dspark_reject_sample_k_reuse_f32(
     int draft_meta_base,
     int vocab,
     ds_stream_t stream) {
-    if (k_drafts < 1 || k_drafts > 7) return 1;
+    if (k_drafts < 1 || k_drafts > 11) return 1;
     auto st = static_cast<cudaStream_t>(stream);
     if (vocab >= 4096) {
         ensure_mb_ws();
@@ -11546,8 +11546,8 @@ extern "C" int ds_dspark_reject_sample_f32(
         target_logits, draft_logits, draft_ids, params, out_tokens, out_count, 5, vocab, stream);
 }
 
-// Single-stream fast path for any k_drafts in 1..=7: reuses the exact draft DsDistMeta entries
-// already saved in g_mb_ws->meta[8 .. 8 + k_drafts] by ds_dspark_markov_add_sample_save_meta_f32,
+// Single-stream fast path for any k_drafts in 1..=11: reuses the exact draft DsDistMeta entries
+// already saved in g_mb_ws->meta[12 .. 12 + k_drafts] by ds_dspark_markov_add_sample_save_meta_f32,
 // computing only the (k_drafts + 1) target rows in 1 wave!
 extern "C" int ds_dspark_reject_sample_reuse_k_f32(
     const float* target_logits,
@@ -11561,7 +11561,7 @@ extern "C" int ds_dspark_reject_sample_reuse_k_f32(
     ds_stream_t stream) {
     return ds_dspark_reject_sample_k_reuse_f32(
         target_logits, draft_logits, draft_ids, params, out_tokens, out_count,
-        k_drafts, 8, vocab, stream);
+        k_drafts, 12, vocab, stream);
 }
 
 // B=6 (k_drafts = 5) thin wrapper delegating to ds_dspark_reject_sample_reuse_k_f32.

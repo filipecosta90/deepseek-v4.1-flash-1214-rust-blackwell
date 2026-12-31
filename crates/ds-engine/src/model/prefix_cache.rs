@@ -3562,37 +3562,46 @@ impl Gb300ModelRunner {
                                 &mut rng,
                             )?;
                         }
-                        if dspark_max_k >= 7 && max_b >= 8 {
-                            let _ = self.dspark_draft_k(slot, 0, ds41::BOS_TOKEN_ID, 7)?;
-                            let _ = self.dspark_draft_k_prob(
-                                slot,
-                                0,
-                                ds41::BOS_TOKEN_ID,
-                                0.6,
-                                0.95,
-                                &mut rng,
-                                7,
-                                None,
-                            )?;
-                            let _ = self.forward_real_verify_prob_k(
-                                7,
-                                &[ds41::BOS_TOKEN_ID; 8],
-                                &[1, 2, 3, 4, 5, 6, 7, 8],
-                                &[slot; 8],
-                                &[[pad, pad, pad]; 8],
-                                1.0,
-                                1.0,
-                                &mut rng,
-                            )?;
-                            let _ = self.forward_real_step(
-                                &[ds41::BOS_TOKEN_ID; 8],
-                                &[1, 2, 3, 4, 5, 6, 7, 8],
-                                &[slot; 8],
-                                &[[pad, pad, pad]; 8],
-                                &[0.0; 8],
-                                &[1.0; 8],
-                                &mut rng,
-                            )?;
+                        for k_w in [7usize, 9, 11] {
+                            let b_w = k_w + 1;
+                            if dspark_max_k >= k_w && max_b >= b_w {
+                                let tids = vec![ds41::BOS_TOKEN_ID; b_w];
+                                let pos: Vec<i32> = (1..=b_w).map(count_i32).collect();
+                                let slots = vec![slot; b_w];
+                                let hists = vec![[pad, pad, pad]; b_w];
+                                let temps = vec![0.0f32; b_w];
+                                let top_ps = vec![1.0f32; b_w];
+                                let _ = self.dspark_draft_k(slot, 0, ds41::BOS_TOKEN_ID, k_w)?;
+                                let _ = self.dspark_draft_k_prob(
+                                    slot,
+                                    0,
+                                    ds41::BOS_TOKEN_ID,
+                                    0.6,
+                                    0.95,
+                                    &mut rng,
+                                    k_w,
+                                    None,
+                                )?;
+                                let _ = self.forward_real_verify_prob_k(
+                                    k_w,
+                                    &tids,
+                                    &pos,
+                                    &slots,
+                                    &hists,
+                                    1.0,
+                                    1.0,
+                                    &mut rng,
+                                )?;
+                                let _ = self.forward_real_step(
+                                    &tids,
+                                    &pos,
+                                    &slots,
+                                    &hists,
+                                    &temps,
+                                    &top_ps,
+                                    &mut rng,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -3651,38 +3660,47 @@ impl Gb300ModelRunner {
                         &[1.0; 6],
                         &mut rng,
                     )?;
-                    if dspark_max_k >= 7 && max_b >= 8 {
-                        self.dspark_seed_kv(0, 0, 8)?;
-                        let _ = self.dspark_draft_k(0, 0, ds41::BOS_TOKEN_ID, 7)?;
-                        let _ = self.dspark_draft_k_prob(
-                            0,
-                            0,
-                            ds41::BOS_TOKEN_ID,
-                            0.6,
-                            0.95,
-                            &mut rng,
-                            7,
-                            None,
-                        )?;
-                        let _ = self.forward_real_verify_prob_k(
-                            7,
-                            &[ds41::BOS_TOKEN_ID; 8],
-                            &[1, 2, 3, 4, 5, 6, 7, 8],
-                            &[0; 8],
-                            &[[pad, pad, pad]; 8],
-                            1.0,
-                            1.0,
-                            &mut rng,
-                        )?;
-                        let _ = self.forward_real_step(
-                            &[ds41::BOS_TOKEN_ID; 8],
-                            &[1, 2, 3, 4, 5, 6, 7, 8],
-                            &[0; 8],
-                            &[[pad, pad, pad]; 8],
-                            &[0.0; 8],
-                            &[1.0; 8],
-                            &mut rng,
-                        )?;
+                    for k_w in [7usize, 9, 11] {
+                        let b_w = k_w + 1;
+                        if dspark_max_k >= k_w && max_b >= b_w {
+                            let tids = vec![ds41::BOS_TOKEN_ID; b_w];
+                            let pos: Vec<i32> = (1..=b_w).map(count_i32).collect();
+                            let slots = vec![0i32; b_w];
+                            let hists = vec![[pad, pad, pad]; b_w];
+                            let temps = vec![0.0f32; b_w];
+                            let top_ps = vec![1.0f32; b_w];
+                            self.dspark_seed_kv(0, 0, b_w)?;
+                            let _ = self.dspark_draft_k(0, 0, ds41::BOS_TOKEN_ID, k_w)?;
+                            let _ = self.dspark_draft_k_prob(
+                                0,
+                                0,
+                                ds41::BOS_TOKEN_ID,
+                                0.6,
+                                0.95,
+                                &mut rng,
+                                k_w,
+                                None,
+                            )?;
+                            let _ = self.forward_real_verify_prob_k(
+                                k_w,
+                                &tids,
+                                &pos,
+                                &slots,
+                                &hists,
+                                1.0,
+                                1.0,
+                                &mut rng,
+                            )?;
+                            let _ = self.forward_real_step(
+                                &tids,
+                                &pos,
+                                &slots,
+                                &hists,
+                                &temps,
+                                &top_ps,
+                                &mut rng,
+                            )?;
+                        }
                     }
                 }
             }
