@@ -234,13 +234,25 @@ impl KvPageTableCore {
         slot: usize,
         comp_len: usize,
     ) -> Result<Vec<u32>> {
+        ensure!(
+            slot < self.max_batch,
+            "save_snapshot_pages slot ({slot}) >= max_batch ({})",
+            self.max_batch
+        );
         let n_pages = comp_len.div_ceil(KV_PAGE_SIZE);
         ensure!(
             n_pages <= self.max_pages,
             "save_snapshot_pages n_pages ({n_pages}) > max_pages ({})",
             self.max_pages
         );
-        let row = &page_table[slot * self.max_pages..slot * self.max_pages + n_pages];
+        let row_start = slot.saturating_mul(self.max_pages);
+        let row_end = row_start.saturating_add(n_pages);
+        ensure!(
+            row_end <= page_table.len(),
+            "save_snapshot_pages slice [{row_start}..{row_end}] out of bounds for page_table len {}",
+            page_table.len()
+        );
+        let row = &page_table[row_start..row_end];
         // A failed save returns no page list for the caller to release. Check the
         // entire span before acquiring the first reference or updating statistics.
         if let Some(lp) = row.iter().position(|&phys| phys < 0) {
@@ -802,18 +814,35 @@ mod tests {
             }
             let len = 3 * KV_PAGE_SIZE + 1;
             let before = table;
-            assert!(core.save_snapshot_pages(&table, 1, len).is_err());
-            assert_eq!(table, before);
+            assert!(
+                core.save_snapshot_pages(&table, 1, len).is_err(),
+                "snapshot save with unmapped hole={hole} must fail"
+            );
+            assert_eq!(
+                table, before,
+                "failed snapshot save must not mutate page table (hole={hole})"
+            );
             assert_conservation(&core, &table, &[]);
-            assert_eq!(core.total_zero_copy_shares, 0);
+            assert_eq!(
+                core.total_zero_copy_shares, 0,
+                "failed snapshot save must not increment share counter (hole={hole})"
+            );
 
             core.ensure_writable_page(&mut table, 1, hole);
             let pages = core.save_snapshot_pages(&table, 1, len).unwrap();
-            assert_eq!(pages.len(), 4);
+            assert_eq!(
+                pages.len(),
+                4,
+                "complete snapshot save must return all 4 pages (hole={hole})"
+            );
             core.release_slot(&mut table, 1);
             assert_conservation(&core, &table, std::slice::from_ref(&pages));
             core.release_snapshot_pages(&pages);
-            assert_eq!(core.free_pages(), 4);
+            assert_eq!(
+                core.free_pages(),
+                4,
+                "all 4 pages must be reclaimed after slot + snapshot release (hole={hole})"
+            );
         }
     }
 

@@ -136,23 +136,25 @@ pub fn has_avx512_mxfp4() -> bool {
 }
 
 // A finite dot can overflow either the unscaled block accumulator or a
-// predecoded weight. Retry only non-finite scalar results with finite inputs.
-// Keep the original result for NaN/Inf activations and preserve the scale-255
-// policy. This widens intermediate range without promising exact summation.
+// predecoded weight (including AVX-512 `scale in {253, 254}`). Retry any
+// non-finite result in `f64` so intermediate FP32 overflow recovers cleanly
+// while preserving genuine `NaN`/`Inf` activations and the `scale == 255`
+// zero policy across scalar and AVX-512 paths.
 #[cold]
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
     reason = "round the widened dot once to the FP32 output format, including overflow"
 )]
-fn retry_scalar_dot(packed: &[u8], scales: &[u8], x: &[f32], original: f32) -> f32 {
-    if !x.iter().all(|v| v.is_finite()) {
-        return original;
-    }
+fn retry_scalar_dot(packed: &[u8], scales: &[u8], x: &[f32]) -> f32 {
     let mut total = 0.0_f64;
     for (i, &activation) in x.iter().enumerate() {
         let byte = packed[i / 2];
-        let nibble = if i % 2 == 0 { byte & 15 } else { byte >> 4 };
+        let nibble = if i.is_multiple_of(2) {
+            byte & 15
+        } else {
+            byte >> 4
+        };
         let scale = decode_ue8m0(scales[i / MXFP4_BLOCK_SIZE]);
         let weight = f64::from(decode_e2m1_nibble(nibble)) * f64::from(scale);
         total = weight.mul_add(f64::from(activation), total);
@@ -204,7 +206,7 @@ pub fn dot_mxfp4_row_scalar(w_packed: &[u8], w_scales: &[u8], x_f32: &[f32]) -> 
     if total.is_finite() {
         total
     } else {
-        retry_scalar_dot(w_packed, w_scales, x_f32, total)
+        retry_scalar_dot(w_packed, w_scales, x_f32)
     }
 }
 
@@ -280,7 +282,7 @@ pub fn dot_mxfp4_row_multi_scalar(
     }
     for (acc, x) in out.iter_mut().zip(xs) {
         if !acc.is_finite() {
-            *acc = retry_scalar_dot(w_packed, w_scales, x, *acc);
+            *acc = retry_scalar_dot(w_packed, w_scales, x);
         }
     }
 }
@@ -371,7 +373,12 @@ pub unsafe fn dot_mxfp4_row_avx512(w_packed: &[u8], w_scales: &[u8], x_f32: &[f3
             acc_hi = _mm512_fmadd_ps(w_hi, x_hi, acc_hi);
         }
 
-        _mm512_reduce_add_ps(_mm512_add_ps(acc_lo, acc_hi))
+        let total = _mm512_reduce_add_ps(_mm512_add_ps(acc_lo, acc_hi));
+        if total.is_finite() {
+            total
+        } else {
+            retry_scalar_dot(w_packed, w_scales, x_f32)
+        }
     }
 }
 
@@ -524,6 +531,11 @@ pub unsafe fn dot_mxfp4_row_multi_avx512(
             );
         }
         tok_base += tile;
+    }
+    for (acc, x) in out.iter_mut().zip(xs) {
+        if !acc.is_finite() {
+            *acc = retry_scalar_dot(w_packed, w_scales, x);
+        }
     }
 }
 
@@ -1464,26 +1476,88 @@ mod tests {
 
     #[test]
     fn scalar_dots_recover_finite_results_after_intermediate_overflow() {
-        let mut packed = [0u8; 16];
-        packed[0] = 6; // E2M1 +4 at k=0
-        let mut x = [0.0; 32];
-        let zero = [0.0; 32];
-        let mut out = [0.0; 2];
-        // FP32 predecode overflows at 4 * 2^127. The unscaled path can
-        // instead overflow on the doubled integer weight times 2^126.
-        for (scale, input, expected) in [
-            (254, 0.25, 2.0_f32.powi(127)),
-            (1, 2.0_f32.powi(126), 4.0),
-            (254, 1.0, f32::INFINITY),
-            (255, 1.0, 0.0),
+        let mut packed = [0u8; 32];
+        packed[0] = 6; // even k=0: E2M1 +4.0
+        packed[16] = 6 << 4; // odd k=33 (block 1): E2M1 +4.0
+        let mut x = [0.0f32; 64];
+        let zero = [0.0f32; 64];
+        let mut out_scalar = [0.0f32; 2];
+        let mut out_dispatch = [0.0f32; 2];
+        // FP32 predecode overflows at 4 * 2^127 (`scale=254`). The unscaled path can
+        // instead overflow on the doubled integer weight times 2^126 (`scale=1` / `scale=255`).
+        for (scale0, scale1, idx, input, expected) in [
+            (254u8, 127u8, 0usize, 0.25f32, 2.0_f32.powi(127)),
+            (127u8, 254u8, 33usize, 0.25f32, 2.0_f32.powi(127)),
+            (1u8, 127u8, 0usize, 2.0_f32.powi(126), 4.0f32),
+            (254u8, 127u8, 0usize, 1.0f32, f32::INFINITY),
+            (255u8, 127u8, 0usize, 2.0_f32.powi(126), 0.0f32),
         ] {
-            x[0] = input;
-            let single = dot_mxfp4_row_scalar(&packed, &[scale], &x);
-            dot_mxfp4_row_multi_scalar(&packed, &[scale], &[&x, &zero], &mut out);
-            assert_eq!(single.to_bits(), expected.to_bits());
-            assert_eq!(out[0].to_bits(), expected.to_bits());
-            assert_eq!(out[1].to_bits(), 0);
+            x.fill(0.0);
+            x[idx] = input;
+            let scales = [scale0, scale1];
+            let single_s = dot_mxfp4_row_scalar(&packed, &scales, &x);
+            let single_d = dot_mxfp4_row(&packed, &scales, &x);
+            dot_mxfp4_row_multi_scalar(&packed, &scales, &[&x, &zero], &mut out_scalar);
+            dot_mxfp4_row_multi(&packed, &scales, &[&x, &zero], &mut out_dispatch);
+            assert_eq!(
+                single_s.to_bits(),
+                expected.to_bits(),
+                "scalar single mismatch for scales={scales:?} idx={idx} input={input}"
+            );
+            assert_eq!(
+                single_d.to_bits(),
+                expected.to_bits(),
+                "dispatched single mismatch for scales={scales:?} idx={idx} input={input}"
+            );
+            assert_eq!(
+                out_scalar[0].to_bits(),
+                expected.to_bits(),
+                "scalar multi[0] mismatch for scales={scales:?} idx={idx} input={input}"
+            );
+            assert_eq!(
+                out_dispatch[0].to_bits(),
+                expected.to_bits(),
+                "dispatched multi[0] mismatch for scales={scales:?} idx={idx} input={input}"
+            );
+            assert_eq!(
+                out_scalar[1].to_bits(),
+                0,
+                "scalar multi[1] zero vector must stay +0.0 for scales={scales:?}"
+            );
+            assert_eq!(
+                out_dispatch[1].to_bits(),
+                0,
+                "dispatched multi[1] zero vector must stay +0.0 for scales={scales:?}"
+            );
         }
+
+        // Mixed `0.0` + `+inf` activation with `scale=254`: must stay `+inf` (not spurious `NaN`)
+        // across single-token, multi-token, scalar, and AVX-512 paths.
+        let mut packed_mix = [0u8; 16];
+        packed_mix[0] = 6; // k=0: +4.0
+        packed_mix[1] = 2; // k=2: +1.0
+        let mut x_mix = [0.0f32; 32];
+        x_mix[2] = f32::INFINITY;
+        assert_eq!(
+            dot_mxfp4_row_scalar(&packed_mix, &[254], &x_mix),
+            f32::INFINITY,
+            "scalar mixed 0.0/+inf must yield +inf"
+        );
+        let mut out_mix = [0.0f32; 1];
+        dot_mxfp4_row_multi(&packed_mix, &[254], &[&x_mix], &mut out_mix);
+        assert_eq!(
+            out_mix[0],
+            f32::INFINITY,
+            "dispatched multi mixed 0.0/+inf must yield +inf"
+        );
+
+        // Genuine `NaN` activation must propagate as `NaN`.
+        let mut x_nan = [0.0f32; 32];
+        x_nan[0] = f32::NAN;
+        assert!(
+            dot_mxfp4_row(&packed_mix, &[254], &x_nan).is_nan(),
+            "genuine NaN activation must propagate as NaN"
+        );
     }
 
     #[test]
