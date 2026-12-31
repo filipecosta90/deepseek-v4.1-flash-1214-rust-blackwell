@@ -9,7 +9,7 @@
 //! 1. **Page Conservation**: `free_hbm.len() + free_grace.len() + count(refcounts > 0) == num_phys_pages`,
 //!    with no duplicate page IDs in either free list.
 //! 2. **Exact Refcounts**: `refcounts[p]` equals the exact number of live mappings of physical page `p`
-//!    across all active `seq_slot` page tables plus all resident `PrefixSnapshot`s.
+//!    across active slots, resident snapshots and any pins held by an undrained fork.
 //! 3. **Shared Immutability (`CoW`)**: Any physical page with `refcounts[p] > 1` is strictly immutable.
 //!    Before any GPU kernel appends to `(slot, comp_slot)`, `ensure_writable_*` allocates a fresh
 //!    page if unmapped or forks-on-write ONLY that single partial tail page (`<= 89 KiB`) if shared.
@@ -65,6 +65,9 @@ pub struct KvPageTableCore {
     pub num_phys_pages: usize,
     /// Number of leading physical pages prefaulted in `HBM3e`.
     pub hbm_hot_pages: usize,
+    // If even draining the stream fails, both pages may still be in use.
+    // Pin that pair until teardown and refuse further writes on this source.
+    quarantined_fork: Option<(u32, u32)>,
     refcounts: Vec<u32>,
     free_hbm: Vec<u32>,
     free_grace: Vec<u32>,
@@ -104,6 +107,7 @@ impl KvPageTableCore {
             max_pages,
             num_phys_pages,
             hbm_hot_pages: hbm_hot,
+            quarantined_fork: None,
             refcounts: vec![0; num_phys_pages],
             free_hbm,
             free_grace,
@@ -175,25 +179,38 @@ impl KvPageTableCore {
         }
     }
 
-    /// Ensures `(slot, logical_page)` is mapped and exclusively owned (`refcount == 1`).
-    /// If currently shared (`refcount > 1`), allocates a fresh physical page, decrements the old
-    /// page's refcount, updates `page_table`, and returns `cow_forked: Some((old_phys, new_phys))`
-    /// so the caller copies the single page's bytes before launching the GPU writer.
+    /// CPU fixture for exercising the allocator without device transfers.
+    #[cfg(test)]
     pub fn ensure_writable_page(
         &mut self,
         page_table: &mut [i32],
         slot: usize,
         logical_page: usize,
     ) -> PageEnsureResult {
+        self.try_ensure_writable_page(page_table, slot, logical_page, |_, _| Ok(()), || Ok(()))
+            .expect("infallible CPU page fork")
+    }
+
+    /// Enqueue any required fork before committing the new mapping. If submission
+    /// fails, drain earlier work before returning either page to the allocator.
+    fn try_ensure_writable_page(
+        &mut self,
+        page_table: &mut [i32],
+        slot: usize,
+        logical_page: usize,
+        enqueue: impl FnOnce(u32, u32) -> Result<()>,
+        drain: impl FnOnce() -> Result<()>,
+    ) -> Result<PageEnsureResult> {
+        ensure!(self.quarantined_fork.is_none(), "KV source requires teardown after a failed stream drain");
         debug_assert!(
             slot < self.max_batch && logical_page < self.max_pages,
             "page-table index out of bounds: slot={slot} logical_page={logical_page}"
         );
         let pt_idx = slot * self.max_pages + logical_page;
         let cur = page_table[pt_idx];
-        if cur < 0 {
+        Ok(if cur < 0 {
             let Some(new_p) = self.alloc_page() else {
-                return PageEnsureResult::OutOfPages;
+                return Ok(PageEnsureResult::OutOfPages);
             };
             page_table[pt_idx] = i32::try_from(new_p).expect("phys page fits i32");
             self.slot_mapped_len[slot] = self.slot_mapped_len[slot].max(logical_page + 1);
@@ -210,8 +227,21 @@ impl KvPageTableCore {
                 }
             } else {
                 let Some(new_p) = self.alloc_page() else {
-                    return PageEnsureResult::OutOfPages;
+                    return Ok(PageEnsureResult::OutOfPages);
                 };
+                // Keep the original mapping and both references until both
+                // copies are queued. Only the failure path synchronizes.
+                if let Err(copy_error) = enqueue(cur_u, new_p) {
+                    if let Err(sync_error) = drain() {
+                        self.retain_page(cur_u);
+                        self.quarantined_fork = Some((cur_u, new_p));
+                        return Err(copy_error.context(format!(
+                            "KV fork drain failed ({sync_error:#}), source quarantined"
+                        )));
+                    }
+                    self.release_page(new_p);
+                    return Err(copy_error);
+                }
                 self.release_page(cur_u);
                 page_table[pt_idx] = i32::try_from(new_p).expect("phys page fits i32");
                 self.total_cow_forks = self.total_cow_forks.saturating_add(1);
@@ -220,7 +250,7 @@ impl KvPageTableCore {
                     cow_forked: Some((cur_u, new_p)),
                 }
             }
-        }
+        })
     }
 
     /// Zero-copy snapshot save: retains refcounts for all logical pages `[0 .. ceil(comp_len / 256))`.
@@ -432,71 +462,72 @@ impl PagedKvSource {
     /// single-page fork-on-write D2D copy (`<= 89 KiB` at 1.8 TB/s) on `stream` when
     /// `refcount > 1` and `copy_existing_entries > 0`.
     ///
-    /// Returns `true` if ready, `false` if the pool is out of free pages.
+    /// Returns `Ok(true)` if ready and `Ok(false)` only for pool exhaustion.
+    ///
+    /// # Errors
+    ///
+    /// A failed copy leaves the old mapping intact. A failed drain additionally
+    /// quarantines the affected pages until the source is torn down.
     pub fn ensure_writable_page(
         &mut self,
         slot: usize,
         logical_page: usize,
         copy_existing_entries: usize,
         stream: &CudaStream,
-    ) -> bool {
-        match self
-            .core
-            .ensure_writable_page(self.page_table.as_mut_slice(), slot, logical_page)
-        {
-            PageEnsureResult::OutOfPages => false,
-            PageEnsureResult::Ready {
-                allocated,
-                cow_forked,
-            } => {
-                if let Some((old_p, new_p)) = cow_forked {
-                    let n_copy = copy_existing_entries.min(KV_PAGE_SIZE);
-                    if n_copy > 0 {
-                        let c_len = n_copy * COMP_KV_BYTES;
-                        let i_len = n_copy * INDEX_K_BYTES;
-                        let c_src = phys_usize(old_p) * COMP_KV_PAGE_BYTES;
-                        let c_dst = phys_usize(new_p) * COMP_KV_PAGE_BYTES;
-                        let i_src = phys_usize(old_p) * INDEX_K_PAGE_BYTES;
-                        let i_dst = phys_usize(new_p) * INDEX_K_PAGE_BYTES;
-                        // SAFETY: `old_p` and `new_p` are distinct valid physical page indices inside
-                        // the live GDDR7 pools; copies execute stream-ordered before any writer kernel.
-                        let _ = check_cuda(
-                            unsafe {
-                                ffi::ds_cuda_memcpy_d2d(
-                                    self.compress_kv_pool.as_mut_ptr().add(c_dst).cast(),
-                                    self.compress_kv_pool.as_ptr().add(c_src).cast(),
-                                    c_len,
-                                    stream.raw(),
-                                )
-                            },
-                            "paged_kv_cow_comp_d2d",
-                        );
-                        // SAFETY: distinct physical page indices inside `index_k_pool`.
-                        let _ = check_cuda(
-                            unsafe {
-                                ffi::ds_cuda_memcpy_d2d(
-                                    self.index_k_pool.as_mut_ptr().add(i_dst).cast(),
-                                    self.index_k_pool.as_ptr().add(i_src).cast(),
-                                    i_len,
-                                    stream.raw(),
-                                )
-                            },
-                            "paged_kv_cow_idx_d2d",
-                        );
-                    }
-                    fence(Ordering::Release);
-                    if logical_page == 0 {
-                        self.publish_slot_phys0(slot);
-                    }
-                } else if allocated {
-                    fence(Ordering::Release);
-                    if logical_page == 0 {
-                        self.publish_slot_phys0(slot);
-                    }
+    ) -> Result<bool> {
+        let result = self.core.try_ensure_writable_page(
+            self.page_table.as_mut_slice(),
+            slot,
+            logical_page,
+            |old_p, new_p| {
+                let n_copy = copy_existing_entries.min(KV_PAGE_SIZE);
+                if n_copy > 0 {
+                    let c_len = n_copy * COMP_KV_BYTES;
+                    let i_len = n_copy * INDEX_K_BYTES;
+                    let c_src = phys_usize(old_p) * COMP_KV_PAGE_BYTES;
+                    let c_dst = phys_usize(new_p) * COMP_KV_PAGE_BYTES;
+                    let i_src = phys_usize(old_p) * INDEX_K_PAGE_BYTES;
+                    let i_dst = phys_usize(new_p) * INDEX_K_PAGE_BYTES;
+                    // SAFETY: `old_p` and `new_p` are distinct valid physical page indices inside
+                    // the live GDDR7 pools; copies execute stream-ordered before any writer kernel.
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2d(
+                                self.compress_kv_pool.as_mut_ptr().add(c_dst).cast(),
+                                self.compress_kv_pool.as_ptr().add(c_src).cast(),
+                                c_len,
+                                stream.raw(),
+                            )
+                        },
+                        "paged_kv_cow_comp_d2d",
+                    )?;
+                    // SAFETY: distinct physical page indices inside `index_k_pool`.
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2d(
+                                self.index_k_pool.as_mut_ptr().add(i_dst).cast(),
+                                self.index_k_pool.as_ptr().add(i_src).cast(),
+                                i_len,
+                                stream.raw(),
+                            )
+                        },
+                        "paged_kv_cow_idx_d2d",
+                    )?;
                 }
-                true
+                Ok(())
+            },
+            || stream.sync(),
+        )?;
+        let PageEnsureResult::Ready { allocated, cow_forked } = result else {
+            return Ok(false);
+        };
+        if allocated || cow_forked.is_some() {
+            fence(Ordering::Release);
+            if logical_page == 0 {
+                self.publish_slot_phys0(slot);
             }
         }
+        Ok(true)
     }
 
     /// Zero-copy snapshot save for `slot`'s `[0..comp_len)`.
@@ -884,6 +915,53 @@ mod tests {
     }
 
     #[test]
+    fn cow_errors_preserve_mappings_and_hold_pages_until_drained() {
+        for drain_fails in [false, true] {
+            let mut core = KvPageTableCore::new(1, 1, 2, 2).unwrap();
+            let mut table = [-1];
+            core.ensure_writable_page(&mut table, 0, 0);
+            let snap = core.save_snapshot_pages(&table, 0, 1).unwrap();
+            let mut drained = false;
+            let result = core.try_ensure_writable_page(
+                &mut table,
+                0,
+                0,
+                |old, new| {
+                    assert_eq!((old, new), (0, 1));
+                    anyhow::bail!("index copy rejected after main copy")
+                },
+                || {
+                    drained = true;
+                    ensure!(!drain_fails, "stream sync failed");
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert!(drained);
+            assert_eq!(table, [0]);
+            assert_eq!(core.total_cow_forks, 0);
+            if drain_fails {
+                assert_eq!(core.quarantined_fork, Some((0, 1)));
+                assert!(core.try_ensure_writable_page(
+                    &mut table, 0, 0, |_, _| Ok(()), || Ok(())
+                ).is_err());
+                core.release_slot(&mut table, 0);
+                core.release_snapshot_pages(&snap);
+                assert_eq!(core.free_pages(), 0);
+                assert_eq!((core.refcount(0), core.refcount(1)), (1, 1));
+            } else {
+                assert_conservation(&core, &table, std::slice::from_ref(&snap));
+                assert_eq!(core.free_pages(), 1);
+                let retry = core.try_ensure_writable_page(
+                    &mut table, 0, 0, |_, _| Ok(()), || panic!("unexpected drain")
+                ).unwrap();
+                assert!(matches!(retry, PageEnsureResult::Ready { cow_forked: Some((0, 1)), .. }));
+                assert_conservation(&core, &table, &[snap]);
+            }
+        }
+    }
+
+    #[test]
     fn paged_kv_out_of_pages_and_eviction_recovery() {
         let mut core = KvPageTableCore::new(2, 4, 2, 1).unwrap();
         let mut pt = vec![-1i32; 8];
@@ -936,7 +1014,7 @@ mod tests {
             for c in start_c..start_c + n {
                 let lp = c >> KV_PAGE_SHIFT;
                 let copy_n = if (c & KV_PAGE_MASK) == 0 { 0 } else { KV_PAGE_SIZE };
-                assert!(pkv.ensure_writable_page(slot, lp, copy_n, &stream));
+                assert!(pkv.ensure_writable_page(slot, lp, copy_n, &stream).unwrap());
             }
             let raw_k = ds_cuda::DeviceBuf::from_slice(&vec![val; n * idx_dim], &stream).unwrap();
             let lat_bits = half::bf16::from_f32(val).to_bits();
@@ -1052,7 +1130,7 @@ mod tests {
         assert_eq!(pkv.slot_first_phys_page(99), None, "oob slot returns None");
         assert_eq!(table[ep_rank].load(Ordering::Acquire), 0, "fresh mirror is 0");
 
-        assert!(pkv.ensure_writable_page(0, 0, 0, &stream), "alloc page 0");
+        assert!(pkv.ensure_writable_page(0, 0, 0, &stream).unwrap(), "alloc page 0");
         let p0 = pkv.slot_first_phys_page(0).expect("page 0 mapped");
         let exp0 = (u64::try_from(ep_rank).expect("rank fits u64") << 32) | (u64::from(p0) + 1);
         assert_eq!(table[ep_rank].load(Ordering::Acquire), exp0, "mirror reflects phys0");
