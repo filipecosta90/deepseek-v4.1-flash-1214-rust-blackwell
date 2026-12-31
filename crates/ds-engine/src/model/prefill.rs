@@ -7323,8 +7323,9 @@ impl Gb300ModelRunner {
         let verify_us = total_u64(t1.elapsed().as_micros());
         if let Some(chosen_k) = dp_chosen_k {
             if chosen_k > 0 && !dp_accepted_batch.is_empty() {
-                self.dspark_controller.observe_dp_batch_acceptance_varlen(
+                self.dspark_controller.observe_dp_batch_acceptance_varlen_cb(
                     &dp_accepted_batch,
+                    dp_ctx_b,
                     is_stochastic,
                 );
             }

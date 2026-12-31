@@ -1285,6 +1285,30 @@ __global__ void __launch_bounds__(64, 16) sparse_mla_tc_splitkv_merge_kernel(
             v2 = fmaf(sc3, a3.z, fmaf(sc2, a2.z, fmaf(sc1, a1.z, fmaf(sc0, a0.z, v2))));
             v3 = fmaf(sc3, a3.w, fmaf(sc2, a2.w, fmaf(sc1, a1.w, fmaf(sc0, a0.w, v3))));
         }
+    } else if (__popc(active_mask) == num_splits && num_splits == 10) {
+        // Wave 52D: Narrow-TP4 `m=8, topk=640, sp=10` fast path (4+4+2 parallel float4 loads, bit-exact ascending fmaf!).
+        for (int sp = 0; sp < 8; sp += 4) {
+            float sc0 = __shfl_sync(0xFFFFFFFFu, my_sc, sp);
+            float sc1 = __shfl_sync(0xFFFFFFFFu, my_sc, sp + 1);
+            float sc2 = __shfl_sync(0xFFFFFFFFu, my_sc, sp + 2);
+            float sc3 = __shfl_sync(0xFFFFFFFFu, my_sc, sp + 3);
+            float4 a0 = __ldg(reinterpret_cast<const float4*>(base_src + sp * sp_stride));
+            float4 a1 = __ldg(reinterpret_cast<const float4*>(base_src + (sp + 1) * sp_stride));
+            float4 a2 = __ldg(reinterpret_cast<const float4*>(base_src + (sp + 2) * sp_stride));
+            float4 a3 = __ldg(reinterpret_cast<const float4*>(base_src + (sp + 3) * sp_stride));
+            v0 = fmaf(sc3, a3.x, fmaf(sc2, a2.x, fmaf(sc1, a1.x, fmaf(sc0, a0.x, v0))));
+            v1 = fmaf(sc3, a3.y, fmaf(sc2, a2.y, fmaf(sc1, a1.y, fmaf(sc0, a0.y, v1))));
+            v2 = fmaf(sc3, a3.z, fmaf(sc2, a2.z, fmaf(sc1, a1.z, fmaf(sc0, a0.z, v2))));
+            v3 = fmaf(sc3, a3.w, fmaf(sc2, a2.w, fmaf(sc1, a1.w, fmaf(sc0, a0.w, v3))));
+        }
+        float sc8 = __shfl_sync(0xFFFFFFFFu, my_sc, 8);
+        float sc9 = __shfl_sync(0xFFFFFFFFu, my_sc, 9);
+        float4 a8 = __ldg(reinterpret_cast<const float4*>(base_src + 8 * sp_stride));
+        float4 a9 = __ldg(reinterpret_cast<const float4*>(base_src + 9 * sp_stride));
+        v0 = fmaf(sc9, a9.x, fmaf(sc8, a8.x, v0));
+        v1 = fmaf(sc9, a9.y, fmaf(sc8, a8.y, v1));
+        v2 = fmaf(sc9, a9.z, fmaf(sc8, a8.z, v2));
+        v3 = fmaf(sc9, a9.w, fmaf(sc8, a8.w, v3));
     } else if (__popc(active_mask) == num_splits && num_splits == 7) {
         // B=5 DSpark draft fast path: all 7 float4 loads in flight simultaneously (100% bit-exact fmaf order!)
         float sc0 = __shfl_sync(0xFFFFFFFFu, my_sc, 0);
@@ -7709,7 +7733,15 @@ static inline int choose_mla_splits(int m, int n_heads, int topk) {
     int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, m));
     if (n_hgrp == 1 && m >= 2 && m <= 16) {
         int ov = mla_16h_max_sp_override();
-        if (ov > 0) max_sp = min(max_sp, ov);
+        if (ov > 0) {
+            max_sp = min(max_sp, ov);
+        } else if (m >= 5) {
+            // Wave 52D: On Narrow-TP4 `m=5..16, n_heads=16` (`c1` & `ctx128k`), capping `sp <= 10`
+            // selects `sp=8` on `n_tiles=24` (`L2..L19`, 64 CTAs) and `sp=10` on `n_tiles=40`
+            // (`L20..L39`, 80 CTAs), halving `split_o` traffic (5.24 -> 2.62 MiB/layer) and cutting
+            // `mla` by -0.30..0.45 ms on both `c1` and `ctx128k`!
+            max_sp = min(max_sp, 10);
+        }
     }
     int base_ctas = max(1, m) * n_hgrp;
     if (n_hgrp == 1 || m <= 2) {

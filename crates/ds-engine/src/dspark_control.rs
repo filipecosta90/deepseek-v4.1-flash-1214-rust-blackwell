@@ -598,10 +598,16 @@ impl DepthCalibrator {
 /// competitor & online confidence calibrator.
 #[derive(Debug, Clone)]
 pub struct DsparkController {
-    /// Per-depth acceptance & confidence calibration for greedy decode (`depths 0..11`).
+    /// Per-depth acceptance & confidence calibration for greedy decode (`depths 0..11`, short/B=1).
     depths_greedy: [DepthCalibrator; DSPARK_MAX_K],
-    /// Per-depth acceptance & confidence calibration for stochastic decode (`depths 0..11`).
+    /// Per-depth acceptance & confidence calibration for stochastic decode (`depths 0..11`, short/B=1).
     depths_stoch: [DepthCalibrator; DSPARK_MAX_K],
+    /// Wave 52A: Separate per-depth acceptance calibrators for long-context DP batches (`cb >= 1`,
+    /// `>= 4K` context) so high-acceptance short-context `c64` (`cb = 0`, `E[5] ~ 4.9`) never
+    /// poisons `ctx32k` (`cb = 2`, `E[3] ~ 2.8`) into Wide-DP4 `K=5`.
+    dp_long_depths_greedy: [DepthCalibrator; DSPARK_MAX_K],
+    /// Wave 52A: Separate stochastic long-context DP acceptance calibrators (`cb >= 1`).
+    dp_long_depths_stoch: [DepthCalibrator; DSPARK_MAX_K],
     /// Cost windows indexed by width `k in 0..=11` (`0` = plain B=1 decode, `1..=11` = `DSpark` total).
     costs_us: [CostWindow; DSPARK_MAX_K + 1],
     /// CPU PLD per-n-gram conditional acceptance buckets (`[0]` = 3-gram, `[1]` = 4-gram).
@@ -623,6 +629,9 @@ pub struct DsparkController {
     last_b1_k: [Option<usize>; 2],
     /// Total DP adaptive decision steps (drives 2% periodic exploration probes).
     dp_adaptive_steps: u64,
+    /// Wave 52A: Per-context-bucket DP adaptive decision steps (`[cb 0..3]`) so early Narrow-TP4
+    /// cliff probing fires on the first steps of `ctx32k` (`cb = 2`) even after `c1..c64` (`cb = 0`).
+    dp_cb_steps: [u64; 3],
     /// Accumulated look budget (microseconds) funded by `LOOK_SHARE` of decode time.
     look_budget_us: f64,
     /// Rounds elapsed since the last plain `k = 0` reference observation.
@@ -693,6 +702,8 @@ impl DsparkController {
         Self {
             depths_greedy: Self::INITIAL_DEPTHS,
             depths_stoch: Self::INITIAL_DEPTHS,
+            dp_long_depths_greedy: Self::INITIAL_DEPTHS,
+            dp_long_depths_stoch: Self::INITIAL_DEPTHS,
             costs_us: [Self::EMPTY_COST; DSPARK_MAX_K + 1],
             pld_buckets: [
                 // 3-gram fallback prior (conservative until proven)
@@ -712,6 +723,7 @@ impl DsparkController {
             last_dp_k: COPY_LADDER_BASE_K,
             last_b1_k: [None; 2],
             dp_adaptive_steps: 0,
+            dp_cb_steps: [0; 3],
             look_budget_us: 0.0,
             rounds_since_plain: 0,
             total_rounds: 0,
@@ -741,6 +753,58 @@ impl DsparkController {
         } else {
             &mut self.depths_greedy
         }
+    }
+
+    #[inline]
+    const fn dp_depths_for(&self, cb: usize, is_stochastic: bool) -> &[DepthCalibrator; DSPARK_MAX_K] {
+        if cb >= 1 {
+            if is_stochastic {
+                &self.dp_long_depths_stoch
+            } else {
+                &self.dp_long_depths_greedy
+            }
+        } else {
+            self.depths_for(is_stochastic)
+        }
+    }
+
+    #[inline]
+    const fn dp_depths_for_mut(
+        &mut self,
+        cb: usize,
+        is_stochastic: bool,
+    ) -> &mut [DepthCalibrator; DSPARK_MAX_K] {
+        if cb >= 1 {
+            if is_stochastic {
+                &mut self.dp_long_depths_stoch
+            } else {
+                &mut self.dp_long_depths_greedy
+            }
+        } else {
+            self.depths_for_mut(is_stochastic)
+        }
+    }
+
+    /// Context-bucketed expected committed tokens for DP-Attention adaptive `K` selection
+    /// (`cb == 0` uses short/B=1 calibrators; `cb >= 1` uses isolated long-context calibrators).
+    #[must_use]
+    pub fn expected_committed_tokens_for_cb(
+        &self,
+        k: usize,
+        ctx_bucket: usize,
+        is_stochastic: bool,
+    ) -> f64 {
+        let mut prod = 1.0f64;
+        let mut total = 1.0f64;
+        for depth in self
+            .dp_depths_for(ctx_bucket.min(2), is_stochastic)
+            .iter()
+            .take(k.min(DSPARK_MAX_K))
+        {
+            prod *= depth.fast_mean.clamp(0.0, 1.0);
+            total += prod;
+        }
+        total
     }
 
     /// Overrides this controller's maximum Copy-Draft width (capped at `COPY_DRAFT_MAX_K = 31`).
@@ -970,11 +1034,12 @@ impl DsparkController {
     }
 
     /// Record unbiased per-stream `(k_drafted_s, n_accepted_s)` counts from one DP-Attention
-    /// speculative batch step (including ECHO-trimmed streams where `k_drafted_s < batch_k`),
-    /// updating only the depths actually verified for each stream with zero selection bias.
-    pub fn observe_dp_batch_acceptance_varlen(
+    /// speculative batch step into the specific `ctx_bucket` calibrator (`cb == 0` vs `cb >= 1`),
+    /// preventing short-context `c64` acceptance from poisoning `ctx32k`/`ctx128k` depth selection.
+    pub fn observe_dp_batch_acceptance_varlen_cb(
         &mut self,
         stream_outcomes: &[(usize, usize)],
+        ctx_bucket: usize,
         is_stochastic: bool,
     ) {
         if stream_outcomes.is_empty() {
@@ -998,7 +1063,7 @@ impl DsparkController {
                 }
             }
         }
-        let depths = self.depths_for_mut(is_stochastic);
+        let depths = self.dp_depths_for_mut(ctx_bucket.min(2), is_stochastic);
         for d in 0..max_k {
             if reached[d] > 0 {
                 let rate = size_f64(accepted[d]) / size_f64(reached[d]);
@@ -1007,9 +1072,18 @@ impl DsparkController {
         }
     }
 
+    /// Record unbiased per-stream `(k_drafted_s, n_accepted_s)` counts from one DP-Attention
+    /// speculative batch step (updates short-context `cb = 0` calibrator).
+    pub fn observe_dp_batch_acceptance_varlen(
+        &mut self,
+        stream_outcomes: &[(usize, usize)],
+        is_stochastic: bool,
+    ) {
+        self.observe_dp_batch_acceptance_varlen_cb(stream_outcomes, 0, is_stochastic);
+    }
+
     /// Record empirical per-stream accepted counts from one DP-Attention speculative batch step,
-    /// updating `depths_greedy` or `depths_stoch` with the exact unbiased batch acceptance rate
-    /// at every reached depth (without disturbing per-bin confidence calibration).
+    /// updating both short-context and long-context calibrators for legacy non-bucketed callers.
     pub fn observe_dp_batch_acceptance(
         &mut self,
         k_drafted: usize,
@@ -1032,11 +1106,13 @@ impl DsparkController {
                 }
             }
         }
-        let depths = self.depths_for_mut(is_stochastic);
-        for d in 0..k {
-            if reached[d] > 0 {
-                let rate = size_f64(accepted[d]) / size_f64(reached[d]);
-                depths[d].observe_rate_only(rate);
+        for target_cb in [0usize, 1usize] {
+            let depths = self.dp_depths_for_mut(target_cb, is_stochastic);
+            for d in 0..k {
+                if reached[d] > 0 {
+                    let rate = size_f64(accepted[d]) / size_f64(reached[d]);
+                    depths[d].observe_rate_only(rate);
+                }
             }
         }
     }
@@ -1272,7 +1348,7 @@ impl DsparkController {
             } else {
                 self.estimated_dp_draft_us(max_rank_cnt.saturating_mul(k), k, ep_n)
             };
-            let exp_tok = self.expected_committed_tokens_for(k, is_stochastic);
+            let exp_tok = self.expected_committed_tokens_for_cb(k, cb, is_stochastic);
             let tps = exp_tok / (verify_us + draft_us).max(1.0);
             if k == self.last_dp_k {
                 last_k_tps = Some(tps);
@@ -1294,27 +1370,26 @@ impl DsparkController {
         // Periodic exploration probe: every 50 steps when actively speculating, or faster recovery
         // (every 12 greedy / 25 stochastic steps) probing `max_legal_k.min(5)` when stuck at `K = 0`
         // so a prior low-acceptance workload never traps a subsequent high-acceptance batch at `K = 0`.
-        // Wave 47B: Also probe an unmeasured Narrow-TP4 cliff candidate early (at step 4) on long
-        // context (`cb >= 1`) so `ctx32k` measures `K=3 b=64` (~26 ms) immediately instead of waiting 50 steps.
+        // Wave 52A: Track per-context-bucket `dp_cb_steps[cb]` so `early_narrow_probe` fires on
+        // step 2 of `ctx32k` (`cb = 2`) even when `c1..c64` (`cb = 0`) ran hundreds of steps earlier!
         self.dp_adaptive_steps = self.dp_adaptive_steps.saturating_add(1);
+        self.dp_cb_steps[cb] = self.dp_cb_steps[cb].saturating_add(1);
+        let cb_steps = self.dp_cb_steps[cb];
+        let exp5_cb = self.expected_committed_tokens_for_cb(COPY_LADDER_BASE_K, cb, is_stochastic);
         let probe_period = if chosen_k == 0 {
             if is_stochastic { 25 } else { 12 }
         } else if chosen_k == COPY_LADDER_BASE_K
             && chosen_k < max_legal_k
-            && self.expected_committed_tokens_for(COPY_LADDER_BASE_K, is_stochastic) >= 4.0
+            && exp5_cb >= 4.0
         {
-            // Wave 48D: When high-acceptance coding (`E[5] >= 4.0`) sits at `K = 5` while `K = 7`
-            // is legal (`c16/c32/c64`), probe `K = 7` faster (every 12 steps instead of 50) so
-            // depths `5..7` and the `K = 7` bucket warm up within the first ~25 steps instead of
-            // staying trapped on conservative `K = 5` priors!
             12
         } else {
             50
         };
         let early_k7_probe = chosen_k == COPY_LADDER_BASE_K
             && chosen_k < max_legal_k
-            && self.dp_adaptive_steps == 4
-            && self.expected_committed_tokens_for(COPY_LADDER_BASE_K, is_stochastic) >= 4.0;
+            && cb_steps == 4
+            && exp5_cb >= 4.0;
         if early_k7_probe
             && let Some(wider_k) = CANDIDATES
                 .iter()
@@ -1326,7 +1401,7 @@ impl DsparkController {
         let early_narrow_probe = ep_n >= 2
             && cb >= 1
             && chosen_k > 0
-            && (self.dp_adaptive_steps == 4 || self.dp_adaptive_steps.is_multiple_of(probe_period));
+            && (cb_steps == 2 || cb_steps == 4 || cb_steps.is_multiple_of(probe_period));
         if early_narrow_probe {
             let chosen_pad =
                 dp_pad_local_b_shared(max_rank_cnt.saturating_mul(chosen_k + 1), local_cap);
@@ -3854,6 +3929,49 @@ mod tests {
         assert_eq!(
             k_c8, 7,
             "c8 (b_global=64 Narrow-TP4 at K=7) must stay at K=7, got {k_c8}"
+        );
+    }
+
+    #[test]
+    fn c64_cb0_does_not_poison_ctx32k_cb2_carryover() {
+        let mut ctrl = DsparkController::new();
+        // Simulate 100 steps of high-acceptance short-context `c64` (`cb = 0`, greedy, E[7] ~ 5.5).
+        let c64_outcomes: Vec<(usize, usize)> = vec![(7, 7); 12]
+            .into_iter()
+            .chain(vec![(7, 5); 4])
+            .collect();
+        for _ in 0..100 {
+            let _ = ctrl.choose_dp_adaptive_dspark_k_capped(
+                64, 16, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+            );
+            ctrl.observe_dp_batch_acceptance_varlen_cb(&c64_outcomes, 0, false);
+        }
+        assert!(
+            ctrl.expected_committed_tokens_for_cb(7, 0, false) >= 5.5,
+            "c64 cb=0 acceptance should be high"
+        );
+        // Now immediately transition to `ctx32k` (`cb = 2`, 16 agents, greedy):
+        // 1) cb=2 calibrator must remain unpoisoned by c64 (`E[5]` at initial prior, not 5.5+).
+        assert!(
+            ctrl.expected_committed_tokens_for_cb(5, 2, false) < 4.5,
+            "ctx32k cb=2 must NOT inherit c64 cb=0 acceptance, got {:.2}",
+            ctrl.expected_committed_tokens_for_cb(5, 2, false)
+        );
+        // 2) After measuring Wide-DP4 `K=5` (`local_b=24 -> 38ms`), step 2 on `cb=2` MUST trigger
+        //    `early_narrow_probe` to measure Narrow-TP4 `K=3` (`local_b=16`) even though global
+        //    `dp_adaptive_steps` is already > 100!
+        for _ in 0..3 {
+            ctrl.observe_dp_step_bucket(24, 2, 38_000.0);
+        }
+        let k_step1 = ctrl.choose_dp_adaptive_dspark_k_capped(
+            16, 4, 4, 1024, 4096, 2, false, false, DSPARK_DEFAULT_MAX_K,
+        );
+        let k_step2 = ctrl.choose_dp_adaptive_dspark_k_capped(
+            16, 4, 4, 1024, 4096, 2, false, false, DSPARK_DEFAULT_MAX_K,
+        );
+        assert!(
+            k_step1 == 3 || k_step2 == 3,
+            "ctx32k cb=2 must probe Narrow-TP4 K=3 within first 2 steps after c64, got step1={k_step1} step2={k_step2}"
         );
     }
 }
