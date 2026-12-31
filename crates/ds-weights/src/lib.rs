@@ -119,7 +119,7 @@ const ENGRAM_WARM_READ_BUF_BYTES: usize = 8 * 1024 * 1024;
 fn warm_engram_chunk_slice(paths: &[(PathBuf, u64)], chunks: &[(usize, u64, u64)]) -> u64 {
     let mut buf = vec![0u8; ENGRAM_WARM_READ_BUF_BYTES];
     let mut local_read = 0u64;
-    let mut open_fds: Vec<Option<File>> = vec![None; paths.len()];
+    let mut open_fds: Vec<Option<File>> = (0..paths.len()).map(|_| None).collect();
     for &(file_idx, chunk_start, chunk_len) in chunks {
         if open_fds[file_idx].is_none() {
             open_fds[file_idx] = File::open(&paths[file_idx].0).ok();

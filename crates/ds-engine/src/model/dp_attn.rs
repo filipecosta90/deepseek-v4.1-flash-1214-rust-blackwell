@@ -1897,7 +1897,7 @@ impl Gb300ModelRunner {
                             count_i32(ds41::NUM_EXPERTS_PER_TOK),
                             n_loaded,
                             d,
-                            count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                            count_i32(self.expert_layout.local_inter),
                             ds41::SWIGLU_LIMIT,
                             s,
                         )
@@ -1927,7 +1927,7 @@ impl Gb300ModelRunner {
                             count_i32(ds41::NUM_EXPERTS_PER_TOK),
                             n_loaded,
                             d,
-                            count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                            count_i32(self.expert_layout.local_inter),
                             n_slices,
                         ),
                     )
@@ -1944,7 +1944,7 @@ impl Gb300ModelRunner {
                             count_i32(ds41::NUM_EXPERTS_PER_TOK),
                             n_loaded,
                             d,
-                            count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                            count_i32(self.expert_layout.local_inter),
                             n_slices,
                             s,
                         )
@@ -2009,7 +2009,7 @@ impl Gb300ModelRunner {
                             count_i32(ds41::NUM_EXPERTS_PER_TOK),
                             n_loaded,
                             d,
-                            count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                            count_i32(self.expert_layout.local_inter),
                             ds41::SWIGLU_LIMIT,
                             s,
                         )
@@ -2079,7 +2079,7 @@ impl Gb300ModelRunner {
                                 count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                 n_loaded,
                                 d,
-                                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                count_i32(self.expert_layout.local_inter),
                                 blk_off,
                                 n_blks,
                                 s,
@@ -2149,7 +2149,7 @@ impl Gb300ModelRunner {
                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
                         n_loaded,
                         d,
-                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        count_i32(self.expert_layout.local_inter),
                         ds41::SWIGLU_LIMIT,
                         s,
                     )
@@ -2361,7 +2361,7 @@ impl Gb300ModelRunner {
                             count_i32(ds41::NUM_EXPERTS_PER_TOK),
                             n_loaded,
                             d,
-                            count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                            count_i32(self.expert_layout.local_inter),
                             ds41::SWIGLU_LIMIT,
                             s,
                         )
@@ -2616,7 +2616,7 @@ impl Gb300ModelRunner {
                     count_i32(topk),
                     n_loaded,
                     d,
-                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                    count_i32(self.expert_layout.local_inter),
                     ds41::SWIGLU_LIMIT,
                     s,
                 )
@@ -2698,7 +2698,8 @@ impl Gb300ModelRunner {
                     }
                     let la_slot_off = la.lookahead_base_slot + la_bank * la.lookahead_per_bank;
                     // SAFETY: `la_slot_off + la.lookahead_per_bank <= raw_stage_slots` stays strictly inside `stage_slab`.
-                    let la_bank_base = unsafe { stage_slab.as_ptr().add(la_slot_off * super::EXP_STRIDE) };
+                    let la_bank_base =
+                        unsafe { stage_slab.as_ptr().add(la_slot_off * self.expert_layout.stride) };
                     for (u_first, u_last) in group_contiguous_u_runs(&hit_u) {
                         let t_start = cold_meta[1 + ds41::N_ROUTED_EXPERTS + u_first];
                         let t_end = cold_meta[1 + 2 * ds41::N_ROUTED_EXPERTS + u_last];
@@ -2719,7 +2720,7 @@ impl Gb300ModelRunner {
                                     count_i32(topk),
                                     n_loaded,
                                     d,
-                                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                    count_i32(self.expert_layout.local_inter),
                                     ds41::SWIGLU_LIMIT,
                                     s,
                                 )
@@ -2749,7 +2750,7 @@ impl Gb300ModelRunner {
             && !a_bf16_opt.is_null()
             && layer.n_routed_experts == ds41::N_ROUTED_EXPERTS
             && ds41::HIDDEN_SIZE == super::cpu_mxfp4::HIDDEN_DIM
-            && ds41::MOE_INTERMEDIATE_SIZE == super::cpu_mxfp4::MOE_INTER_DIM
+            && self.expert_layout.local_inter == super::cpu_mxfp4::MOE_INTER_DIM
             && super::cold_cpu_split_enabled(self.ep_size);
 
         let (t_cpu_us, t_dma_us) = super::cold_cpu_split_timings_us(self.ep_size);
@@ -2952,25 +2953,26 @@ impl Gb300ModelRunner {
                         }
                         // SAFETY: `bank * bank_slots + b_len <= total_slots <= lookahead_base_slot`
                         // stays strictly inside the normal prefix of `stage_slab`.
+                        let exp_stride = self.expert_layout.stride;
                         let bank_base = unsafe {
-                            stage_slab.as_ptr().add(bank * bank_slots * super::EXP_STRIDE)
+                            stage_slab.as_ptr().add(bank * bank_slots * exp_stride)
                         };
                         for (j, &uva_slot) in uva_slots[..b_len].iter().enumerate() {
                             // SAFETY: disjoint expert slot inside `bank`.
-                            let dst_p = unsafe { bank_base.cast_mut().add(j * super::EXP_STRIDE) };
+                            let dst_p = unsafe { bank_base.cast_mut().add(j * exp_stride) };
                             // SAFETY: live host UVA backing slot inside `uva_slab`.
                             let src_p = unsafe {
                                 uva_slab
                                     .as_ptr()
-                                    .add(crate::nums::dim_usize(uva_slot) * super::EXP_STRIDE)
+                                    .add(crate::nums::dim_usize(uva_slot) * exp_stride)
                             };
                             check_cuda(
-                                // SAFETY: non-overlapping live device and pinned UVA buffers of `EXP_STRIDE` bytes.
+                                // SAFETY: non-overlapping live device and pinned UVA buffers of `exp_stride` bytes.
                                 unsafe {
                                     ffi::ds_cuda_memcpy_h2d(
                                         dst_p.cast(),
                                         src_p.cast(),
-                                        super::EXP_STRIDE,
+                                        exp_stride,
                                         swap_s,
                                     )
                                 },
@@ -2999,7 +3001,7 @@ impl Gb300ModelRunner {
                                         count_i32(topk),
                                         n_loaded,
                                         d,
-                                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                        count_i32(self.expert_layout.local_inter),
                                         ds41::SWIGLU_LIMIT,
                                         s,
                                     )
@@ -3030,7 +3032,7 @@ impl Gb300ModelRunner {
                                         count_i32(topk),
                                         n_loaded,
                                         d,
-                                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                        count_i32(self.expert_layout.local_inter),
                                         ds41::SWIGLU_LIMIT,
                                         s,
                                     )
@@ -3180,24 +3182,25 @@ impl Gb300ModelRunner {
                     la.ev_lookahead_comp_done[next_bank].wait_on(&self.swap_stream)?;
                 }
                 let la_slot_off = la.lookahead_base_slot + next_bank * la.lookahead_per_bank;
+                let exp_stride = self.expert_layout.stride;
                 // SAFETY: `la_slot_off + staged_cnt <= raw_stage_slots` stays strictly inside `stage_slab`.
-                let dst_bank_base = unsafe { stage_slab.as_ptr().add(la_slot_off * super::EXP_STRIDE) };
+                let dst_bank_base = unsafe { stage_slab.as_ptr().add(la_slot_off * exp_stride) };
                 for (j, &uva_slot) in pred_uva_slots[..staged_cnt].iter().enumerate() {
                     // SAFETY: disjoint expert slot inside lookahead bank `next_bank`.
-                    let dst_p = unsafe { dst_bank_base.cast_mut().add(j * super::EXP_STRIDE) };
+                    let dst_p = unsafe { dst_bank_base.cast_mut().add(j * exp_stride) };
                     // SAFETY: live host UVA backing slot inside `next_uva_slab`.
                     let src_p = unsafe {
                         next_uva_slab
                             .as_ptr()
-                            .add(crate::nums::dim_usize(uva_slot) * super::EXP_STRIDE)
+                            .add(crate::nums::dim_usize(uva_slot) * exp_stride)
                     };
                     check_cuda(
-                        // SAFETY: non-overlapping live device and pinned UVA buffers of `EXP_STRIDE` bytes.
+                        // SAFETY: non-overlapping live device and pinned UVA buffers of `exp_stride` bytes.
                         unsafe {
                             ffi::ds_cuda_memcpy_h2d(
                                 dst_p.cast(),
                                 src_p.cast(),
-                                super::EXP_STRIDE,
+                                exp_stride,
                                 swap_s,
                             )
                         },
@@ -3420,7 +3423,7 @@ impl Gb300ModelRunner {
                     count_i32(ds41::NUM_EXPERTS_PER_TOK),
                     n_loaded,
                     d,
-                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                    count_i32(self.expert_layout.local_inter),
                     ds41::SWIGLU_LIMIT,
                     s,
                 )
@@ -3685,7 +3688,7 @@ impl Gb300ModelRunner {
                     count_i32(ds41::NUM_EXPERTS_PER_TOK),
                     n_loaded,
                     d,
-                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                    count_i32(self.expert_layout.local_inter),
                     ds41::SWIGLU_LIMIT,
                     s,
                 )
@@ -4571,7 +4574,7 @@ impl Gb300ModelRunner {
                     count_i32(ds41::NUM_EXPERTS_PER_TOK),
                     n_loaded,
                     d,
-                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                    count_i32(self.expert_layout.local_inter),
                     ds41::SWIGLU_LIMIT,
                     s,
                 )
@@ -8060,7 +8063,7 @@ impl Gb300ModelRunner {
             .as_ref()
             .context("prefill_scratch required for dp_prefill_large_moe_helper")?;
         let d = count_i32(ds41::HIDDEN_SIZE);
-        let inter = count_i32(ds41::MOE_INTERMEDIATE_SIZE);
+        let inter = count_i32(self.expert_layout.local_inter);
         let topk = count_i32(ds41::NUM_EXPERTS_PER_TOK);
         let s = self.stream.raw();
 
@@ -8185,7 +8188,12 @@ impl Gb300ModelRunner {
                 )?;
                 g_off += g_cur;
             }
-            let prefill_nvf4 = unsafe { ffi::ds_moe_prefill_nvfp4_act_mode() };
+            let prefill_nvf4 = if self.expert_layout.local_inter.is_multiple_of(128) {
+                // SAFETY: host-side cached env lookup returning `SAGE_PREFILL_NVFP4_ACT` mode in `0..=2`.
+                unsafe { ffi::ds_moe_prefill_nvfp4_act_mode() }
+            } else {
+                0
+            };
             check_cuda(
                 unsafe {
                     ffi::ds_moe_prefill_mxfp4_forward_mode(

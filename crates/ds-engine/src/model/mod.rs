@@ -1051,6 +1051,149 @@ const EXP_W3_OFF: usize = EXP_W2_SC_OFF + EXP_W2_SC_BYTES;
 const EXP_W3_SC_OFF: usize = EXP_W3_OFF + EXP_W3_BYTES;
 const EXP_STRIDE: usize = EXP_W3_SC_OFF + EXP_W3_SC_BYTES; // 18,800,640 B
 
+/// Exact 256-byte-aligned contiguous byte layout for one routed MXFP4 expert slot
+/// (full `tp_size = 1`, or Wave 41B TP-sliced `tp_size in {2, 4}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ExpertLayout {
+    /// Local expert-TP shard index in `0..tp_size`.
+    pub tp_rank: usize,
+    /// Expert-TP degree (`1`, `2`, or `4`).
+    pub tp_size: usize,
+    /// Local intermediate dimension (`2304 / tp_size`: `2304`, `1152`, or `576`).
+    pub local_inter: usize,
+    /// Byte size of packed `w1` (`[local_inter, 5120/2]`).
+    pub w1_bytes: usize,
+    /// Byte size of `w1` scales (`[local_inter, 5120/32]`).
+    pub w1_sc_bytes: usize,
+    /// Byte size of packed `w2` (`[5120, local_inter/2]`).
+    pub w2_bytes: usize,
+    /// Byte size of `w2` scales (`[5120, local_inter/32]`).
+    pub w2_sc_bytes: usize,
+    /// Byte size of packed `w3` (`[local_inter, 5120/2]`).
+    pub w3_bytes: usize,
+    /// Byte size of `w3` scales (`[local_inter, 5120/32]`).
+    pub w3_sc_bytes: usize,
+    /// Byte offset of `w1` within one expert slot.
+    pub w1_off: usize,
+    /// Byte offset of `w1` scales within one expert slot.
+    pub w1_sc_off: usize,
+    /// Byte offset of `w2` within one expert slot.
+    pub w2_off: usize,
+    /// Byte offset of `w2` scales within one expert slot.
+    pub w2_sc_off: usize,
+    /// Byte offset of `w3` within one expert slot.
+    pub w3_off: usize,
+    /// Byte offset of `w3` scales within one expert slot.
+    pub w3_sc_off: usize,
+    /// Total contiguous byte stride per expert slot.
+    pub stride: usize,
+}
+
+impl ExpertLayout {
+    /// Returns the legacy full un-sliced expert layout (`tp_rank = 0`, `tp_size = 1`).
+    #[must_use]
+    pub(super) const fn full() -> Self {
+        Self::new(0, 1)
+    }
+
+    /// Builds the contiguous byte layout for routed-expert TP shard `(tp_rank, tp_size)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tp_size` is not in `{1, 2, 4}` or if `tp_rank >= tp_size`.
+    #[must_use]
+    pub(super) const fn new(tp_rank: usize, tp_size: usize) -> Self {
+        assert!(
+            tp_size == 1 || tp_size == 2 || tp_size == 4,
+            "ExpertLayout::new requires tp_size to be 1, 2, or 4"
+        );
+        assert!(
+            tp_rank < tp_size,
+            "ExpertLayout::new requires tp_rank < tp_size"
+        );
+        let local_inter = ds41::MOE_INTERMEDIATE_SIZE / tp_size;
+        let w1_bytes = local_inter * (ds41::HIDDEN_SIZE / 2);
+        let w1_sc_bytes = local_inter * (ds41::HIDDEN_SIZE / 32);
+        let w2_bytes = ds41::HIDDEN_SIZE * (local_inter / 2);
+        let w2_sc_bytes = ds41::HIDDEN_SIZE * (local_inter / 32);
+        let w3_bytes = w1_bytes;
+        let w3_sc_bytes = w1_sc_bytes;
+        let w1_off = 0;
+        let w1_sc_off = w1_off + w1_bytes;
+        let w2_off = w1_sc_off + w1_sc_bytes;
+        let w2_sc_off = w2_off + w2_bytes;
+        let w3_off = w2_sc_off + w2_sc_bytes;
+        let w3_sc_off = w3_off + w3_bytes;
+        let stride = w3_sc_off + w3_sc_bytes;
+        Self {
+            tp_rank,
+            tp_size,
+            local_inter,
+            w1_bytes,
+            w1_sc_bytes,
+            w2_bytes,
+            w2_sc_bytes,
+            w3_bytes,
+            w3_sc_bytes,
+            w1_off,
+            w1_sc_off,
+            w2_off,
+            w2_sc_off,
+            w3_off,
+            w3_sc_off,
+            stride,
+        }
+    }
+}
+
+/// Parses `SAGE_EXPERT_TP` against `ep_size`, returning the routed-expert TP factor in `{1, 2, 4}`.
+pub(super) fn parse_expert_tp(raw: Option<&str>, ep_size: usize) -> usize {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return 1;
+    };
+    if s == "0"
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("no")
+    {
+        return 1;
+    }
+    if s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") {
+        return if ep_size >= 4 && ep_size.is_multiple_of(4) {
+            4
+        } else if ep_size >= 2 && ep_size.is_multiple_of(2) {
+            2
+        } else {
+            1
+        };
+    }
+    if let Ok(v) = s.parse::<usize>()
+        && (v == 2 || v == 4)
+    {
+        if ep_size >= v && ep_size.is_multiple_of(v) {
+            return v;
+        }
+        tracing::warn!(
+            raw = s,
+            ep_size,
+            "SAGE_EXPERT_TP={v} requires ep_size >= {v} and ep_size divisible by {v}; falling back to expert_tp=1"
+        );
+        return 1;
+    }
+    tracing::warn!(
+        raw = s,
+        ep_size,
+        "Unrecognized SAGE_EXPERT_TP value; falling back to expert_tp=1"
+    );
+    1
+}
+
+/// Resolves Wave 41B routed-expert TP degree (`1`, `2`, or `4`) from `SAGE_EXPERT_TP`.
+pub(super) fn resolve_expert_tp(ep_size: usize) -> usize {
+    let raw = std::env::var("SAGE_EXPERT_TP").ok();
+    parse_expert_tp(raw.as_deref(), ep_size)
+}
+
 #[derive(Debug)]
 /// The Engram tables of one source layer (layer 1 or layer 14) in Grace-CPU mmap form.
 pub struct EngramLayerWeights {
@@ -2103,7 +2246,7 @@ impl PrefillScratch {
     /// Fails when `max_m` leaves `1..=PREFILL_MAX_M`, and propagates the `HBM3e` allocator error of
     /// any buffer that cannot be sized.
     pub fn alloc(max_m: usize, stream: &CudaStream) -> Result<Self> {
-        Self::alloc_with_ep(max_m, true, 1, stream)
+        Self::alloc_with_ep(max_m, true, 1, EXP_STRIDE, stream)
     }
 
     /// Allocates prefill scratch; when `has_cold_experts == false` (100% GDDR7 EP=N), skips
@@ -2117,7 +2260,7 @@ impl PrefillScratch {
         reason = "boolean flag selects whether cold-expert DMA staging slabs are allocated"
     )]
     pub fn alloc_with_cold(max_m: usize, has_cold_experts: bool, stream: &CudaStream) -> Result<Self> {
-        Self::alloc_with_ep(max_m, has_cold_experts, 1, stream)
+        Self::alloc_with_ep(max_m, has_cold_experts, 1, EXP_STRIDE, stream)
     }
 
     /// Allocates prefill scratch sized for `ep_size`:
@@ -2139,6 +2282,7 @@ impl PrefillScratch {
         max_m: usize,
         has_cold_experts: bool,
         ep_size: usize,
+        exp_stride: usize,
         stream: &CudaStream,
     ) -> Result<Self> {
         ensure!(
@@ -2191,7 +2335,7 @@ impl PrefillScratch {
             // SAFETY: querying CUDA memory info into stack locals.
             let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_pre, &raw mut total_pre) };
             let min_stage = if has_cold_experts {
-                2 * PREFILL_STAGE_MAX_PER_BANK * EXP_STRIDE
+                2 * PREFILL_STAGE_MAX_PER_BANK * exp_stride
             } else {
                 0
             };
@@ -2321,7 +2465,7 @@ impl PrefillScratch {
             let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_b, &raw mut total_b) };
             let avail_stage = free_b.saturating_sub(PREFILL_HBM_RESERVE_BYTES);
 
-            let bank8_bytes = PREFILL_STAGE_MAX_PER_BANK * EXP_STRIDE;
+            let bank8_bytes = PREFILL_STAGE_MAX_PER_BANK * exp_stride;
             let target_banks8 = (avail_stage / bank8_bytes).min(PREFILL_STAGE_MAX_BANKS);
             if target_banks8 >= 2 {
                 for nb in (2..=target_banks8).rev() {
@@ -2335,7 +2479,7 @@ impl PrefillScratch {
             }
             if cold_stage_slab.is_none() {
                 for &per_bank in &[8usize, 4usize, 2usize, 1usize] {
-                    let bytes = 2 * per_bank * EXP_STRIDE;
+                    let bytes = 2 * per_bank * exp_stride;
                     if bytes <= avail_stage
                         && let Ok(buf) = DeviceBuf::<u8>::alloc(bytes) {
                             cold_stage_slab = Some(buf);
@@ -2398,7 +2542,7 @@ impl PrefillScratch {
             0
         };
         let approx_hbm_bytes = est_act_bytes
-            + raw_stage_slots * EXP_STRIDE
+            + raw_stage_slots * exp_stride
             + lookahead_logits_bytes
             + group_slots.len() * per_group_slot_bytes;
 
@@ -3739,6 +3883,8 @@ pub struct Gb300ModelRunner {
     pub ep_rank: usize,
     /// Arbitrary-N SM120 Expert-Parallel world size (`1..=16`, e.g. 4, 7, 9).
     pub ep_size: usize,
+    /// Wave 41B routed-expert TP slice layout (`tp_size in {1, 2, 4}`).
+    pub(super) expert_layout: ExpertLayout,
     /// On worker ranks (`ep_rank > 0`): raw pointers to Rank 0's portable pinned Engram staging & flags.
     pub(super) shared_engram: Option<ep_mesh::SharedEngramPtrs>,
     /// True arbitrary-N DP-Attention (`DP=N` attention + `EP=N` MoE) mode flag.
@@ -3911,19 +4057,58 @@ fn load_fp8_hbm(store: &SafetensorsStore, prefix: &str, stream: &CudaStream) -> 
     })
 }
 
-fn pack_expert_into_slot(store: &SafetensorsStore, ep: &str, dst: &mut [u8]) -> Result<()> {
+pub(super) fn pack_expert_into_slot_with_layout(
+    store: &SafetensorsStore,
+    ep: &str,
+    dst: &mut [u8],
+    layout: ExpertLayout,
+) -> Result<()> {
     let w1 = store.tensor_bytes(&format!("{ep}.w1.weight"))?;
     let s1 = store.tensor_bytes(&format!("{ep}.w1.scale"))?;
     let w2 = store.tensor_bytes(&format!("{ep}.w2.weight"))?;
     let s2 = store.tensor_bytes(&format!("{ep}.w2.scale"))?;
     let w3 = store.tensor_bytes(&format!("{ep}.w3.weight"))?;
     let s3 = store.tensor_bytes(&format!("{ep}.w3.scale"))?;
-    dst[EXP_W1_OFF..EXP_W1_OFF + EXP_W1_BYTES].copy_from_slice(w1);
-    dst[EXP_W1_SC_OFF..EXP_W1_SC_OFF + EXP_W1_SC_BYTES].copy_from_slice(s1);
-    dst[EXP_W2_OFF..EXP_W2_OFF + EXP_W2_BYTES].copy_from_slice(w2);
-    dst[EXP_W2_SC_OFF..EXP_W2_SC_OFF + EXP_W2_SC_BYTES].copy_from_slice(s2);
-    dst[EXP_W3_OFF..EXP_W3_OFF + EXP_W3_BYTES].copy_from_slice(w3);
-    dst[EXP_W3_SC_OFF..EXP_W3_SC_OFF + EXP_W3_SC_BYTES].copy_from_slice(s3);
+    if layout.tp_size == 1 {
+        dst[EXP_W1_OFF..EXP_W1_OFF + EXP_W1_BYTES].copy_from_slice(w1);
+        dst[EXP_W1_SC_OFF..EXP_W1_SC_OFF + EXP_W1_SC_BYTES].copy_from_slice(s1);
+        dst[EXP_W2_OFF..EXP_W2_OFF + EXP_W2_BYTES].copy_from_slice(w2);
+        dst[EXP_W2_SC_OFF..EXP_W2_SC_OFF + EXP_W2_SC_BYTES].copy_from_slice(s2);
+        dst[EXP_W3_OFF..EXP_W3_OFF + EXP_W3_BYTES].copy_from_slice(w3);
+        dst[EXP_W3_SC_OFF..EXP_W3_SC_OFF + EXP_W3_SC_BYTES].copy_from_slice(s3);
+        return Ok(());
+    }
+    let hidden_half = ds41::HIDDEN_SIZE / 2;
+    let hidden_sc = ds41::HIDDEN_SIZE / 32;
+    let r0 = layout.tp_rank * layout.local_inter;
+    let r1 = r0 + layout.local_inter;
+    dst[layout.w1_off..layout.w1_off + layout.w1_bytes]
+        .copy_from_slice(&w1[r0 * hidden_half..r1 * hidden_half]);
+    dst[layout.w1_sc_off..layout.w1_sc_off + layout.w1_sc_bytes]
+        .copy_from_slice(&s1[r0 * hidden_sc..r1 * hidden_sc]);
+
+    let w2_full_row = ds41::MOE_INTERMEDIATE_SIZE / 2;
+    let w2_local_row = layout.local_inter / 2;
+    let w2_col_start = layout.tp_rank * w2_local_row;
+    for row in 0..ds41::HIDDEN_SIZE {
+        let src_off = row * w2_full_row + w2_col_start;
+        let dst_off = layout.w2_off + row * w2_local_row;
+        dst[dst_off..dst_off + w2_local_row].copy_from_slice(&w2[src_off..src_off + w2_local_row]);
+    }
+
+    let s2_full_row = ds41::MOE_INTERMEDIATE_SIZE / 32;
+    let s2_local_row = layout.local_inter / 32;
+    let s2_blk_start = layout.tp_rank * s2_local_row;
+    for row in 0..ds41::HIDDEN_SIZE {
+        let src_off = row * s2_full_row + s2_blk_start;
+        let dst_off = layout.w2_sc_off + row * s2_local_row;
+        dst[dst_off..dst_off + s2_local_row].copy_from_slice(&s2[src_off..src_off + s2_local_row]);
+    }
+
+    dst[layout.w3_off..layout.w3_off + layout.w3_bytes]
+        .copy_from_slice(&w3[r0 * hidden_half..r1 * hidden_half]);
+    dst[layout.w3_sc_off..layout.w3_sc_off + layout.w3_sc_bytes]
+        .copy_from_slice(&s3[r0 * hidden_sc..r1 * hidden_sc]);
     Ok(())
 }
 
@@ -4203,6 +4388,9 @@ fn load_layer_slabs(
     hot_hbm_experts: usize,
     ep_rank: usize,
     ep_size: usize,
+    expert_ep_rank: usize,
+    expert_ep_size: usize,
+    layout: ExpertLayout,
     replicas_per_layer: usize,
     full_shared: bool,
     seed_hits: Option<&[u64]>,
@@ -4214,7 +4402,7 @@ fn load_layer_slabs(
 
     on_phase("Ranking experts for HBM / Grace placement");
     // Cov-EPLB (arXiv:2611.11402) + Wave 23C skew-weighted D'Hondt hot-expert replication:
-    // rank experts by hotness and partition across `ep_size` GPUs via tier-by-tier weight-space
+    // rank experts by hotness and partition across `expert_ep_size` groups via tier-by-tier weight-space
     // cosine-similarity graph coloring, optionally replicating top hot experts into spare VRAM.
     let local_placements: Vec<cov_eplb::LocalExpertPlacement> = if max_experts == ds41::N_ROUTED_EXPERTS
         && let (Ok(bias_bytes), Ok(w_bytes)) = (
@@ -4232,13 +4420,13 @@ fn load_layer_slabs(
             seed_hits,
             max_experts,
             ds41::HIDDEN_SIZE,
-            ep_size,
-            ep_rank,
+            expert_ep_size,
+            expert_ep_rank,
             replicas_per_layer,
         )
-    } else if ep_size > 1 {
+    } else if expert_ep_size > 1 {
         (0..max_experts)
-            .filter(|&pos| pos % ep_size == ep_rank)
+            .filter(|&pos| pos % expert_ep_size == expert_ep_rank)
             .map(|orig_e| cov_eplb::LocalExpertPlacement {
                 orig_e,
                 replica_cnt: 1,
@@ -4264,7 +4452,7 @@ fn load_layer_slabs(
     // 1. Pack hot HBM experts in sequential NVMe disk order `(shard_idx, file_offset)` across 72 Grace cores
     //    into their target `slot_idx` inside pinned staging, then ONE NVLink-C2C H2D copy!
     let hbm_expert_slab = if hbm_exp > 0 {
-        let hbm_bytes = hbm_exp * EXP_STRIDE;
+        let hbm_bytes = hbm_exp * layout.stride;
         on_phase("Reading / packing hot checkpoint weights (Grace staging)");
         let mut hbm_work: Vec<(usize, usize, (usize, usize))> = hbm_ids
             .iter()
@@ -4285,11 +4473,11 @@ fn load_layer_slabs(
             // SAFETY: the view was derived from a live `UVa`/mmap slab of exactly this length, so it covers initialised bytys the slab owns.
             let slot = unsafe {
                 std::slice::from_raw_parts_mut(
-                    addr_ptr_mut::<u8>(stage_base).add(slot_idx * EXP_STRIDE),
-                    EXP_STRIDE,
+                    addr_ptr_mut::<u8>(stage_base).add(slot_idx * layout.stride),
+                    layout.stride,
                 )
             };
-            pack_expert_into_slot(store, &ep, slot)
+            pack_expert_into_slot_with_layout(store, &ep, slot, layout)
         })?;
         // This measures allocation/enqueue on the host, not isolated GPU copy latency:
         // the H2D transfer still overlaps cold packing, and we keep the existing sync below.
@@ -4335,7 +4523,7 @@ fn load_layer_slabs(
     let uva_next_spare_slot = uva_exp;
     let uva_expert_slab = if uva_exp > 0 {
         on_phase("Allocating Grace cold weight slabs");
-        let mut uva_slab = UvaPinnedBuf::<u8>::alloc(uva_total_slots * EXP_STRIDE)?;
+        let mut uva_slab = UvaPinnedBuf::<u8>::alloc(uva_total_slots * layout.stride)?;
         on_phase("Reading / packing cold checkpoint weights (Grace UVA)");
         let mut uva_work: Vec<(usize, usize, (usize, usize))> = uva_ids
             .iter()
@@ -4356,11 +4544,11 @@ fn load_layer_slabs(
             // SAFETY: the view was derived from a live `UVa`/mmap slab of exactly this length, so it covers initialised bytys the slab owns.
             let slot = unsafe {
                 std::slice::from_raw_parts_mut(
-                    addr_ptr_mut::<u8>(uva_base).add(slot_idx * EXP_STRIDE),
-                    EXP_STRIDE,
+                    addr_ptr_mut::<u8>(uva_base).add(slot_idx * layout.stride),
+                    layout.stride,
                 )
             };
-            pack_expert_into_slot(store, &ep, slot)
+            pack_expert_into_slot_with_layout(store, &ep, slot, layout)
         })?;
         for (slot_idx, &orig_e) in uva_ids.iter().enumerate() {
             uva_backing_slot[orig_e] = dim_i16(slot_idx);
@@ -4389,7 +4577,7 @@ fn load_layer_slabs(
         for (slot_idx, entry) in hbm_entries.iter().enumerate() {
             let orig_e = entry.orig_e;
             // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-            let base_ptr = unsafe { base.add(slot_idx * EXP_STRIDE) };
+            let base_ptr = unsafe { base.add(slot_idx * layout.stride) };
             let meta_is_hbm = if entry.replica_cnt > 1 {
                 1 | (i32::from(entry.replica_cnt) << 8) | (i32::from(entry.replica_idx) << 16)
             } else {
@@ -4397,17 +4585,17 @@ fn load_layer_slabs(
             };
             ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w1: unsafe { base_ptr.add(EXP_W1_OFF) },
+                w1: unsafe { base_ptr.add(layout.w1_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w1_scale: unsafe { base_ptr.add(EXP_W1_SC_OFF) },
+                w1_scale: unsafe { base_ptr.add(layout.w1_sc_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w2: unsafe { base_ptr.add(EXP_W2_OFF) },
+                w2: unsafe { base_ptr.add(layout.w2_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w2_scale: unsafe { base_ptr.add(EXP_W2_SC_OFF) },
+                w2_scale: unsafe { base_ptr.add(layout.w2_sc_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w3: unsafe { base_ptr.add(EXP_W3_OFF) },
+                w3: unsafe { base_ptr.add(layout.w3_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w3_scale: unsafe { base_ptr.add(EXP_W3_SC_OFF) },
+                w3_scale: unsafe { base_ptr.add(layout.w3_sc_off) },
                 is_hbm: meta_is_hbm,
             };
         }
@@ -4416,20 +4604,20 @@ fn load_layer_slabs(
         let base = uva_slab.as_ptr();
         for (slot_idx, &orig_e) in uva_ids.iter().enumerate() {
             // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-            let base_ptr = unsafe { base.add(slot_idx * EXP_STRIDE) };
+            let base_ptr = unsafe { base.add(slot_idx * layout.stride) };
             ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w1: unsafe { base_ptr.add(EXP_W1_OFF) },
+                w1: unsafe { base_ptr.add(layout.w1_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w1_scale: unsafe { base_ptr.add(EXP_W1_SC_OFF) },
+                w1_scale: unsafe { base_ptr.add(layout.w1_sc_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w2: unsafe { base_ptr.add(EXP_W2_OFF) },
+                w2: unsafe { base_ptr.add(layout.w2_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w2_scale: unsafe { base_ptr.add(EXP_W2_SC_OFF) },
+                w2_scale: unsafe { base_ptr.add(layout.w2_sc_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w3: unsafe { base_ptr.add(EXP_W3_OFF) },
+                w3: unsafe { base_ptr.add(layout.w3_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w3_scale: unsafe { base_ptr.add(EXP_W3_SC_OFF) },
+                w3_scale: unsafe { base_ptr.add(layout.w3_sc_off) },
                 is_hbm: 0,
             };
         }
@@ -4668,6 +4856,7 @@ impl DsparkState {
 
     #[expect(
         clippy::too_many_lines,
+        clippy::too_many_arguments,
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
     )]
     fn load(
@@ -4675,6 +4864,9 @@ impl DsparkState {
         max_batch: usize,
         ep_rank: usize,
         ep_size: usize,
+        expert_ep_rank: usize,
+        expert_ep_size: usize,
+        layout: ExpertLayout,
         head_vocab_offset: usize,
         head_local_vocab: usize,
         stream: &CudaStream,
@@ -4732,8 +4924,8 @@ impl DsparkState {
         d_batch_confidence.as_mut_slice().fill(1.0);
 
         let n_exp = ds41::DSPARK_N_ROUTED_EXPERTS; // 128
-        let local_n_exp = if ep_size > 1 {
-            (0..n_exp).filter(|pos| pos % ep_size == ep_rank).count()
+        let local_n_exp = if expert_ep_size > 1 {
+            (0..n_exp).filter(|pos| pos % expert_ep_size == expert_ep_rank).count()
         } else {
             n_exp
         };
@@ -4743,11 +4935,14 @@ impl DsparkState {
         let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_b, &raw mut total_b) };
         let reserve_b: usize = 4 * 1024 * 1024 * 1024; // 4 GiB headroom for RoPE + Prefill + KV
         let avail_for_exp = free_b.saturating_sub(reserve_b);
-        let hbm_exp = (avail_for_exp / (ds41::NUM_MTP_LAYERS * EXP_STRIDE)).min(local_n_exp);
+        let hbm_exp = (avail_for_exp / (ds41::NUM_MTP_LAYERS * layout.stride)).min(local_n_exp);
         let uva_exp = local_n_exp.saturating_sub(hbm_exp);
         info!(
             ep_rank,
             ep_size,
+            expert_ep_rank,
+            expert_ep_size,
+            expert_tp = layout.tp_size,
             free_gib = size_f64(free_b) / (1024.0 * 1024.0 * 1024.0),
             hbm_exp,
             local_n_exp,
@@ -4755,7 +4950,7 @@ impl DsparkState {
             uva_exp,
             "DSPARK_EXPERT_PLAN"
         );
-        let mut hbm_staging = UvaPinnedBuf::<u8>::alloc(hbm_exp.max(1) * EXP_STRIDE)?;
+        let mut hbm_staging = UvaPinnedBuf::<u8>::alloc(hbm_exp.max(1) * layout.stride)?;
         let mut layers = Vec::with_capacity(ds41::NUM_MTP_LAYERS);
         for m_lid in 0..ds41::NUM_MTP_LAYERS {
             let p = format!("mtp.{m_lid}");
@@ -4773,11 +4968,11 @@ impl DsparkState {
                     None,
                     n_exp,
                     ds41::HIDDEN_SIZE,
-                    ep_size,
-                    ep_rank,
+                    expert_ep_size,
+                    expert_ep_rank,
                 )
-            } else if ep_size > 1 {
-                (0..n_exp).filter(|&pos| pos % ep_size == ep_rank).collect()
+            } else if expert_ep_size > 1 {
+                (0..n_exp).filter(|&pos| pos % expert_ep_size == expert_ep_rank).collect()
             } else {
                 (0..n_exp).collect()
             };
@@ -4785,14 +4980,14 @@ impl DsparkState {
             let uva_ids = &local_ranked[hbm_ids.len()..];
 
             let hbm_slab = if hbm_exp > 0 {
-                let hbm_bytes = hbm_exp * EXP_STRIDE;
+                let hbm_bytes = hbm_exp * layout.stride;
                 hbm_staging.as_mut_slice()[..hbm_bytes]
-                    .par_chunks_exact_mut(EXP_STRIDE)
+                    .par_chunks_exact_mut(layout.stride)
                     .enumerate()
                     .try_for_each(|(slot_idx, slot)| {
                         let orig_e = hbm_ids[slot_idx];
                         let ep = format!("{p}.ffn.experts.{orig_e}");
-                        pack_expert_into_slot(store, &ep, slot)
+                        pack_expert_into_slot_with_layout(store, &ep, slot, layout)
                     })?;
                 let mut dev = DeviceBuf::<u8>::alloc(hbm_bytes)?;
                 check_cuda(
@@ -4814,14 +5009,14 @@ impl DsparkState {
             };
 
             let uva_slab = if uva_exp > 0 {
-                let mut slab = UvaPinnedBuf::<u8>::alloc(uva_exp * EXP_STRIDE)?;
+                let mut slab = UvaPinnedBuf::<u8>::alloc(uva_exp * layout.stride)?;
                 slab.as_mut_slice()
-                    .par_chunks_exact_mut(EXP_STRIDE)
+                    .par_chunks_exact_mut(layout.stride)
                     .enumerate()
                     .try_for_each(|(slot_idx, slot)| {
                         let orig_e = uva_ids[slot_idx];
                         let ep = format!("{p}.ffn.experts.{orig_e}");
-                        pack_expert_into_slot(store, &ep, slot)
+                        pack_expert_into_slot_with_layout(store, &ep, slot, layout)
                     })?;
                 Some(slab)
             } else {
@@ -4844,20 +5039,20 @@ impl DsparkState {
                 let base = dev.as_ptr();
                 for (slot_idx, &orig_e) in hbm_ids.iter().enumerate() {
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    let bp = unsafe { base.add(slot_idx * EXP_STRIDE) };
+                    let bp = unsafe { base.add(slot_idx * layout.stride) };
                     ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w1: unsafe { bp.add(EXP_W1_OFF) },
+                        w1: unsafe { bp.add(layout.w1_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w1_scale: unsafe { bp.add(EXP_W1_SC_OFF) },
+                        w1_scale: unsafe { bp.add(layout.w1_sc_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w2: unsafe { bp.add(EXP_W2_OFF) },
+                        w2: unsafe { bp.add(layout.w2_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w2_scale: unsafe { bp.add(EXP_W2_SC_OFF) },
+                        w2_scale: unsafe { bp.add(layout.w2_sc_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w3: unsafe { bp.add(EXP_W3_OFF) },
+                        w3: unsafe { bp.add(layout.w3_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w3_scale: unsafe { bp.add(EXP_W3_SC_OFF) },
+                        w3_scale: unsafe { bp.add(layout.w3_sc_off) },
                         is_hbm: 1,
                     };
                 }
@@ -4866,20 +5061,20 @@ impl DsparkState {
                 let base = slab.as_ptr();
                 for (slot_idx, &orig_e) in uva_ids.iter().enumerate() {
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    let bp = unsafe { base.add(slot_idx * EXP_STRIDE) };
+                    let bp = unsafe { base.add(slot_idx * layout.stride) };
                     ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w1: unsafe { bp.add(EXP_W1_OFF) },
+                        w1: unsafe { bp.add(layout.w1_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w1_scale: unsafe { bp.add(EXP_W1_SC_OFF) },
+                        w1_scale: unsafe { bp.add(layout.w1_sc_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w2: unsafe { bp.add(EXP_W2_OFF) },
+                        w2: unsafe { bp.add(layout.w2_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w2_scale: unsafe { bp.add(EXP_W2_SC_OFF) },
+                        w2_scale: unsafe { bp.add(layout.w2_sc_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w3: unsafe { bp.add(EXP_W3_OFF) },
+                        w3: unsafe { bp.add(layout.w3_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w3_scale: unsafe { bp.add(EXP_W3_SC_OFF) },
+                        w3_scale: unsafe { bp.add(layout.w3_sc_off) },
                         is_hbm: 0,
                     };
                 }
@@ -5069,7 +5264,21 @@ impl Gb300ModelRunner {
 
         let mut staging = UvaPinnedBuf::<u8>::alloc(12 * EXP_STRIDE)?;
         let (l0, hbm_exp, uva_exp) = load_layer_slabs(
-            store, 0, 16, 12, 0, 1, 0, false, None, &mut staging, &stream, &mut |_| {},
+            store,
+            0,
+            16,
+            12,
+            0,
+            1,
+            0,
+            1,
+            ExpertLayout::full(),
+            0,
+            false,
+            None,
+            &mut staging,
+            &stream,
+            &mut |_| {},
         )?;
         ensure!(hbm_exp == 12, "probe must have 12 HBM3e experts (75%)");
         ensure!(uva_exp == 4, "probe must have 4 Grace-C2C UVA experts (25%)");
@@ -5194,6 +5403,7 @@ impl Gb300ModelRunner {
             loaded_uva_experts: uva_exp,
             ep_rank: 0,
             ep_size: 1,
+            expert_layout: ExpertLayout::full(),
             shared_engram: None,
             dp_attn_enabled: false,
             dp_shared_full: false,
@@ -5571,8 +5781,22 @@ impl Gb300ModelRunner {
                             local_max_batch > 1024 && per_gpu_total_gib < 110.0;
                         let load_dspark = !disable_dspark_env
                             && (!(low_vram_gpu || high_batch_kv_mode) || force_dspark_env);
+                        let expert_tp = resolve_expert_tp(ep_size);
+                        let expert_ep_size = ep_size / expert_tp;
+                        let expert_ep_rank = ep_rank / expert_tp;
+                        let expert_layout = ExpertLayout::new(ep_rank % expert_tp, expert_tp);
+                        if ep_rank == 0 && expert_tp > 1 {
+                            info!(
+                                ep_size,
+                                expert_tp,
+                                expert_ep_size,
+                                local_inter = expert_layout.local_inter,
+                                stride_bytes = expert_layout.stride,
+                                "MOE_EXPERT_TP_CONFIG"
+                            );
+                        }
                         let local_per_layer_max = (0..ds41::N_ROUTED_EXPERTS)
-                            .filter(|pos| pos % ep_size == ep_rank)
+                            .filter(|pos| pos % expert_ep_size == expert_ep_rank)
                             .count();
                         let total_local_experts = ds41::NUM_HIDDEN_LAYERS * local_per_layer_max;
                         let extra_high_batch_reserve =
@@ -5599,12 +5823,13 @@ impl Gb300ModelRunner {
                                 + full_shared_extra_bytes
                                 + post_reserve,
                         );
-                        let raw_hbm_slots = avail_for_experts / EXP_STRIDE;
+                        let raw_hbm_slots = avail_for_experts / expert_layout.stride;
                         let req_replicas_total = std::env::var("SAGE_EPLB_REPLICA_EXPERTS")
                             .ok()
                             .and_then(|v| v.parse::<usize>().ok())
                             .unwrap_or(0);
                         let local_extra_cap = if ep_size > 1
+                            && expert_tp == 1
                             && req_replicas_total > 0
                             && raw_hbm_slots >= total_local_experts
                         {
@@ -5645,8 +5870,9 @@ impl Gb300ModelRunner {
                             arr
                         };
 
-                        let mut staging =
-                            UvaPinnedBuf::<u8>::alloc(max_local_per_layer.max(1) * EXP_STRIDE)?;
+                        let mut staging = UvaPinnedBuf::<u8>::alloc(
+                            max_local_per_layer.max(1) * expert_layout.stride,
+                        )?;
                         let mut layers = Vec::with_capacity(ds41::NUM_HIDDEN_LAYERS);
                         let mut hbm_total = 0usize;
                         let mut uva_total = 0usize;
@@ -5661,6 +5887,9 @@ impl Gb300ModelRunner {
                                 per_layer_hot[lid],
                                 ep_rank,
                                 ep_size,
+                                expert_ep_rank,
+                                expert_ep_size,
+                                expert_layout,
                                 replicas_per_layer,
                                 dp_shared_full,
                                 seed_ref.map(|c| c[lid].as_slice()),
@@ -5739,6 +5968,9 @@ impl Gb300ModelRunner {
                                 max_batch,
                                 ep_rank,
                                 ep_size,
+                                expert_ep_rank,
+                                expert_ep_size,
+                                expert_layout,
                                 head_vocab_offset,
                                 head_local_vocab,
                                 &stream,
@@ -5803,7 +6035,13 @@ impl Gb300ModelRunner {
                                 candidates.push(512);
                             }
                             for try_m in candidates {
-                                match PrefillScratch::alloc_with_ep(try_m, has_cold, ep_size, &stream) {
+                                match PrefillScratch::alloc_with_ep(
+                                    try_m,
+                                    has_cold,
+                                    ep_size,
+                                    expert_layout.stride,
+                                    &stream,
+                                ) {
                                     Ok(ps) => {
                                         if ep_rank == 0 {
                                             info!(
@@ -6247,6 +6485,7 @@ impl Gb300ModelRunner {
                             loaded_uva_experts: uva_total,
                             ep_rank,
                             ep_size,
+                            expert_layout,
                             shared_engram,
                             dp_attn_enabled,
                             dp_shared_full,

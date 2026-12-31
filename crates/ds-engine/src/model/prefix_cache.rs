@@ -4087,7 +4087,7 @@ impl Gb300ModelRunner {
                 count_i32(ds41::NUM_EXPERTS_PER_TOK),
                 n_loaded,
                 d,
-                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                count_i32(self.expert_layout.local_inter),
                 ds41::SWIGLU_LIMIT,
                 s,
             )

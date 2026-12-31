@@ -12074,4 +12074,347 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end Wave 41B GPU exactness test for EXPERT_TP=4 (inter_dim=576) and EXPERT_TP=2 (inter_dim=1152) across grouped and prefill SM120 MoE kernels"
+    )]
+    fn test_moe_expert_tp4_and_tp2_matches_full_exact() {
+        let _dev = Gb300Device::init().expect("init Blackwell device");
+        let stream = CudaStream::new().expect("stream");
+        let mut rng = SplitMix64(0x41B0_5760_1152_2304);
+
+        let hidden_dim = 5120usize;
+        let full_inter = 2304usize;
+        let n_experts = 8usize;
+        let topk = 2usize;
+        let swiglu_limit = 7.0f32;
+
+        // Ensure sm120_ep_max_tiles allocates tiles for all n_experts even if a multi-GPU P2P test
+        // ran earlier in the same test binary.
+        // SAFETY: updates per-device host tile cap integer.
+        unsafe {
+            ffi::ds_moe_set_ep_max_local_experts(d32(n_experts));
+        }
+
+        let w1_row_bytes = hidden_dim / 2;
+        let w1_sc_row_bytes = hidden_dim / 32;
+        let w2_full_row_bytes = full_inter / 2;
+        let w2_sc_full_row_bytes = full_inter / 32;
+
+        // 1. Build synthetic deterministic MXFP4 experts on host (full_inter = 2304).
+        struct HostExpert {
+            w1: Vec<u8>,
+            w1_sc: Vec<u8>,
+            w2: Vec<u8>,
+            w2_sc: Vec<u8>,
+            w3: Vec<u8>,
+            w3_sc: Vec<u8>,
+        }
+        let mut host_experts = Vec::with_capacity(n_experts);
+        for _ in 0..n_experts {
+            let w1: Vec<u8> = (0..full_inter * w1_row_bytes)
+                .map(|_| rng.next_u8())
+                .collect();
+            let w1_sc: Vec<u8> = (0..full_inter * w1_sc_row_bytes)
+                .map(|_| 119u8 + u8::try_from(rng.next_usize(3)).unwrap())
+                .collect();
+            let w2: Vec<u8> = (0..hidden_dim * w2_full_row_bytes)
+                .map(|_| rng.next_u8())
+                .collect();
+            let w2_sc: Vec<u8> = (0..hidden_dim * w2_sc_full_row_bytes)
+                .map(|_| 120u8 + u8::try_from(rng.next_usize(3)).unwrap())
+                .collect();
+            let w3: Vec<u8> = (0..full_inter * w1_row_bytes)
+                .map(|_| rng.next_u8())
+                .collect();
+            let w3_sc: Vec<u8> = (0..full_inter * w1_sc_row_bytes)
+                .map(|_| 119u8 + u8::try_from(rng.next_usize(3)).unwrap())
+                .collect();
+            host_experts.push(HostExpert {
+                w1,
+                w1_sc,
+                w2,
+                w2_sc,
+                w3,
+                w3_sc,
+            });
+        }
+
+        // Upload full experts (inter_dim = 2304).
+        struct DevExpertBank {
+            _bufs: Vec<[DeviceBuf<u8>; 6]>,
+            ptrs_dev: DeviceBuf<ffi::DsMxfp4ExpertPtrs>,
+        }
+        let upload_shard = |tp: usize, rank: usize| -> DevExpertBank {
+            let local_inter = full_inter / tp;
+            let row_start = rank * local_inter;
+            let w2_col_bytes = local_inter / 2;
+            let w2_col_start = rank * w2_col_bytes;
+            let w2_sc_col_bytes = local_inter / 32;
+            let w2_sc_col_start = rank * w2_sc_col_bytes;
+
+            let mut bufs = Vec::with_capacity(n_experts);
+            let mut ptrs = Vec::with_capacity(n_experts);
+            for exp in &host_experts {
+                // W1/W3: row-sliced [row_start .. row_start + local_inter)
+                let w1_slice = &exp.w1[row_start * w1_row_bytes..(row_start + local_inter) * w1_row_bytes];
+                let w1_sc_slice =
+                    &exp.w1_sc[row_start * w1_sc_row_bytes..(row_start + local_inter) * w1_sc_row_bytes];
+                let w3_slice = &exp.w3[row_start * w1_row_bytes..(row_start + local_inter) * w1_row_bytes];
+                let w3_sc_slice =
+                    &exp.w3_sc[row_start * w1_sc_row_bytes..(row_start + local_inter) * w1_sc_row_bytes];
+
+                // W2/W2_sc: col-sliced per row [w2_col_start .. w2_col_start + w2_col_bytes)
+                let mut w2_shard = Vec::with_capacity(hidden_dim * w2_col_bytes);
+                let mut w2_sc_shard = Vec::with_capacity(hidden_dim * w2_sc_col_bytes);
+                for h in 0..hidden_dim {
+                    let r_off = h * w2_full_row_bytes + w2_col_start;
+                    w2_shard.extend_from_slice(&exp.w2[r_off..r_off + w2_col_bytes]);
+                    let s_off = h * w2_sc_full_row_bytes + w2_sc_col_start;
+                    w2_sc_shard.extend_from_slice(&exp.w2_sc[s_off..s_off + w2_sc_col_bytes]);
+                }
+
+                let w1_d = DeviceBuf::from_slice(w1_slice, &stream).unwrap();
+                let w1_sc_d = DeviceBuf::from_slice(w1_sc_slice, &stream).unwrap();
+                let w2_d = DeviceBuf::from_slice(&w2_shard, &stream).unwrap();
+                let w2_sc_d = DeviceBuf::from_slice(&w2_sc_shard, &stream).unwrap();
+                let w3_d = DeviceBuf::from_slice(w3_slice, &stream).unwrap();
+                let w3_sc_d = DeviceBuf::from_slice(w3_sc_slice, &stream).unwrap();
+                ptrs.push(ffi::DsMxfp4ExpertPtrs {
+                    w1: w1_d.as_ptr(),
+                    w1_scale: w1_sc_d.as_ptr(),
+                    w2: w2_d.as_ptr(),
+                    w2_scale: w2_sc_d.as_ptr(),
+                    w3: w3_d.as_ptr(),
+                    w3_scale: w3_sc_d.as_ptr(),
+                    is_hbm: 1,
+                });
+                bufs.push([w1_d, w1_sc_d, w2_d, w2_sc_d, w3_d, w3_sc_d]);
+            }
+            let ptrs_dev = DeviceBuf::from_slice(&ptrs, &stream).unwrap();
+            DevExpertBank {
+                _bufs: bufs,
+                ptrs_dev,
+            }
+        };
+
+        let full_bank = upload_shard(1, 0);
+        let tp2_banks: Vec<DevExpertBank> = (0..2).map(|r| upload_shard(2, r)).collect();
+        let tp4_banks: Vec<DevExpertBank> = (0..4).map(|r| upload_shard(4, r)).collect();
+        stream.sync().unwrap();
+
+        // Pre-allocate shared activations & workspaces sized for max M = 3072.
+        let max_m = 3072usize;
+        let a_host_all: Vec<u16> = (0..max_m * hidden_dim)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.5)).to_bits())
+            .collect();
+        let a_dev_all = DeviceBuf::from_slice(&a_host_all, &stream).unwrap();
+        let mut a_f16_ws = DeviceBuf::<u16>::alloc(max_m * hidden_dim).unwrap();
+        let mut moe_act_ws = DeviceBuf::<u16>::alloc(max_m * topk * full_inter).unwrap();
+        let mut sub_out_f32 = DeviceBuf::<f32>::alloc(max_m * hidden_dim).unwrap();
+        let mut partial_f32 = DeviceBuf::<f32>::alloc(64 * topk * hidden_dim).unwrap();
+        let mut group_ws = DeviceBuf::<i32>::alloc(16_384).unwrap();
+
+        let make_routes = |m: usize, n_exp_sub: usize| -> (DeviceBuf<i32>, DeviceBuf<f32>) {
+            let mut idx_h = Vec::with_capacity(m * topk);
+            let mut w_h = Vec::with_capacity(m * topk);
+            for t in 0..m {
+                let (e0, e1) = if n_exp_sub == 2 {
+                    (0usize, 1usize)
+                } else if t < 30 && m >= 520 {
+                    // Skew a few tokens onto experts 0 & 1 so large-M runs hit both full M128/M64
+                    // tiles and partial tail tiles (<64 and 65..127).
+                    (0usize, 1usize)
+                } else {
+                    let a = (t * 5 + t / 7) % n_exp_sub;
+                    let b = (a + 1 + (t % (n_exp_sub - 1))) % n_exp_sub;
+                    (a, b)
+                };
+                idx_h.push(d32(e0));
+                idx_h.push(d32(e1));
+                let w0 = 0.55f32 + 0.01f32 * f32::from(u8::try_from(t % 17).unwrap());
+                w_h.push(w0);
+                w_h.push(1.0f32 - w0);
+            }
+            (
+                DeviceBuf::from_slice(&idx_h, &stream).unwrap(),
+                DeviceBuf::from_slice(&w_h, &stream).unwrap(),
+            )
+        };
+
+        let assert_tp_matches = |label: &str, m: usize, tp: usize, full: &[f32], sum: &[f32]| {
+            let n = m * hidden_dim;
+            let mut max_abs = 0.0f32;
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut diff_sq = 0.0f64;
+            for i in 0..n {
+                let a = sum[i];
+                let b = full[i];
+                assert!(
+                    a.is_finite() && b.is_finite(),
+                    "{label} m={m} tp={tp}: non-finite output at idx {i} (sum={a}, full={b})"
+                );
+                max_abs = max_abs.max((a - b).abs());
+                let af = f64::from(a);
+                let bf = f64::from(b);
+                dot += af * bf;
+                na += af * af;
+                nb += bf * bf;
+                let d = af - bf;
+                diff_sq += d * d;
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+            let rel_l2 = diff_sq.sqrt() / nb.sqrt().max(1e-12);
+            assert!(
+                nb.sqrt() > 1.0,
+                "{label} m={m} tp={tp}: degenerate near-zero reference norm {}",
+                nb.sqrt()
+            );
+            assert!(
+                max_abs < 1e-2 && rel_l2 < 1e-3 && cos > 0.9999,
+                "{label} m={m} tp={tp} mismatch: max_abs={max_abs:.6}, rel_l2={rel_l2:.6}, cos={cos:.8}"
+            );
+        };
+
+        // 2. Test ds_moe_grouped_mxfp4_forward for m = 1 (bf_m1), m = 6 & 32 (Swap-AB),
+        //    and (m = 16, n_exp_sub = 2) to explicitly exercise bf_stream!
+        for &(m, n_exp_sub, path_label) in &[
+            (1usize, n_experts, "grouped_bf_m1"),
+            (6usize, n_experts, "grouped_swap_ab_m6"),
+            (16usize, 2usize, "grouped_bf_stream_m16"),
+            (32usize, n_experts, "grouped_swap_ab_m32"),
+        ] {
+            let (idx_d, w_d) = make_routes(m, n_exp_sub);
+            let mut run_grouped = |bank: &DevExpertBank, inter: usize| -> Vec<f32> {
+                sub_out_f32.zero_async(&stream).unwrap();
+                check_cuda(
+                    // SAFETY: all device pointers and workspaces sized for m tokens.
+                    unsafe {
+                        ffi::ds_moe_grouped_mxfp4_forward(
+                            a_dev_all.as_ptr(),
+                            bank.ptrs_dev.as_ptr(),
+                            idx_d.as_ptr(),
+                            w_d.as_ptr(),
+                            moe_act_ws.as_mut_ptr(),
+                            sub_out_f32.as_mut_ptr(),
+                            partial_f32.as_mut_ptr(),
+                            group_ws.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            d32(m),
+                            d32(topk),
+                            d32(n_exp_sub),
+                            d32(hidden_dim),
+                            d32(inter),
+                            swiglu_limit,
+                            stream.raw(),
+                        )
+                    },
+                    path_label,
+                )
+                .unwrap();
+                let mut host = vec![0.0f32; m * hidden_dim];
+                // SAFETY: host length m * hidden_dim <= sub_out_f32 capacity.
+                check_cuda(
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2h(
+                            host.as_mut_ptr().cast(),
+                            sub_out_f32.as_ptr().cast(),
+                            m * hidden_dim * std::mem::size_of::<f32>(),
+                            stream.raw(),
+                        )
+                    },
+                    "d2h_grouped",
+                )
+                .unwrap();
+                stream.sync().unwrap();
+                host
+            };
+
+            let full_out = run_grouped(&full_bank, full_inter);
+            for (tp, banks) in [(2usize, &tp2_banks), (4usize, &tp4_banks)] {
+                let local_inter = full_inter / tp;
+                let mut sum_out = vec![0.0f32; m * hidden_dim];
+                for bank in banks {
+                    let part = run_grouped(bank, local_inter);
+                    for (acc, &v) in sum_out.iter_mut().zip(&part) {
+                        *acc += v;
+                    }
+                }
+                assert_tp_matches(path_label, m, tp, &full_out, &sum_out);
+            }
+        }
+
+        // 3. Test ds_moe_prefill_mxfp4_forward_mode (nvf4_mode=0) across:
+        //    m = 6 (Swap-AB), m = 64 (M64_p64), m = 520 (multi-tile M64_p64), m = 3072 (M128_p64 + dual M64_p64).
+        for &(m, path_label) in &[
+            (6usize, "prefill_swap_ab_m6"),
+            (64usize, "prefill_m64_p64_m64"),
+            (520usize, "prefill_m64_p64_m520"),
+            (3072usize, "prefill_m128_p64_m3072"),
+        ] {
+            let (idx_d, w_d) = make_routes(m, n_experts);
+            let mut run_prefill = |bank: &DevExpertBank, inter: usize| -> Vec<f32> {
+                check_cuda(
+                    // SAFETY: all device pointers and workspaces sized for m <= 3072 tokens.
+                    unsafe {
+                        ffi::ds_moe_prefill_mxfp4_forward_mode(
+                            a_dev_all.as_ptr(),
+                            bank.ptrs_dev.as_ptr(),
+                            std::ptr::null(),
+                            idx_d.as_ptr(),
+                            w_d.as_ptr(),
+                            a_f16_ws.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            moe_act_ws.as_mut_ptr(),
+                            sub_out_f32.as_mut_ptr(),
+                            group_ws.as_mut_ptr(),
+                            d32(m),
+                            d32(topk),
+                            d32(n_experts),
+                            d32(hidden_dim),
+                            d32(inter),
+                            swiglu_limit,
+                            0,
+                            stream.raw(),
+                        )
+                    },
+                    path_label,
+                )
+                .unwrap();
+                let mut host = vec![0.0f32; m * hidden_dim];
+                // SAFETY: host length m * hidden_dim <= sub_out_f32 capacity.
+                check_cuda(
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2h(
+                            host.as_mut_ptr().cast(),
+                            sub_out_f32.as_ptr().cast(),
+                            m * hidden_dim * std::mem::size_of::<f32>(),
+                            stream.raw(),
+                        )
+                    },
+                    "d2h_prefill",
+                )
+                .unwrap();
+                stream.sync().unwrap();
+                host
+            };
+
+            let full_out = run_prefill(&full_bank, full_inter);
+            for (tp, banks) in [(2usize, &tp2_banks), (4usize, &tp4_banks)] {
+                let local_inter = full_inter / tp;
+                let mut sum_out = vec![0.0f32; m * hidden_dim];
+                for bank in banks {
+                    let part = run_prefill(bank, local_inter);
+                    for (acc, &v) in sum_out.iter_mut().zip(&part) {
+                        *acc += v;
+                    }
+                }
+                assert_tp_matches(path_label, m, tp, &full_out, &sum_out);
+            }
+        }
+    }
 }

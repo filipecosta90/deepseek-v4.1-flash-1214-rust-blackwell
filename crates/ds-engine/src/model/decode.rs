@@ -1,6 +1,6 @@
 
 use crate::alined::alined_slice_mut;
-use super::{ensure, Gb300ModelRunner, Result, ds41, save_hot_expert_cache, idx_usize, EXP_STRIDE, pack_expert_into_slot, ffi, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF, check_cuda, GB300_ACTUAL_MAX_CONTEXT_TOKENS, validate_forward_step_inputs, CudaGraphExec, init_rng_state, Context, validate_forward_real_step_inputs, FlightGuard, FlightPhase, FlightSubop, uva_store_release, EngramHasher, UvaPinnedBuf, bf16, EngramFlagGuard, next_uniform_f32, MAX_RUNNER_TOKENS, CudaStream, WINDOW_RING_CAP, LmHeadMode, PROGRESSIVE_LM_HEAD_MAX_M, is_progressive_lm_head_eligible};
+use super::{ensure, Gb300ModelRunner, Result, ds41, save_hot_expert_cache, idx_usize, pack_expert_into_slot_with_layout, ffi, check_cuda, GB300_ACTUAL_MAX_CONTEXT_TOKENS, validate_forward_step_inputs, CudaGraphExec, init_rng_state, Context, validate_forward_real_step_inputs, FlightGuard, FlightPhase, FlightSubop, uva_store_release, EngramHasher, UvaPinnedBuf, bf16, EngramFlagGuard, next_uniform_f32, MAX_RUNNER_TOKENS, CudaStream, WINDOW_RING_CAP, LmHeadMode, PROGRESSIVE_LM_HEAD_MAX_M, is_progressive_lm_head_eligible};
 use crate::nums::{addr_ptr, count_i32, dim_usize, dim_i16, id_usize};
 
 
@@ -37,6 +37,7 @@ impl Gb300ModelRunner {
             return Ok(());
         }
         self.swap_step_clock = self.swap_step_clock.wrapping_add(1);
+        let exp_layout = self.expert_layout;
         let now_step = self.swap_step_clock;
         // Per J-M-Recipes gracetier Card A5 & v26 Card AR6: ~500-step EWMA memory + 3.0x hysteresis
         // eliminates swap-barrier ping-pong thrashing on mixed multi-stream traffic.
@@ -184,9 +185,9 @@ impl Gb300ModelRunner {
                         continue;
                     };
                     let dst_sl = &mut uva_slab_mut.as_mut_slice()
-                        [spare_slot * EXP_STRIDE..(spare_slot + 1) * EXP_STRIDE];
+                        [spare_slot * exp_layout.stride..(spare_slot + 1) * exp_layout.stride];
                     let ep = format!("layers.{lid}.ffn.experts.{e_evict}");
-                    if pack_expert_into_slot(store, &ep, dst_sl).is_err() {
+                    if pack_expert_into_slot_with_layout(store, &ep, dst_sl, exp_layout).is_err() {
                         continue;
                     }
                     layer.uva_backing_slot[e_evict] = dim_i16(spare_slot);
@@ -202,20 +203,21 @@ impl Gb300ModelRunner {
                 let cold_uva_slot = dim_usize(layer.uva_backing_slot[e_cold]);
 
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let evict_uva_base = unsafe { uva_slab.as_ptr().add(evict_uva_slot * EXP_STRIDE) };
+                let evict_uva_base =
+                    unsafe { uva_slab.as_ptr().add(evict_uva_slot * exp_layout.stride) };
                 let ptr_uva = ffi::DsMxfp4ExpertPtrs {
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w1: unsafe { evict_uva_base.add(EXP_W1_OFF) },
+                    w1: unsafe { evict_uva_base.add(exp_layout.w1_off) },
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w1_scale: unsafe { evict_uva_base.add(EXP_W1_SC_OFF) },
+                    w1_scale: unsafe { evict_uva_base.add(exp_layout.w1_sc_off) },
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w2: unsafe { evict_uva_base.add(EXP_W2_OFF) },
+                    w2: unsafe { evict_uva_base.add(exp_layout.w2_off) },
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w2_scale: unsafe { evict_uva_base.add(EXP_W2_SC_OFF) },
+                    w2_scale: unsafe { evict_uva_base.add(exp_layout.w2_sc_off) },
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w3: unsafe { evict_uva_base.add(EXP_W3_OFF) },
+                    w3: unsafe { evict_uva_base.add(exp_layout.w3_off) },
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w3_scale: unsafe { evict_uva_base.add(EXP_W3_SC_OFF) },
+                    w3_scale: unsafe { evict_uva_base.add(exp_layout.w3_sc_off) },
                     is_hbm: 0,
                 };
                 #[expect(
@@ -238,9 +240,11 @@ impl Gb300ModelRunner {
                 }
 
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let dst_hbm_ptr = unsafe { hbm_slab.as_mut_ptr().add(hbm_slot * EXP_STRIDE) };
+                let dst_hbm_ptr =
+                    unsafe { hbm_slab.as_mut_ptr().add(hbm_slot * exp_layout.stride) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let src_uva_ptr = unsafe { uva_slab.as_ptr().add(cold_uva_slot * EXP_STRIDE) };
+                let src_uva_ptr =
+                    unsafe { uva_slab.as_ptr().add(cold_uva_slot * exp_layout.stride) };
                 layer.uva_miss_hits[e_cold] = 0;
                 dma_jobs[started] = (dst_hbm_ptr, src_uva_ptr, lid, e_cold, hbm_slot);
                 started += 1;
@@ -344,9 +348,9 @@ impl Gb300ModelRunner {
                         continue;
                     };
                     let dst_sl = &mut uva_slab_mut.as_mut_slice()
-                        [spare_slot * EXP_STRIDE..(spare_slot + 1) * EXP_STRIDE];
+                        [spare_slot * exp_layout.stride..(spare_slot + 1) * exp_layout.stride];
                     let ep = format!("layers.{lid}.ffn.experts.{e_evict}");
-                    if pack_expert_into_slot(store, &ep, dst_sl).is_err() {
+                    if pack_expert_into_slot_with_layout(store, &ep, dst_sl, exp_layout).is_err() {
                         continue;
                     }
                     layer.uva_backing_slot[e_evict] = dim_i16(spare_slot);
@@ -362,20 +366,21 @@ impl Gb300ModelRunner {
                 let cold_uva_slot = dim_usize(layer.uva_backing_slot[e_cold]);
 
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let evict_uva_base = unsafe { uva_slab.as_ptr().add(evict_uva_slot * EXP_STRIDE) };
+                let evict_uva_base =
+                    unsafe { uva_slab.as_ptr().add(evict_uva_slot * exp_layout.stride) };
                 let ptr_uva = ffi::DsMxfp4ExpertPtrs {
-                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
-                    w1: unsafe { evict_uva_base.add(EXP_W1_OFF) },
-                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
-                    w1_scale: unsafe { evict_uva_base.add(EXP_W1_SC_OFF) },
-                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
-                    w2: unsafe { evict_uva_base.add(EXP_W2_OFF) },
-                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
-                    w2_scale: unsafe { evict_uva_base.add(EXP_W2_SC_OFF) },
-                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
-                    w3: unsafe { evict_uva_base.add(EXP_W3_OFF) },
-                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
-                    w3_scale: unsafe { evict_uva_base.add(EXP_W3_SC_OFF) },
+                    // SAFETY: fixed offset `< exp_layout.stride` stays inside this expert slot.
+                    w1: unsafe { evict_uva_base.add(exp_layout.w1_off) },
+                    // SAFETY: fixed offset `< exp_layout.stride` stays inside this expert slot.
+                    w1_scale: unsafe { evict_uva_base.add(exp_layout.w1_sc_off) },
+                    // SAFETY: fixed offset `< exp_layout.stride` stays inside this expert slot.
+                    w2: unsafe { evict_uva_base.add(exp_layout.w2_off) },
+                    // SAFETY: fixed offset `< exp_layout.stride` stays inside this expert slot.
+                    w2_scale: unsafe { evict_uva_base.add(exp_layout.w2_sc_off) },
+                    // SAFETY: fixed offset `< exp_layout.stride` stays inside this expert slot.
+                    w3: unsafe { evict_uva_base.add(exp_layout.w3_off) },
+                    // SAFETY: fixed offset `< exp_layout.stride` stays inside this expert slot.
+                    w3_scale: unsafe { evict_uva_base.add(exp_layout.w3_sc_off) },
                     is_hbm: 0,
                 };
                 #[expect(
@@ -398,9 +403,11 @@ impl Gb300ModelRunner {
                 }
 
                 // SAFETY: `hbm_slot < hbm_len` stays inside `hbm_slab`.
-                let dst_hbm_ptr = unsafe { hbm_slab.as_mut_ptr().add(hbm_slot * EXP_STRIDE) };
+                let dst_hbm_ptr =
+                    unsafe { hbm_slab.as_mut_ptr().add(hbm_slot * exp_layout.stride) };
                 // SAFETY: `cold_uva_slot` stays inside `uva_slab`.
-                let src_uva_ptr = unsafe { uva_slab.as_ptr().add(cold_uva_slot * EXP_STRIDE) };
+                let src_uva_ptr =
+                    unsafe { uva_slab.as_ptr().add(cold_uva_slot * exp_layout.stride) };
                 layer.uva_miss_hits[e_cold] = 0;
                 dma_jobs[started] = (dst_hbm_ptr, src_uva_ptr, lid, e_cold, hbm_slot);
                 started += 1;
@@ -443,7 +450,7 @@ impl Gb300ModelRunner {
                 },
                 "async_swap_evict_patch",
             )?;
-            // 2. Now launch all 18.8MB H2D copies on swap_stream completely decoupled from self.stream!
+            // 2. Now launch all H2D copies on swap_stream completely decoupled from self.stream!
             for &(dst_hbm_ptr, src_uva_ptr, lid, e_cold, hbm_slot) in &dma_jobs[..started] {
                 check_cuda(
                     // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
@@ -451,7 +458,7 @@ impl Gb300ModelRunner {
                         ffi::ds_cuda_memcpy_h2d(
                             dst_hbm_ptr.cast(),
                             src_uva_ptr.cast(),
-                            EXP_STRIDE,
+                            exp_layout.stride,
                             self.swap_stream.raw(),
                         )
                     },

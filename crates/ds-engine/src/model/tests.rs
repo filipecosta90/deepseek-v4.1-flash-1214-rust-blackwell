@@ -863,7 +863,21 @@
         // and Layer 3 (no indexer, compress_ratio=2 -> REUSES Layer 2's d_active_topk_idxs!).
         let mut staging = UvaPinnedBuf::<u8>::alloc(12 * EXP_STRIDE).expect("staging");
         let (mut l2, _, _) = load_layer_slabs(
-            &store, 2, 16, 12, 0, 1, 0, false, None, &mut staging, &runner.stream, &mut |_| {},
+            &store,
+            2,
+            16,
+            12,
+            0,
+            1,
+            0,
+            1,
+            ExpertLayout::full(),
+            0,
+            false,
+            None,
+            &mut staging,
+            &runner.stream,
+            &mut |_| {},
         )
         .expect("load layer 2");
         l2.compressor = Some(CompressorWeights {
@@ -882,12 +896,40 @@
             kv_src_idx: 0,
         });
         let (l3, _, _) = load_layer_slabs(
-            &store, 3, 16, 12, 0, 1, 0, false, None, &mut staging, &runner.stream, &mut |_| {},
+            &store,
+            3,
+            16,
+            12,
+            0,
+            1,
+            0,
+            1,
+            ExpertLayout::full(),
+            0,
+            false,
+            None,
+            &mut staging,
+            &runner.stream,
+            &mut |_| {},
         )
         .expect("load layer 3");
         assert!(l3.indexer.is_none() && l3.compress_ratio == 2);
         let (mut l8, _, _) = load_layer_slabs(
-            &store, 8, 16, 12, 0, 1, 0, false, None, &mut staging, &runner.stream, &mut |_| {},
+            &store,
+            8,
+            16,
+            12,
+            0,
+            1,
+            0,
+            1,
+            ExpertLayout::full(),
+            0,
+            false,
+            None,
+            &mut staging,
+            &runner.stream,
+            &mut |_| {},
         )
         .expect("load layer 8");
         l8.compressor = Some(CompressorWeights {
@@ -1286,4 +1328,112 @@
             rejected_slot_2_before.as_slice(),
             "next committed token at pos=ring+2 must immediately overwrite rejected ring slot 2"
         );
+    }
+
+    #[test]
+    fn expert_layout_sizes_alignment_and_vram_parity() {
+        let full = ExpertLayout::full();
+        assert_eq!(full, ExpertLayout::new(0, 1), "full() must match new(0, 1)");
+        assert_eq!(
+            full.local_inter,
+            ds41::MOE_INTERMEDIATE_SIZE,
+            "full layout must use full MOE_INTERMEDIATE_SIZE (2304)"
+        );
+        assert_eq!(full.stride, EXP_STRIDE, "full layout stride must equal EXP_STRIDE");
+        assert_eq!(full.stride, 18_800_640, "EXP_STRIDE must be 18,800,640 B");
+
+        for tp_size in [1usize, 2, 4] {
+            for tp_rank in 0..tp_size {
+                let lay = ExpertLayout::new(tp_rank, tp_size);
+                assert_eq!(lay.tp_rank, tp_rank, "tp_rank must round-trip");
+                assert_eq!(lay.tp_size, tp_size, "tp_size must round-trip");
+                assert_eq!(
+                    lay.local_inter,
+                    ds41::MOE_INTERMEDIATE_SIZE / tp_size,
+                    "local_inter must equal 2304 / tp_size"
+                );
+                assert_eq!(lay.w1_off, 0, "w1_off must start at 0");
+                assert_eq!(lay.w1_sc_off, lay.w1_off + lay.w1_bytes, "w1_sc_off must be contiguous");
+                assert_eq!(lay.w2_off, lay.w1_sc_off + lay.w1_sc_bytes, "w2_off must be contiguous");
+                assert_eq!(lay.w2_sc_off, lay.w2_off + lay.w2_bytes, "w2_sc_off must be contiguous");
+                assert_eq!(lay.w3_off, lay.w2_sc_off + lay.w2_sc_bytes, "w3_off must be contiguous");
+                assert_eq!(lay.w3_sc_off, lay.w3_off + lay.w3_bytes, "w3_sc_off must be contiguous");
+                assert_eq!(lay.stride, lay.w3_sc_off + lay.w3_sc_bytes, "stride must equal end of w3_sc");
+                for off in [
+                    lay.w1_off,
+                    lay.w1_sc_off,
+                    lay.w2_off,
+                    lay.w2_sc_off,
+                    lay.w3_off,
+                    lay.w3_sc_off,
+                    lay.stride,
+                ] {
+                    assert_eq!(
+                        off % 256,
+                        0,
+                        "offset {off} for tp_size={tp_size} must be 256B aligned"
+                    );
+                }
+            }
+        }
+
+        let tp2 = ExpertLayout::new(0, 2);
+        let tp4 = ExpertLayout::new(0, 4);
+        assert_eq!(tp2.local_inter, 1152, "TP=2 local_inter must be 1152");
+        assert_eq!(tp2.stride, 9_400_320, "TP=2 stride must be 9,400,320 B");
+        assert_eq!(tp4.local_inter, 576, "TP=4 local_inter must be 576");
+        assert_eq!(tp4.stride, 4_700_160, "TP=4 stride must be 4,700,160 B");
+        assert_eq!(
+            384 * tp4.stride,
+            192 * tp2.stride,
+            "TP=4 (384 local experts) and TP=2xEP=2 (192 local experts) must use identical per-GPU VRAM"
+        );
+        assert_eq!(
+            192 * tp2.stride,
+            96 * full.stride,
+            "TP=2xEP=2 (192 local experts) and legacy EP=4 (96 local experts) must use identical per-GPU VRAM"
+        );
+    }
+
+    #[test]
+    fn parse_expert_tp_edge_cases() {
+        for raw in [None, Some(""), Some("  "), Some("0"), Some("false"), Some("FALSE"), Some("off"), Some("no"), Some(" No ")] {
+            for ep_size in [1usize, 2, 4, 8] {
+                assert_eq!(
+                    parse_expert_tp(raw, ep_size),
+                    1,
+                    "disabled/unset SAGE_EXPERT_TP={raw:?} with ep_size={ep_size} must return 1"
+                );
+            }
+        }
+
+        for raw in [Some("1"), Some("true"), Some("TRUE"), Some("on"), Some(" On ")] {
+            assert_eq!(parse_expert_tp(raw, 4), 4, "auto {raw:?} at ep_size=4 must select TP=4");
+            assert_eq!(parse_expert_tp(raw, 8), 4, "auto {raw:?} at ep_size=8 must select TP=4");
+            assert_eq!(parse_expert_tp(raw, 2), 2, "auto {raw:?} at ep_size=2 must select TP=2");
+            assert_eq!(parse_expert_tp(raw, 6), 2, "auto {raw:?} at ep_size=6 must select TP=2");
+            assert_eq!(parse_expert_tp(raw, 1), 1, "auto {raw:?} at ep_size=1 must fall back to 1");
+            assert_eq!(parse_expert_tp(raw, 3), 1, "auto {raw:?} at ep_size=3 must fall back to 1");
+            assert_eq!(parse_expert_tp(raw, 7), 1, "auto {raw:?} at ep_size=7 must fall back to 1");
+        }
+
+        assert_eq!(parse_expert_tp(Some("2"), 2), 2, "explicit TP=2 valid at ep_size=2");
+        assert_eq!(parse_expert_tp(Some("2"), 4), 2, "explicit TP=2 valid at ep_size=4");
+        assert_eq!(parse_expert_tp(Some("2"), 6), 2, "explicit TP=2 valid at ep_size=6");
+        assert_eq!(parse_expert_tp(Some("2"), 1), 1, "explicit TP=2 invalid at ep_size=1");
+        assert_eq!(parse_expert_tp(Some("2"), 3), 1, "explicit TP=2 invalid at ep_size=3");
+
+        assert_eq!(parse_expert_tp(Some(" 4 "), 4), 4, "explicit TP=4 valid at ep_size=4");
+        assert_eq!(parse_expert_tp(Some("4"), 8), 4, "explicit TP=4 valid at ep_size=8");
+        assert_eq!(parse_expert_tp(Some("4"), 2), 1, "explicit TP=4 invalid at ep_size=2");
+        assert_eq!(parse_expert_tp(Some("4"), 6), 1, "explicit TP=4 invalid at ep_size=6");
+        assert_eq!(parse_expert_tp(Some("4"), 1), 1, "explicit TP=4 invalid at ep_size=1");
+
+        for bad in [Some("3"), Some("8"), Some("abc"), Some("-1")] {
+            assert_eq!(
+                parse_expert_tp(bad, 4),
+                1,
+                "invalid SAGE_EXPERT_TP={bad:?} must fall back to 1"
+            );
+        }
     }

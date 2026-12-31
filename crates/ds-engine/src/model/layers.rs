@@ -1,6 +1,6 @@
 use crate::nums::{count_i32, dim_i16, size_f32};
 
-use super::{Gb300ModelRunner, CudaStream, Result, ds41, check_cuda, ffi, WINDOW_RING_CAP, EXP_STRIDE, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF, LmHeadMode, PROGRESSIVE_LM_HEAD_MAX_M, PROGRESSIVE_LM_HEAD_MAX_CANDS};
+use super::{Gb300ModelRunner, CudaStream, Result, ds41, check_cuda, ffi, WINDOW_RING_CAP, LmHeadMode, PROGRESSIVE_LM_HEAD_MAX_M, PROGRESSIVE_LM_HEAD_MAX_CANDS};
 
 impl Gb300ModelRunner {
     #[inline]
@@ -1830,7 +1830,7 @@ impl Gb300ModelRunner {
                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
                         n_loaded,
                         d,
-                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        count_i32(self.expert_layout.local_inter),
                         ds41::SWIGLU_LIMIT,
                         s,
                     )
@@ -4632,25 +4632,26 @@ impl Gb300ModelRunner {
             let (lid, e_cold, hbm_slot, _) = self
                 .pending_swaps
                 .pop_front()
-                .expect("`pending_swaps` checked non-empty above");            let layer = &mut self.layers[lid];
+                .expect("`pending_swaps` checked non-empty above");            let exp_layout = self.expert_layout;
+            let layer = &mut self.layers[lid];
             let Some(hbm_slab) = layer.hbm_expert_slab.as_ref() else {
                 continue;
             };
             // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-            let hbm_base_ro = unsafe { hbm_slab.as_ptr().add(hbm_slot * EXP_STRIDE) };
+            let hbm_base_ro = unsafe { hbm_slab.as_ptr().add(hbm_slot * exp_layout.stride) };
             let ptr_hbm = ffi::DsMxfp4ExpertPtrs {
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w1: unsafe { hbm_base_ro.add(EXP_W1_OFF) },
-                // SAFETY: the slab base plus this fixed expert byth offset stays inside the slab allocated for `EXP_STRIDE` bythes per expert.
-                w1_scale: unsafe { hbm_base_ro.add(EXP_W1_SC_OFF) },
+                w1: unsafe { hbm_base_ro.add(exp_layout.w1_off) },
+                // SAFETY: the slab base plus this fixed expert byte offset stays inside the slab allocated for `exp_layout.stride` bytes per expert.
+                w1_scale: unsafe { hbm_base_ro.add(exp_layout.w1_sc_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w2: unsafe { hbm_base_ro.add(EXP_W2_OFF) },
-                // SAFETY: the slab base plus this fixed expert byth offset stays inside the slab allocated for `EXP_STRIDE` bythes per expert.
-                w2_scale: unsafe { hbm_base_ro.add(EXP_W2_SC_OFF) },
+                w2: unsafe { hbm_base_ro.add(exp_layout.w2_off) },
+                // SAFETY: the slab base plus this fixed expert byte offset stays inside the slab allocated for `exp_layout.stride` bytes per expert.
+                w2_scale: unsafe { hbm_base_ro.add(exp_layout.w2_sc_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w3: unsafe { hbm_base_ro.add(EXP_W3_OFF) },
-                // SAFETY: the slab base plus this fixed expert byth offset stays inside the slab allocated for `EXP_STRIDE` bythes per expert.
-                w3_scale: unsafe { hbm_base_ro.add(EXP_W3_SC_OFF) },
+                w3: unsafe { hbm_base_ro.add(exp_layout.w3_off) },
+                // SAFETY: the slab base plus this fixed expert byte offset stays inside the slab allocated for `exp_layout.stride` bytes per expert.
+                w3_scale: unsafe { hbm_base_ro.add(exp_layout.w3_sc_off) },
                 is_hbm: 1,
             };
             #[expect(

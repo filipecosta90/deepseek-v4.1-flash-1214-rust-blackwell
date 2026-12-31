@@ -1226,8 +1226,12 @@ impl Gb300ModelRunner {
         // Owner always commits trailing 256-tok window_kv (for decode/next chunk); non-owner also
         // commits when `!is_final` (multi-chunk prefill) OR when retaining a Wave 38A narrow replica!
         let need_win_commit = is_owner || !is_final || retain_narrow_mirror;
-        // SAFETY: host-side cached env lookup returning `SAGE_PREFILL_NVFP4_ACT` mode in `0..=2`.
-        let prefill_nvf4 = unsafe { ffi::ds_moe_prefill_nvfp4_act_mode() };
+        let prefill_nvf4 = if self.expert_layout.local_inter.is_multiple_of(128) {
+            // SAFETY: host-side cached env lookup returning `SAGE_PREFILL_NVFP4_ACT` mode in `0..=2`.
+            unsafe { ffi::ds_moe_prefill_nvfp4_act_mode() }
+        } else {
+            0
+        };
         let swap = self.swap_stream.raw();
         let h_hc_bytes = prefill.h_hc.len() * std::mem::size_of::<u16>();
 
@@ -2719,7 +2723,7 @@ impl Gb300ModelRunner {
                     // (strictly disjoint from live `h_a[0..cp_total_my_k)`!).
                     let moe_act_need_bytes = (strip_k
                         * ds41::NUM_EXPERTS_PER_TOK
-                        * (ds41::MOE_INTERMEDIATE_SIZE + ds41::MOE_INTERMEDIATE_SIZE / 32))
+                        * (self.expert_layout.local_inter + self.expert_layout.local_inter / 32))
                         .next_multiple_of(256);
                     let local_routed_need_bytes =
                         (my_k * d_u * std::mem::size_of::<u16>()).next_multiple_of(256);
@@ -2760,7 +2764,7 @@ impl Gb300ModelRunner {
                                     topk_e,
                                     count_i32(layer.n_routed_experts),
                                     d,
-                                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                    count_i32(self.expert_layout.local_inter),
                                     ds41::SWIGLU_LIMIT,
                                     0,
                                     0,
@@ -2794,7 +2798,7 @@ impl Gb300ModelRunner {
                                         topk_e,
                                         count_i32(layer.n_routed_experts),
                                         d,
-                                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                        count_i32(self.expert_layout.local_inter),
                                         blk_off,
                                         n_blks,
                                         s,
@@ -2877,7 +2881,7 @@ impl Gb300ModelRunner {
                                     topk_e,
                                     count_i32(layer.n_routed_experts),
                                     d,
-                                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                    count_i32(self.expert_layout.local_inter),
                                     ds41::SWIGLU_LIMIT,
                                     prefill_nvf4,
                                     prequant_nvfp4,
@@ -2900,7 +2904,7 @@ impl Gb300ModelRunner {
                                     topk_e,
                                     count_i32(layer.n_routed_experts),
                                     d,
-                                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                    count_i32(self.expert_layout.local_inter),
                                     1,
                                     prefill_nvf4,
                                     s,
@@ -4474,7 +4478,7 @@ impl Gb300ModelRunner {
                         topk_e,
                         count_i32(layer.n_routed_experts),
                         d,
-                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        count_i32(self.expert_layout.local_inter),
                         ds41::SWIGLU_LIMIT,
                         prefill_nvf4,
                         s,

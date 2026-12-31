@@ -585,7 +585,7 @@ impl Gb300ModelRunner {
                             count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
                             count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
                             d,
-                            count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                            count_i32(self.expert_layout.local_inter),
                             ds41::SWIGLU_LIMIT,
                             s,
                         )
@@ -731,7 +731,7 @@ impl Gb300ModelRunner {
                         count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
                         count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
                         d,
-                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        count_i32(self.expert_layout.local_inter),
                         ds41::SWIGLU_LIMIT,
                         s,
                     )
@@ -2036,7 +2036,11 @@ impl Gb300ModelRunner {
                 // for `b > 16` or `ep_size > 1`, writes `bs.sub_out_f32` (`[40, 5120]`).
                 unsafe {
                     ffi::ds_moe_grouped_mxfp4_forward(
-                        std::ptr::null(),
+                        if use_small_b {
+                            std::ptr::null()
+                        } else {
+                            bs.h_norm.as_ptr()
+                        },
                         layer.expert_ptr_table.as_ptr(),
                         bs.moe_indices.as_ptr(),
                         bs.moe_weights.as_ptr(),
@@ -2053,7 +2057,7 @@ impl Gb300ModelRunner {
                         count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
                         count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
                         d,
-                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        count_i32(self.expert_layout.local_inter),
                         ds41::SWIGLU_LIMIT,
                         s,
                     )
@@ -3217,7 +3221,7 @@ impl Gb300ModelRunner {
                                 count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
                                 count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
                                 d,
-                                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                count_i32(self.expert_layout.local_inter),
                                 ds41::SWIGLU_LIMIT,
                                 s,
                             )
@@ -3243,7 +3247,7 @@ impl Gb300ModelRunner {
                                     count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
                                     count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
                                     d,
-                                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                    count_i32(self.expert_layout.local_inter),
                                     blk_off,
                                     n_blks,
                                     s,
@@ -3286,7 +3290,7 @@ impl Gb300ModelRunner {
                                 count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
                                 count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
                                 d,
-                                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                count_i32(self.expert_layout.local_inter),
                                 ds41::SWIGLU_LIMIT,
                                 s,
                             )
@@ -3442,7 +3446,7 @@ impl Gb300ModelRunner {
                             count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
                             count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
                             d,
-                            count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                            count_i32(self.expert_layout.local_inter),
                             ds41::SWIGLU_LIMIT,
                             s,
                         )

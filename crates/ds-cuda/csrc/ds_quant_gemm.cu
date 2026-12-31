@@ -4195,6 +4195,108 @@ struct alignas(128) Sm120PrefillSmem {
     float   s_wt[64];          //    256 B
 };                             // Total: 41,216 B (~40.25 KiB -> 2 CTAs/SM!)
 
+__device__ __forceinline__ void sm120_load_sf4_into_smem(
+    uint8_t* dst4, const uint8_t* src_row, int kb_base, int k_blks) {
+    if ((k_blks & 3) == 0 && kb_base + 4 <= k_blks) {
+        cp_async_ca_4(dst4, src_row + kb_base);
+    } else {
+        const uint16_t lo = (kb_base + 2 <= k_blks)
+            ? __ldg(reinterpret_cast<const uint16_t*>(src_row + kb_base))
+            : 0x7F7Fu;
+        const uint16_t hi = (kb_base + 4 <= k_blks)
+            ? __ldg(reinterpret_cast<const uint16_t*>(src_row + kb_base + 2))
+            : 0x7F7Fu;
+        *reinterpret_cast<uint32_t*>(dst4) =
+            static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+    }
+}
+
+__device__ __forceinline__ void sm120_load_sf8_into_smem(
+    uint8_t* dst8, const uint8_t* src_row, int kb_base, int k_blks) {
+    if ((k_blks & 7) == 0 && kb_base + 8 <= k_blks) {
+        cp_async_ca_8(dst8, src_row + kb_base);
+    } else if ((k_blks & 3) == 0) {
+        const uint32_t w0 = (kb_base + 4 <= k_blks)
+            ? __ldg(reinterpret_cast<const uint32_t*>(src_row + kb_base))
+            : 0x7F7F7F7Fu;
+        const uint32_t w1 = (kb_base + 8 <= k_blks)
+            ? __ldg(reinterpret_cast<const uint32_t*>(src_row + kb_base + 4))
+            : 0x7F7F7F7Fu;
+        *reinterpret_cast<uint2*>(dst8) = make_uint2(w0, w1);
+    } else {
+        const uint16_t h0 = (kb_base + 2 <= k_blks)
+            ? __ldg(reinterpret_cast<const uint16_t*>(src_row + kb_base))
+            : 0x7F7Fu;
+        const uint16_t h1 = (kb_base + 4 <= k_blks)
+            ? __ldg(reinterpret_cast<const uint16_t*>(src_row + kb_base + 2))
+            : 0x7F7Fu;
+        const uint16_t h2 = (kb_base + 6 <= k_blks)
+            ? __ldg(reinterpret_cast<const uint16_t*>(src_row + kb_base + 4))
+            : 0x7F7Fu;
+        const uint16_t h3 = (kb_base + 8 <= k_blks)
+            ? __ldg(reinterpret_cast<const uint16_t*>(src_row + kb_base + 6))
+            : 0x7F7Fu;
+        *reinterpret_cast<uint2*>(dst8) = make_uint2(
+            static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16),
+            static_cast<uint32_t>(h2) | (static_cast<uint32_t>(h3) << 16));
+    }
+}
+
+__device__ __forceinline__ void sm120_stage_slot_ptrs(
+    const uint8_t* stage_bank_base,
+    int slot,
+    int hidden_dim,
+    int inter_dim,
+    const uint8_t*& w1,
+    const uint8_t*& w1_sc,
+    const uint8_t*& w2,
+    const uint8_t*& w2_sc,
+    const uint8_t*& w3,
+    const uint8_t*& w3_sc) {
+    const size_t w1_bytes = static_cast<size_t>(inter_dim) * static_cast<size_t>(hidden_dim >> 1);
+    const size_t w1_sc_bytes = static_cast<size_t>(inter_dim) * static_cast<size_t>(hidden_dim >> 5);
+    const size_t w2_bytes = static_cast<size_t>(hidden_dim) * static_cast<size_t>(inter_dim >> 1);
+    const size_t w2_sc_bytes = static_cast<size_t>(hidden_dim) * static_cast<size_t>(inter_dim >> 5);
+    const size_t w3_bytes = w1_bytes;
+    const size_t w3_sc_bytes = w1_sc_bytes;
+    const size_t stride = w1_bytes + w1_sc_bytes + w2_bytes + w2_sc_bytes + w3_bytes + w3_sc_bytes;
+    const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * stride;
+    w1 = eb;
+    w1_sc = w1 + w1_bytes;
+    w2 = w1_sc + w1_sc_bytes;
+    w2_sc = w2 + w2_bytes;
+    w3 = w2_sc + w2_sc_bytes;
+    w3_sc = w3 + w3_bytes;
+}
+
+__device__ __forceinline__ void sm120_stage_slot_w13_ptrs(
+    const uint8_t* stage_bank_base,
+    int slot,
+    int hidden_dim,
+    int inter_dim,
+    const uint8_t*& w1,
+    const uint8_t*& w1_sc,
+    const uint8_t*& w3,
+    const uint8_t*& w3_sc) {
+    const uint8_t *unused_w2, *unused_w2_sc;
+    sm120_stage_slot_ptrs(
+        stage_bank_base, slot, hidden_dim, inter_dim,
+        w1, w1_sc, unused_w2, unused_w2_sc, w3, w3_sc);
+}
+
+__device__ __forceinline__ void sm120_stage_slot_w2_ptrs(
+    const uint8_t* stage_bank_base,
+    int slot,
+    int hidden_dim,
+    int inter_dim,
+    const uint8_t*& w2,
+    const uint8_t*& w2_sc) {
+    const uint8_t *unused_w1, *unused_w1_sc, *unused_w3, *unused_w3_sc;
+    sm120_stage_slot_ptrs(
+        stage_bank_base, slot, hidden_dim, inter_dim,
+        unused_w1, unused_w1_sc, w2, w2_sc, unused_w3, unused_w3_sc);
+}
+
 // SM120 MoE W13+SwiGLU v2:
 // - Single-K-loop fused W1+W3: reads a_fp8/a_sf ONCE per K-tile (2x fewer HBM reads!),
 //   double-buffering s_a[0/1] while pipelining s_b[0]=W1 and s_b[1]=W3 in exact 40.25 KiB SMEM (2 CTAs/SM!).
@@ -4243,11 +4345,8 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w13_swiglu_sm120_kernel(
                 break;
             }
         }
-        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
-        w1_base = eb + PREFILL_EXP_W1_OFF;
-        w1_sc_base = eb + PREFILL_EXP_W1_SC_OFF;
-        w3_base = eb + PREFILL_EXP_W3_OFF;
-        w3_sc_base = eb + PREFILL_EXP_W3_SC_OFF;
+        sm120_stage_slot_w13_ptrs(
+            stage_bank_base, slot, k, inter_dim, w1_base, w1_sc_base, w3_base, w3_sc_base);
     } else {
         DsMxfp4ExpertPtrs ep = experts[e];
         if (ep.w1 == nullptr) return;
@@ -4590,9 +4689,7 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w2_sm120_kernel(
                 break;
             }
         }
-        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
-        w2_base = eb + PREFILL_EXP_W2_OFF;
-        w2_sc_base = eb + PREFILL_EXP_W2_SC_OFF;
+        sm120_stage_slot_w2_ptrs(stage_bank_base, slot, hidden_dim, inter_dim, w2_base, w2_sc_base);
     } else {
         DsMxfp4ExpertPtrs ep = experts[e];
         if (ep.w2 == nullptr) {
@@ -4640,7 +4737,7 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w2_sm120_kernel(
     __syncthreads();
 
     int k_blks = inter_dim >> 5;
-    int num_tiles_k = inter_dim >> 7;
+    int num_tiles_k = (inter_dim + 127) >> 7;
     int k_half = inter_dim >> 1;
 
     int ar0 = tid >> 3;
@@ -4648,38 +4745,51 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w2_sm120_kernel(
     int br0 = tid >> 2;
     int bc16 = (tid & 3) << 4;
 
-    const uint64_t policy_ef = sm120_l2_policy_evict_first();
-    const uint64_t policy_el = sm120_l2_policy_evict_last();
-
     auto issue_tile = [&](int tile, int stg) {
         int kb_base = tile << 2;
         int k_byte = tile << 7;
         int kh_byte = tile << 6;
         if (ar0 < count) {
-            cp_async_16(&sm.s_a[stg][ar0][ac16], act_fp8 + static_cast<size_t>(offset + ar0) * inter_dim + k_byte + ac16);
+            if (k_byte + ac16 < inter_dim) {
+                cp_async_16(&sm.s_a[stg][ar0][ac16], act_fp8 + static_cast<size_t>(offset + ar0) * inter_dim + k_byte + ac16);
+            } else {
+                *reinterpret_cast<uint4*>(&sm.s_a[stg][ar0][ac16]) = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
         if (ar0 + 32 < count) {
-            cp_async_16(&sm.s_a[stg][ar0 + 32][ac16], act_fp8 + static_cast<size_t>(offset + ar0 + 32) * inter_dim + k_byte + ac16);
+            if (k_byte + ac16 < inter_dim) {
+                cp_async_16(&sm.s_a[stg][ar0 + 32][ac16], act_fp8 + static_cast<size_t>(offset + ar0 + 32) * inter_dim + k_byte + ac16);
+            } else {
+                *reinterpret_cast<uint4*>(&sm.s_a[stg][ar0 + 32][ac16]) = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
         int gn0 = block_n + br0;
         int gn1 = block_n + br0 + 64;
-        if (gn0 < hidden_dim) {
+        if (gn0 < hidden_dim && kh_byte + bc16 < k_half) {
             cp_async_16_cg(&sm.s_b[stg][br0][bc16], w2_base + static_cast<size_t>(gn0) * k_half + kh_byte + bc16);
+        } else {
+            *reinterpret_cast<uint4*>(&sm.s_b[stg][br0][bc16]) = make_uint4(0u, 0u, 0u, 0u);
         }
-        if (gn1 < hidden_dim) {
+        if (gn1 < hidden_dim && kh_byte + bc16 < k_half) {
             cp_async_16_cg(&sm.s_b[stg][br0 + 64][bc16], w2_base + static_cast<size_t>(gn1) * k_half + kh_byte + bc16);
+        } else {
+            *reinterpret_cast<uint4*>(&sm.s_b[stg][br0 + 64][bc16]) = make_uint4(0u, 0u, 0u, 0u);
         }
         if (tid < count) {
-            cp_async_4_ca_el(&sm.s_sfa[stg][tid][0],
-                          act_sf + static_cast<size_t>(offset + tid) * k_blks + kb_base,
-                          policy_el);
+            sm120_load_sf4_into_smem(
+                &sm.s_sfa[stg][tid][0],
+                act_sf + static_cast<size_t>(offset + tid) * k_blks,
+                kb_base,
+                k_blks);
         }
         if (tid < 128) {
             int gn = block_n + tid;
             if (gn < hidden_dim) {
-                cp_async_4_ca_ef(&sm.s_sfb[stg][tid][0],
-                              w2_sc_base + static_cast<size_t>(gn) * k_blks + kb_base,
-                              policy_ef);
+                sm120_load_sf4_into_smem(
+                    &sm.s_sfb[stg][tid][0],
+                    w2_sc_base + static_cast<size_t>(gn) * k_blks,
+                    kb_base,
+                    k_blks);
             } else {
                 *reinterpret_cast<uint32_t*>(&sm.s_sfb[stg][tid][0]) = 0x7F7F7F7Fu;
             }
@@ -4983,11 +5093,8 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w13_nvf4_sm120_kernel(
                 break;
             }
         }
-        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
-        w1_base = eb + PREFILL_EXP_W1_OFF;
-        w1_sc_base = eb + PREFILL_EXP_W1_SC_OFF;
-        w3_base = eb + PREFILL_EXP_W3_OFF;
-        w3_sc_base = eb + PREFILL_EXP_W3_SC_OFF;
+        sm120_stage_slot_w13_ptrs(
+            stage_bank_base, slot, k, inter_dim, w1_base, w1_sc_base, w3_base, w3_sc_base);
     } else {
         DsMxfp4ExpertPtrs ep = experts[e];
         if (ep.w1 == nullptr) return;
@@ -5453,9 +5560,7 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w2_nvf4_sm120_kernel(
                 break;
             }
         }
-        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
-        w2_base = eb + PREFILL_EXP_W2_OFF;
-        w2_sc_base = eb + PREFILL_EXP_W2_SC_OFF;
+        sm120_stage_slot_w2_ptrs(stage_bank_base, slot, hidden_dim, inter_dim, w2_base, w2_sc_base);
     } else {
         DsMxfp4ExpertPtrs ep = experts[e];
         if (ep.w2 == nullptr) {
@@ -5958,9 +6063,8 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w13_swiglu_sm120_m128_kern
         for (int i = 0; i < 16; ++i) {
             if (se_map.se[i] == e) { slot = i; break; }
         }
-        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
-        w1_base = eb + PREFILL_EXP_W1_OFF; w1_sc_base = eb + PREFILL_EXP_W1_SC_OFF;
-        w3_base = eb + PREFILL_EXP_W3_OFF; w3_sc_base = eb + PREFILL_EXP_W3_SC_OFF;
+        sm120_stage_slot_w13_ptrs(
+            stage_bank_base, slot, k, inter_dim, w1_base, w1_sc_base, w3_base, w3_sc_base);
     } else {
         DsMxfp4ExpertPtrs ep = experts[e];
         if (ep.w1 == nullptr) return;
@@ -6190,31 +6294,43 @@ __device__ __forceinline__ void sm120_m128_w2_k_loop(
         for (int r_blk = 0; r_blk < 128; r_blk += 32) {
             const int r = ar0 + r_blk;
             if (FULL_M || r < count) {
-                cp_async_16(
-                    &sm.pipe.s_a[stg][r][ac16_swz], act_fp8 + static_cast<size_t>(offset + r) * inter_dim + k_byte + ac16);
+                if (k_byte + ac16 < inter_dim) {
+                    cp_async_16(
+                        &sm.pipe.s_a[stg][r][ac16_swz], act_fp8 + static_cast<size_t>(offset + r) * inter_dim + k_byte + ac16);
+                } else {
+                    *reinterpret_cast<uint4*>(&sm.pipe.s_a[stg][r][ac16_swz]) = make_uint4(0u, 0u, 0u, 0u);
+                }
             }
         }
-        if (gn0 < hidden_dim) {
+        if (gn0 < hidden_dim && kh_byte + bc16 < k_half) {
             cp_async_16_cg(
                 &sm.pipe.s_b[stg][br0][bc16_swz], w2_base + static_cast<size_t>(gn0) * k_half + kh_byte + bc16);
+        } else {
+            *reinterpret_cast<uint4*>(&sm.pipe.s_b[stg][br0][bc16_swz]) = make_uint4(0u, 0u, 0u, 0u);
         }
-        if (gn1 < hidden_dim) {
+        if (gn1 < hidden_dim && kh_byte + bc16 < k_half) {
             cp_async_16_cg(
                 &sm.pipe.s_b[stg][br0 + 64][bc16_swz], w2_base + static_cast<size_t>(gn1) * k_half + kh_byte + bc16);
+        } else {
+            *reinterpret_cast<uint4*>(&sm.pipe.s_b[stg][br0 + 64][bc16_swz]) = make_uint4(0u, 0u, 0u, 0u);
         }
         if (tid < 128) {
             if (FULL_M || tid < count) {
-                cp_async_ca_4(
+                sm120_load_sf4_into_smem(
                     &sm.pipe.s_sfa[stg][tid][0],
-                    act_sf + static_cast<size_t>(offset + tid) * k_blks + kb_base);
+                    act_sf + static_cast<size_t>(offset + tid) * k_blks,
+                    kb_base,
+                    k_blks);
             }
         } else {
             const int bi = tid - 128;
             const int gn = block_n + bi;
             if (gn < hidden_dim) {
-                cp_async_ca_4(
+                sm120_load_sf4_into_smem(
                     &sm.pipe.s_sfb[stg][bi][0],
-                    w2_sc_base + static_cast<size_t>(gn) * k_blks + kb_base);
+                    w2_sc_base + static_cast<size_t>(gn) * k_blks,
+                    kb_base,
+                    k_blks);
             } else {
                 *reinterpret_cast<uint32_t*>(&sm.pipe.s_sfb[stg][bi][0]) = 0x7F7F7F7Fu;
             }
@@ -6358,8 +6474,7 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w2_sm120_m128_kernel(
         for (int i = 0; i < 16; ++i) {
             if (se_map.se[i] == e) { slot = i; break; }
         }
-        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
-        w2_base = eb + PREFILL_EXP_W2_OFF; w2_sc_base = eb + PREFILL_EXP_W2_SC_OFF;
+        sm120_stage_slot_w2_ptrs(stage_bank_base, slot, hidden_dim, inter_dim, w2_base, w2_sc_base);
     } else {
         DsMxfp4ExpertPtrs ep = experts[e];
         if (ep.w2 == nullptr) {
@@ -6410,7 +6525,7 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w2_sm120_m128_kernel(
     __syncthreads();
 
     const int k_blks = inter_dim >> 5;
-    const int num_tiles_k = inter_dim >> 7;
+    const int num_tiles_k = (inter_dim + 127) >> 7;
     const int k_half = inter_dim >> 1;
 
     const uint64_t policy_ef = sm120_l2_policy_evict_first();
@@ -6824,9 +6939,8 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w13_swiglu_sm120_m128_p64_
         for (int i = 0; i < 16; ++i) {
             if (se_map.se[i] == e) { slot = i; break; }
         }
-        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
-        w1_base = eb + PREFILL_EXP_W1_OFF; w1_sc_base = eb + PREFILL_EXP_W1_SC_OFF;
-        w3_base = eb + PREFILL_EXP_W3_OFF; w3_sc_base = eb + PREFILL_EXP_W3_SC_OFF;
+        sm120_stage_slot_w13_ptrs(
+            stage_bank_base, slot, k, inter_dim, w1_base, w1_sc_base, w3_base, w3_sc_base);
     } else {
         DsMxfp4ExpertPtrs ep = experts[e];
         if (ep.w1 == nullptr) return;
@@ -7050,28 +7164,38 @@ __device__ __forceinline__ void sm120_m128_w2_p64_k_loop(
         for (int r_blk = 0; r_blk < 128; r_blk += 32) {
             const int r = ar0 + r_blk;
             if (FULL_M || r < count) {
-                cp_async_16(
-                    &sm.pipe.s_a[stg][r][ac16_swz], act_fp8 + static_cast<size_t>(offset + r) * inter_dim + k_byte + ac16);
+                if (k_byte + ac16 < inter_dim) {
+                    cp_async_16(
+                        &sm.pipe.s_a[stg][r][ac16_swz], act_fp8 + static_cast<size_t>(offset + r) * inter_dim + k_byte + ac16);
+                } else {
+                    *reinterpret_cast<uint4*>(&sm.pipe.s_a[stg][r][ac16_swz]) = make_uint4(0u, 0u, 0u, 0u);
+                }
             }
             const int gn = block_n + r;
-            if (gn < hidden_dim) {
+            if (gn < hidden_dim && kh_byte + bc8 < k_half) {
                 cp_async_ca_8(
                     &sm.pipe.s_b_p64[stg][r][ac16_swz], w2_base + static_cast<size_t>(gn) * k_half + kh_byte + bc8);
+            } else {
+                *reinterpret_cast<uint64_t*>(&sm.pipe.s_b_p64[stg][r][ac16_swz]) = 0ull;
             }
         }
         if (tid < 128) {
             if (FULL_M || tid < count) {
-                cp_async_ca_4(
+                sm120_load_sf4_into_smem(
                     &sm.pipe.s_sfa[stg][tid][0],
-                    act_sf + static_cast<size_t>(offset + tid) * k_blks + kb_base);
+                    act_sf + static_cast<size_t>(offset + tid) * k_blks,
+                    kb_base,
+                    k_blks);
             }
         } else {
             const int bi = tid - 128;
             const int gn = block_n + bi;
             if (gn < hidden_dim) {
-                cp_async_ca_4(
+                sm120_load_sf4_into_smem(
                     &sm.pipe.s_sfb[stg][bi][0],
-                    w2_sc_base + static_cast<size_t>(gn) * k_blks + kb_base);
+                    w2_sc_base + static_cast<size_t>(gn) * k_blks,
+                    kb_base,
+                    k_blks);
             } else {
                 *reinterpret_cast<uint32_t*>(&sm.pipe.s_sfb[stg][bi][0]) = 0x7F7F7F7Fu;
             }
@@ -7218,8 +7342,7 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w2_sm120_m128_p64_kernel(
         for (int i = 0; i < 16; ++i) {
             if (se_map.se[i] == e) { slot = i; break; }
         }
-        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
-        w2_base = eb + PREFILL_EXP_W2_OFF; w2_sc_base = eb + PREFILL_EXP_W2_SC_OFF;
+        sm120_stage_slot_w2_ptrs(stage_bank_base, slot, hidden_dim, inter_dim, w2_base, w2_sc_base);
     } else {
         DsMxfp4ExpertPtrs ep = experts[e];
         if (ep.w2 == nullptr) {
@@ -7269,7 +7392,7 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w2_sm120_m128_p64_kernel(
     __syncthreads();
 
     const int k_blks = inter_dim >> 5;
-    const int num_tiles_k = inter_dim >> 7;
+    const int num_tiles_k = (inter_dim + 127) >> 7;
     const int k_half = inter_dim >> 1;
 
     const uint64_t policy_ef = sm120_l2_policy_evict_first();
@@ -7701,9 +7824,8 @@ __global__ void __launch_bounds__(128, 2) moe_prefill_w13_swiglu_sm120_m64_kerne
         for (int i = 0; i < 16; ++i) {
             if (se_map.se[i] == e) { slot = i; break; }
         }
-        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
-        w1_base = eb + PREFILL_EXP_W1_OFF; w1_sc_base = eb + PREFILL_EXP_W1_SC_OFF;
-        w3_base = eb + PREFILL_EXP_W3_OFF; w3_sc_base = eb + PREFILL_EXP_W3_SC_OFF;
+        sm120_stage_slot_w13_ptrs(
+            stage_bank_base, slot, k, inter_dim, w1_base, w1_sc_base, w3_base, w3_sc_base);
     } else {
         DsMxfp4ExpertPtrs ep = experts[e];
         if (ep.w1 == nullptr) return;
@@ -7924,29 +8046,39 @@ __device__ __forceinline__ void sm120_m64_w2_k_loop(
         for (int r_blk = 0; r_blk < 64; r_blk += 16) {
             const int r = ar0 + r_blk;
             if (FULL_M || r < count) {
-                cp_async_16(
-                    &sm.pipe.s_a[stg][r][ac16_swz], act_fp8 + static_cast<size_t>(offset + r) * inter_dim + k_byte + ac16);
+                if (k_byte + ac16 < inter_dim) {
+                    cp_async_16(
+                        &sm.pipe.s_a[stg][r][ac16_swz], act_fp8 + static_cast<size_t>(offset + r) * inter_dim + k_byte + ac16);
+                } else {
+                    *reinterpret_cast<uint4*>(&sm.pipe.s_a[stg][r][ac16_swz]) = make_uint4(0u, 0u, 0u, 0u);
+                }
             }
         }
 #pragma unroll
         for (int r_blk = 0; r_blk < 128; r_blk += 32) {
             const int br = br0 + r_blk;
             const int gn = block_n + br;
-            if (gn < hidden_dim) {
+            if (gn < hidden_dim && kh_byte + bc16 < k_half) {
                 cp_async_16_cg(
                     &sm.pipe.s_b[stg][br][bc16_swz], w2_base + static_cast<size_t>(gn) * k_half + kh_byte + bc16);
+            } else {
+                *reinterpret_cast<uint4*>(&sm.pipe.s_b[stg][br][bc16_swz]) = make_uint4(0u, 0u, 0u, 0u);
             }
         }
         if (tid < 64 && (FULL_M || tid < count)) {
-            cp_async_ca_4(
+            sm120_load_sf4_into_smem(
                 &sm.pipe.s_sfa[stg][tid][0],
-                act_sf + static_cast<size_t>(offset + tid) * k_blks + kb_base);
+                act_sf + static_cast<size_t>(offset + tid) * k_blks,
+                kb_base,
+                k_blks);
         }
         const int gn_s = block_n + tid;
         if (gn_s < hidden_dim) {
-            cp_async_ca_4(
+            sm120_load_sf4_into_smem(
                 &sm.pipe.s_sfb[stg][tid][0],
-                w2_sc_base + static_cast<size_t>(gn_s) * k_blks + kb_base);
+                w2_sc_base + static_cast<size_t>(gn_s) * k_blks,
+                kb_base,
+                k_blks);
         } else {
             *reinterpret_cast<uint32_t*>(&sm.pipe.s_sfb[stg][tid][0]) = 0x7F7F7F7Fu;
         }
@@ -8077,8 +8209,7 @@ __global__ void __launch_bounds__(128, 2) moe_prefill_w2_sm120_m64_kernel(
         for (int i = 0; i < 16; ++i) {
             if (se_map.se[i] == e) { slot = i; break; }
         }
-        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
-        w2_base = eb + PREFILL_EXP_W2_OFF; w2_sc_base = eb + PREFILL_EXP_W2_SC_OFF;
+        sm120_stage_slot_w2_ptrs(stage_bank_base, slot, hidden_dim, inter_dim, w2_base, w2_sc_base);
     } else {
         DsMxfp4ExpertPtrs ep = experts[e];
         if (ep.w2 == nullptr) {
@@ -8127,7 +8258,7 @@ __global__ void __launch_bounds__(128, 2) moe_prefill_w2_sm120_m64_kernel(
     __syncthreads();
 
     const int k_blks = inter_dim >> 5;
-    const int num_tiles_k = inter_dim >> 7;
+    const int num_tiles_k = (inter_dim + 127) >> 7;
     const int k_half = inter_dim >> 1;
 
     const uint64_t policy_ef = sm120_l2_policy_evict_first();
@@ -8266,25 +8397,36 @@ __device__ __forceinline__ void sm120_m64_w2_p64_k_loop(
         for (int r_blk = 0; r_blk < 128; r_blk += 16) {
             const int r = ar0 + r_blk;
             if (r_blk < 64 && (FULL_M || r < count)) {
-                cp_async_16(
-                    &sm.pipe.s_a[stg][r][ac16_swz], act_fp8 + static_cast<size_t>(offset + r) * inter_dim + k_byte + ac16);
+                if (k_byte + ac16 < inter_dim) {
+                    cp_async_16(
+                        &sm.pipe.s_a[stg][r][ac16_swz], act_fp8 + static_cast<size_t>(offset + r) * inter_dim + k_byte + ac16);
+                } else {
+                    *reinterpret_cast<uint4*>(&sm.pipe.s_a[stg][r][ac16_swz]) = make_uint4(0u, 0u, 0u, 0u);
+                }
             }
             const int gn = block_n + r;
-            if (gn < hidden_dim) {
+            if (gn < hidden_dim && kh_byte + bc8 < k_half) {
                 cp_async_ca_8(
                     &sm.pipe.s_b_p64[stg][r][ac16_swz], w2_base + static_cast<size_t>(gn) * k_half + kh_byte + bc8);
+            } else {
+                // CRITICAL: high 8 bytes of s_b_p64 containers hold s_sfa/s_sfb/s_tok/s_slot; zero low 8B ONLY!
+                *reinterpret_cast<uint64_t*>(&sm.pipe.s_b_p64[stg][r][ac16_swz]) = 0ull;
             }
         }
         if (tid < 64 && (FULL_M || tid < count)) {
-            cp_async_ca_4(
+            sm120_load_sf4_into_smem(
                 sm.sfa_ptr(stg, tid),
-                act_sf + static_cast<size_t>(offset + tid) * k_blks + kb_base);
+                act_sf + static_cast<size_t>(offset + tid) * k_blks,
+                kb_base,
+                k_blks);
         }
         const int gn_s = block_n + tid;
         if (gn_s < hidden_dim) {
-            cp_async_ca_4(
+            sm120_load_sf4_into_smem(
                 sm.sfb_ptr(stg, tid),
-                w2_sc_base + static_cast<size_t>(gn_s) * k_blks + kb_base);
+                w2_sc_base + static_cast<size_t>(gn_s) * k_blks,
+                kb_base,
+                k_blks);
         } else {
             *reinterpret_cast<uint32_t*>(sm.sfb_ptr(stg, tid)) = 0x7F7F7F7Fu;
         }
@@ -8420,8 +8562,7 @@ __global__ void __launch_bounds__(128, 2) moe_prefill_w2_sm120_m64_p64_kernel(
         for (int i = 0; i < 16; ++i) {
             if (se_map.se[i] == e) { slot = i; break; }
         }
-        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
-        w2_base = eb + PREFILL_EXP_W2_OFF; w2_sc_base = eb + PREFILL_EXP_W2_SC_OFF;
+        sm120_stage_slot_w2_ptrs(stage_bank_base, slot, hidden_dim, inter_dim, w2_base, w2_sc_base);
     } else {
         DsMxfp4ExpertPtrs ep = experts[e];
         if (ep.w2 == nullptr) {
@@ -8470,7 +8611,7 @@ __global__ void __launch_bounds__(128, 2) moe_prefill_w2_sm120_m64_p64_kernel(
     __syncthreads();
 
     const int k_blks = inter_dim >> 5;
-    const int num_tiles_k = inter_dim >> 7;
+    const int num_tiles_k = (inter_dim + 127) >> 7;
     const int k_half = inter_dim >> 1;
 
     const uint64_t policy_ef = sm120_l2_policy_evict_first();
@@ -8831,7 +8972,9 @@ static inline bool sm120_use_swap_ab(
         && m <= max_m
         && (m * topk) <= (n_loaded_experts * 8)
         && hidden_dim == 5120
-        && inter_dim == 2304;
+        && inter_dim > 0
+        && (inter_dim & 63) == 0
+        && inter_dim <= 2304;
 }
 
 static inline bool sm120_use_swap_ab_dp_staged(
@@ -8841,7 +8984,9 @@ static inline bool sm120_use_swap_ab_dp_staged(
         && m <= max_m
         && (m * topk) <= (n_loaded_experts * 8)
         && hidden_dim == 5120
-        && inter_dim == 2304;
+        && inter_dim > 0
+        && (inter_dim & 63) == 0
+        && inter_dim <= 2304;
 }
 
 __device__ __forceinline__ void sm120_mma_m16n8k32_e2m1_e4m3_bid(
@@ -8938,11 +9083,8 @@ __global__ void __launch_bounds__(128, 4) moe_swap_ab_w13_swiglu_sm120_kernel(
         for (int i = 0; i < 16; ++i) {
             if (se_map.se[i] == e) { slot = i; break; }
         }
-        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
-        w1_base    = eb + PREFILL_EXP_W1_OFF;
-        w1_sc_base = eb + PREFILL_EXP_W1_SC_OFF;
-        w3_base    = eb + PREFILL_EXP_W3_OFF;
-        w3_sc_base = eb + PREFILL_EXP_W3_SC_OFF;
+        sm120_stage_slot_w13_ptrs(
+            stage_bank_base, slot, k, inter_dim, w1_base, w1_sc_base, w3_base, w3_sc_base);
     } else {
         const DsMxfp4ExpertPtrs ep = experts[e];
         if (ep.w1 == nullptr) return;
@@ -9261,9 +9403,7 @@ __global__ void __launch_bounds__(128, 4) moe_swap_ab_w2_sm120_kernel(
         for (int i = 0; i < 16; ++i) {
             if (se_map.se[i] == e) { slot = i; break; }
         }
-        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
-        w2_base    = eb + PREFILL_EXP_W2_OFF;
-        w2_sc_base = eb + PREFILL_EXP_W2_SC_OFF;
+        sm120_stage_slot_w2_ptrs(stage_bank_base, slot, hidden_dim, inter_dim, w2_base, w2_sc_base);
     } else {
         const DsMxfp4ExpertPtrs ep = experts[e];
         if (ep.w2 == nullptr) {
@@ -9300,15 +9440,12 @@ __global__ void __launch_bounds__(128, 4) moe_swap_ab_w2_sm120_kernel(
     }
     __syncthreads();
 
-    const int k_blks = inter_dim >> 5;      // 72
-    const int k_half = inter_dim >> 1;      // 1152
-    const int num_tiles_k = inter_dim >> 8; // 9
+    const int k_blks = inter_dim >> 5;
+    const int k_half = inter_dim >> 1;
+    const int num_tiles_k = (inter_dim + 255) >> 8;
 
     const int wr0 = tid >> 3;
     const int wc16 = (tid & 7) << 4;
-
-    const uint64_t policy_ef = sm120_l2_policy_evict_first();
-    const uint64_t policy_el = sm120_l2_policy_evict_last();
 
     auto issue_tile = [&](int tile, int stg) {
         const int kb_base = tile << 3;
@@ -9316,26 +9453,40 @@ __global__ void __launch_bounds__(128, 4) moe_swap_ab_w2_sm120_kernel(
         const int kh_byte = tile << 7;
 
         if (xr < count) {
-            cp_async_16(&sm.pipe.s_x[stg][xr][xc16], act_fp8 + static_cast<size_t>(offset + xr) * inter_dim + k_byte + xc16);
+            if (k_byte + xc16 < inter_dim) {
+                cp_async_16(&sm.pipe.s_x[stg][xr][xc16], act_fp8 + static_cast<size_t>(offset + xr) * inter_dim + k_byte + xc16);
+            } else {
+                *reinterpret_cast<uint4*>(&sm.pipe.s_x[stg][xr][xc16]) = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
 #pragma unroll
         for (int r_off = 0; r_off < 64; r_off += 16) {
             const int r_loc = r_off + wr0;
             const int r_glob = block_row + r_loc;
-            if (r_glob < hidden_dim) {
+            if (r_glob < hidden_dim && kh_byte + wc16 < k_half) {
                 cp_async_16_cg(&sm.pipe.s_w[stg][r_loc][wc16], w2_base + static_cast<size_t>(r_glob) * k_half + kh_byte + wc16);
+            } else {
+                *reinterpret_cast<uint4*>(&sm.pipe.s_w[stg][r_loc][wc16]) = make_uint4(0u, 0u, 0u, 0u);
             }
         }
         if (tid < 64) {
             const int r_glob = block_row + tid;
             if (r_glob < hidden_dim) {
-                cp_async_ca_8(&sm.pipe.s_sfw[stg][tid][0], w2_sc_base + static_cast<size_t>(r_glob) * k_blks + kb_base);
+                sm120_load_sf8_into_smem(
+                    &sm.pipe.s_sfw[stg][tid][0],
+                    w2_sc_base + static_cast<size_t>(r_glob) * k_blks,
+                    kb_base,
+                    k_blks);
             } else {
                 *reinterpret_cast<uint64_t*>(&sm.pipe.s_sfw[stg][tid][0]) = 0x7F7F7F7F7F7F7F7Full;
             }
         } else if (tid < 64 + count) {
             const int tr = tid - 64;
-            cp_async_ca_8(&sm.pipe.s_sfx[stg][tr][0], act_sf + static_cast<size_t>(offset + tr) * k_blks + kb_base);
+            sm120_load_sf8_into_smem(
+                &sm.pipe.s_sfx[stg][tr][0],
+                act_sf + static_cast<size_t>(offset + tr) * k_blks,
+                kb_base,
+                k_blks);
         }
         cp_async_commit();
     };
@@ -11146,7 +11297,7 @@ int ds_moe_grouped_mxfp4_forward(
     } else {
         // High-concurrency decode (17 <= m <= 8192): route through native SM120 5th-gen FP4 Tensor Core
         // `ds_moe_prefill_mxfp4_forward` (64/128-token tiles, unlimited tokens/expert, zero MAX_TOKS_PER_GROUP drops!).
-        if (m <= MAX_PREFILL_M && hidden_dim == 5120 && inter_dim == 2304 && a_bf16 != nullptr && moe_indices != nullptr) {
+        if (m <= MAX_PREFILL_M && hidden_dim == 5120 && inter_dim > 0 && (inter_dim & 63) == 0 && inter_dim <= 2304 && a_bf16 != nullptr && moe_indices != nullptr) {
             int rc = ds_moe_prefill_mxfp4_forward(
                 a_bf16,
                 experts,
@@ -11172,6 +11323,9 @@ int ds_moe_grouped_mxfp4_forward(
                     dst_add_bf16, sub_out_f32, total);
             }
             return static_cast<int>(cudaGetLastError());
+        }
+        if ((inter_dim & 255) != 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
         }
         ensure_tc_smem_attr();
         uint16_t* w13_buf = get_moe_w13_buf();
@@ -11553,7 +11707,7 @@ int ds_moe_prefill_mxfp4_forward_prequant(
     ds_stream_t stream) {
     if (m <= 0 || topk <= 0) return 0;
     if (m > MAX_PREFILL_M || n_loaded_experts <= 0 || n_loaded_experts > MAX_PREFILL_EXPERTS ||
-        (hidden_dim & 255) != 0 || (inter_dim & 255) != 0) {
+        (hidden_dim & 255) != 0 || inter_dim <= 0 || (inter_dim & 63) != 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     ensure_tc_smem_attr();
@@ -11584,7 +11738,7 @@ int ds_moe_prefill_mxfp4_forward_prequant(
         act_fp8, act_sf, experts, nullptr, empty_se, group_ws, sub_out_f32,
         0, 0, topk, hidden_dim, inter_dim);
 #else
-    const int nvf4_mode = sm120_moe_nvfp4_act_mode();
+    const int nvf4_mode = ((inter_dim & 127) != 0) ? 0 : sm120_moe_nvfp4_act_mode();
     const bool use_swap_ab = (nvf4_mode == 0) && sm120_use_swap_ab(m, topk, n_loaded_experts, hidden_dim, inter_dim);
     const bool use_m128 = (nvf4_mode == 0) && (!use_swap_ab) && (m >= 3072);
     const bool use_mid_m64 = (nvf4_mode == 0) && (!use_swap_ab) && (!use_m128) && sm120_use_mid_m64();
@@ -11688,10 +11842,10 @@ int ds_moe_prefill_mxfp4_w13_prequant_mode(
     ds_stream_t stream) {
     if (m <= 0 || topk <= 0) return 0;
     if (m > MAX_PREFILL_M || n_loaded_experts <= 0 || n_loaded_experts > MAX_PREFILL_EXPERTS ||
-        (hidden_dim & 127) != 0 || (inter_dim & 127) != 0) {
+        (hidden_dim & 127) != 0 || inter_dim <= 0 || (inter_dim & 63) != 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    if (nvf4_mode < 0 || nvf4_mode > 2) nvf4_mode = 0;
+    if (nvf4_mode < 0 || nvf4_mode > 2 || (inter_dim & 127) != 0) nvf4_mode = 0;
     if (prequant_nvfp4 != 0 && nvf4_mode == 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
@@ -11816,7 +11970,7 @@ int ds_moe_prefill_mxfp4_w2_colslice_prequant(
     auto st = static_cast<cudaStream_t>(stream);
     int32_t* group_ws = get_moe_b64_group_ws();
 #ifndef DS_ENABLE_TCGEN05
-    const int nvf4_mode = sm120_moe_nvfp4_act_mode();
+    const int nvf4_mode = ((inter_dim & 127) != 0) ? 0 : sm120_moe_nvfp4_act_mode();
     const bool use_swap_ab = (nvf4_mode == 0) && sm120_use_swap_ab(m, topk, n_loaded_experts, hidden_dim, inter_dim);
     const bool use_m128 = (nvf4_mode == 0) && (!use_swap_ab) && (m >= 3072);
     const bool use_mid_m64 = (nvf4_mode == 0) && (!use_swap_ab) && (!use_m128) && sm120_use_mid_m64();
@@ -11881,7 +12035,7 @@ int ds_moe_w2_tiled_signals_per_tile_mode(
     if (n_slices < 1 || n_slices > 8 || hidden_dim <= 0 || (hidden_dim % n_slices) != 0) {
         return 0;
     }
-    if (nvf4_mode < 0 || nvf4_mode > 2) nvf4_mode = 0;
+    if (nvf4_mode < 0 || nvf4_mode > 2 || (inter_dim & 127) != 0) nvf4_mode = 0;
     const int slice_cols = hidden_dim / n_slices;
 #ifndef DS_ENABLE_TCGEN05
     const bool use_swap_ab = (nvf4_mode == 0) && sm120_use_swap_ab(m, topk, n_loaded_experts, hidden_dim, inter_dim);
@@ -11931,7 +12085,7 @@ int ds_moe_prefill_mxfp4_w2_tiled_signal_prequant_mode(
     if (n_slices < 1 || n_slices > 8 || hidden_dim <= 0 || (hidden_dim % n_slices) != 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    if (nvf4_mode < 0 || nvf4_mode > 2) nvf4_mode = 0;
+    if (nvf4_mode < 0 || nvf4_mode > 2 || (inter_dim & 127) != 0) nvf4_mode = 0;
     const int slice_cols = hidden_dim / n_slices;
     auto st = static_cast<cudaStream_t>(stream);
     int32_t* group_ws = get_moe_b64_group_ws();
@@ -12040,10 +12194,10 @@ int ds_moe_prefill_mxfp4_forward_mode(
     ds_stream_t stream) {
     if (m <= 0 || topk <= 0) return 0;
     if (m > MAX_PREFILL_M || n_loaded_experts <= 0 || n_loaded_experts > MAX_PREFILL_EXPERTS ||
-        (hidden_dim & 255) != 0 || (inter_dim & 255) != 0) {
+        (hidden_dim & 255) != 0 || inter_dim <= 0 || (inter_dim & 63) != 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    if (nvf4_mode < 0 || nvf4_mode > 2) nvf4_mode = 0;
+    if (nvf4_mode < 0 || nvf4_mode > 2 || (inter_dim & 127) != 0) nvf4_mode = 0;
     ensure_tc_smem_attr();
     auto st = static_cast<cudaStream_t>(stream);
 
@@ -12217,7 +12371,7 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm_partials(
     ds_stream_t stream) {
     if (m <= 0 || topk <= 0) return 0;
     if (m > MAX_PREFILL_M || n_loaded_experts <= 0 || n_loaded_experts > MAX_PREFILL_EXPERTS ||
-        cold_meta_uva == nullptr || (hidden_dim & 255) != 0 || (inter_dim & 255) != 0) {
+        cold_meta_uva == nullptr || (hidden_dim & 255) != 0 || inter_dim <= 0 || (inter_dim & 63) != 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     ensure_tc_smem_attr();
@@ -12327,10 +12481,10 @@ int ds_moe_prefill_mxfp4_cold_range_partials(
     int n_tiles = tile_end - tile_start;
     if (n_tiles <= 0) return 0;
     if (tile_start < 0 || tile_end > MAX_PREFILL_TILES ||
-        (hidden_dim & 255) != 0 || (inter_dim & 255) != 0) {
+        (hidden_dim & 255) != 0 || inter_dim <= 0 || (inter_dim & 63) != 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    if (stage_bank_base != nullptr && (hidden_dim != 5120 || inter_dim != 2304)) {
+    if (stage_bank_base != nullptr && (hidden_dim != 5120 || inter_dim <= 0 || (inter_dim & 63) != 0)) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     ensure_tc_smem_attr();
@@ -12399,7 +12553,7 @@ int ds_moe_dp_staged_prepare_and_hbm(
     ds_stream_t stream) {
     if (m <= 0 || topk <= 0) return 0;
     if (m > MAX_PREFILL_M || n_loaded_experts <= 0 || n_loaded_experts > MAX_PREFILL_EXPERTS ||
-        cold_meta_uva == nullptr || (hidden_dim & 255) != 0 || (inter_dim & 255) != 0) {
+        cold_meta_uva == nullptr || (hidden_dim & 255) != 0 || inter_dim <= 0 || (inter_dim & 63) != 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     ensure_tc_smem_attr();
@@ -12504,10 +12658,10 @@ int ds_moe_dp_staged_cold_range(
     const int n_tiles = tile_end - tile_start;
     if (n_tiles <= 0) return 0;
     if (tile_start < 0 || tile_end > MAX_PREFILL_TILES ||
-        (hidden_dim & 255) != 0 || (inter_dim & 255) != 0) {
+        (hidden_dim & 255) != 0 || inter_dim <= 0 || (inter_dim & 63) != 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    if (stage_bank_base != nullptr && (hidden_dim != 5120 || inter_dim != 2304)) {
+    if (stage_bank_base != nullptr && (hidden_dim != 5120 || inter_dim <= 0 || (inter_dim & 63) != 0)) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     ensure_tc_smem_attr();
@@ -12589,7 +12743,7 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm_accum(
     ds_stream_t stream) {
     if (m <= 0 || topk <= 0) return 0;
     if (m > MAX_PREFILL_M || n_loaded_experts <= 0 || n_loaded_experts > MAX_PREFILL_EXPERTS ||
-        cold_meta_uva == nullptr || (hidden_dim & 255) != 0 || (inter_dim & 255) != 0) {
+        cold_meta_uva == nullptr || (hidden_dim & 255) != 0 || inter_dim <= 0 || (inter_dim & 63) != 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     ensure_tc_smem_attr();
@@ -12680,10 +12834,10 @@ int ds_moe_prefill_mxfp4_cold_range_accum(
     int n_tiles = tile_end - tile_start;
     if (n_tiles <= 0) return 0;
     if (tile_start < 0 || tile_end > MAX_PREFILL_TILES ||
-        (hidden_dim & 255) != 0 || (inter_dim & 255) != 0) {
+        (hidden_dim & 255) != 0 || inter_dim <= 0 || (inter_dim & 63) != 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    if (stage_bank_base != nullptr && (hidden_dim != 5120 || inter_dim != 2304)) {
+    if (stage_bank_base != nullptr && (hidden_dim != 5120 || inter_dim <= 0 || (inter_dim & 63) != 0)) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     ensure_tc_smem_attr();
