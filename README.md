@@ -27,7 +27,13 @@ This repository exists to make **one air-cooled 4× PCIe Blackwell workstation (
 | **True swarm concurrency (`C=1024 → C=8192`)** | **`8,942.5 tok/s` at `C=1024`** on official `vok` (`8.84 tok/s/W`, `1,024/1,024` lanes); **`14,800–15,890 E2E` / `25.3k–25.5k GPU DEC`** at `C=4096..8192` | `16×–128×` higher concurrency ceiling than `C=64`-capped engines (`0` errors, `1.26 MiB/tok` fabric PCIe traffic in `DP4+EP4`) |
 | **Lossless `prediction` Copy Drafts (`k=15/31`)** | **`1,340.4–1,362.4 DEC tok/s`** single-stream (`29.7 tok/step`, `20.3 ms` TTFT, **`bit_exact=True`**, `0 B` extra VRAM) | Whole-file agent code rewrites run at `>1,300 tok/s` with bit-exact output |
 
-*(Where this engine is still behind today: cold single-stream `C=1` bursts still trail AOT-compiled FLARE [`515.6–524.2` vs `739` Tetris] — while Waves 38–42 lifted `C=1` `2.15×`, `C=1` `32K` cold prefill `7.9×` to `41.0K tok/s`, and `C=64` to `4,094–4,336 tok/s`; see the Honest Trade-Offs callout below.)*
+*(Where this engine is still behind today: cold single-stream `C=1` bursts still trail AOT-compiled FLARE [`466–524` vs `739` Tetris] — while **`v0.2.0`** lifted `C=1` `2.15×`, `C=1` `32K` cold prefill `7.9×` to `41.0K tok/s`, and `C=64` to `4,094–4,336 tok/s`; see the Honest Trade-Offs callout below.)*
+
+> **What's New in `v0.2.0` (Dec 31, 2026):**
+> - **Zero-VRAM-Overhead `TP=2 × EP=2` Routed MoE (`SAGE_EXPERT_TP=2` default on ≥4 GPUs):** Slices each routed expert's `inter_dim` to `1152 = 9 × 128` (`0` half-tile padding waste, same `72.2 GiB/GPU` VRAM, `0` extra PCIe bytes), cutting EP straggler skew in half and lifting both `C=1` (**`466–524 tok/s`**) and `C=4096` (**`22.3K–23.1K DEC`**).
+> - **Mirrored-KV Narrow `TP=4` + `CP4` Sequence-Parallel Cold Prefill + YOCO Dead-L20 Skip:** Engages all 4 GPUs on single-stream decode and cold prefills — lifting `32.7K` `C=1` cold prefill **`7.9×`** (`5.2K → 38.2K–41.0K tok/s`, **`0.80–0.85 s`** TTFT) and `128K` cold `benchmaxxing` **`3.3×`** (`55 → 158–180 tok/s`).
+> - **Automatic `100.0%` DDR5-Resident Engram Warmer (`20.3 s` async):** Evicts dead non-Engram weight shards once GDDR7-resident and warms all `189.13 GiB` of Engram tables using per-GiB `POSIX_FADV_RANDOM` file descriptors (eliminating Linux 7.0 MGLRU single-fd drop-behind) — `+100–200 tok/s` at `C=1`, `+700 tok/s` at `C=64`, zero manual setup.
+> - **Adaptive `DSpark-7` Default (1-Pass SM120 Swap-AB Cliff) + Opt-In `K=9/11` + `SA-16`:** Default `K=7` (`B=8`) fits inside a single `N=8` SM120 Swap-AB pass; `copy_draft` hits **`1,340–1,362 DEC tok/s`** (`bit_exact=True`), and warm `kvpark30k C=128` hits **`3,915.5 DEC`** (`128/128` exact needle).
 
 ---
 
@@ -97,9 +103,9 @@ Ran `vok 0.6.6` (`vok bench run ai/endpoint`, no `--submit`) against `http://127
 | `128K` `C=1` / `C=16` | `30.0 / 113.7 / 25.1s` · `154.8 / 873 / 87.1s` | `108.3 / 109.9 / 139ms` · **`924.2 / 956 / 586ms`** | **181× / 149×** | `13.9k` / `118.2k` tok/s | 0 / 0 |
 | `128K` **`C=128`** | `163.4 / 2,522 / 750.0s` (**`17.5M` cold in!**) | **`2,896.3 / 3,015 / 4.06s`** (`16.6M` live KV) | **185×** | **`370,427 tok/s`** | **0 / 0** |
 
-> **Honest trade-offs & Wave 38–42 progress (note: the 2026-12-30 comparable JSON archive above was recorded on Wave 35 before Waves 38–42):**
-> 1. **Single-stream `C=1` cold prefill — SOLVED in Waves 38–39 (`5.2k -> 38.2k–41.0k tok/s`):** Adding `CP4` sequence-parallel prefill + YOCO Dead-L20 Skip engaged all 4 GPUs on `C=1` cold prefills (`32.7K` TTFT dropped from `6.3 s` to **`0.80–0.85 s`**, **`7.9×`** faster; `benchmaxxing ctx128k` jumped `55 -> 158–180 tok/s`).
-> 2. **Single-stream `C=1` decode — `2.15×` faster in Waves 38–42 (`244 -> 466–524 tok/s`), still trailing AOT FLARE:** Mirrored-KV Narrow `TP=4` + `TP=2×EP=2` (`SAGE_EXPERT_TP=2`) + adaptive `DSpark-7` + `100.0%` DDR5 Engram lifted Tetris `T=0` from `244` to **`466.1–515.6` med / `524.2` peak** (`T=1.0`: `252 -> 416.3–425.0`), and `bmx c64` to **`4,094–4,336`**, while PureTensor's AOT-compiled FLARE still leads cold `C=1` Tetris (`739` med on `325 W` Max-Q).
+> **Honest trade-offs & `v0.2.0` progress (note: the 2026-12-30 comparable JSON archive above was recorded on `v0.1.0` prior to `v0.2.0`):**
+> 1. **Single-stream `C=1` cold prefill — SOLVED in `v0.2.0` (`5.2k -> 38.2k–41.0k tok/s`):** Adding `CP4` sequence-parallel prefill + YOCO Dead-L20 Skip engaged all 4 GPUs on `C=1` cold prefills (`32.7K` TTFT dropped from `6.3 s` to **`0.80–0.85 s`**, **`7.9×`** faster; `benchmaxxing ctx128k` jumped `55 -> 158–180 tok/s`).
+> 2. **Single-stream `C=1` decode — `2.15×` faster in `v0.2.0` (`244 -> 466–524 tok/s`), still trailing AOT FLARE:** Mirrored-KV Narrow `TP=4` + `TP=2×EP=2` (`SAGE_EXPERT_TP=2`) + adaptive `DSpark-7` + `100.0%` DDR5 Engram lifted Tetris `T=0` from `244` to **`466.1–515.6` med / `524.2` peak** (`T=1.0`: `252 -> 416.3–425.0`), and `bmx c64` to **`4,094–4,336`**, while PureTensor's AOT-compiled FLARE still leads cold `C=1` Tetris (`739` med on `325 W` Max-Q).
 > 3. **Mid-concurrency `C=32..256` at `temp=1.0, top_p=0.95`:** Cost-priced padded-graph adaptive `DSpark K=7 -> K=0` trimming now prevents fixed-K overhead at high concurrency, and sharded `top_p < 1.0` support remains cleanly isolated from lossless greedy/stochastic verification.
 
 ---
@@ -156,7 +162,7 @@ All three RTX PRO 6000 configurations below were **booted and benchmarked live**
 
 | Configuration | Aggregate VRAM | GDDR7 Experts (of 15,360) | Host UVA Spill | Measured `C=1` | Measured `C=16` | Speedup vs Naive Zero-Copy UVA |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **4× RTX PRO 6000 Max-Q (96 GiB, 300/325 W stock)** | 384 GiB | **15,360 (100%)** | **0** | **200–290.2 tok/s** *(code)* | **1,264–1,433 tok/s** *(greedy)* | Zero UVA traffic; scales to `C=8192` (`25.5k` GPU DEC) |
+| **4× RTX PRO 6000 Max-Q (96 GiB, 300/325 W stock)** | 384 GiB | **15,360 (100%)** | **0** | **414–524 tok/s** *(code)* | **1,902–1,987 tok/s** *(greedy)* | Zero UVA traffic; scales to `C=8192` (`25.5k` GPU DEC) |
 | **3× RTX PRO 6000 Max-Q (96 GiB, 300/325 W stock)** | 288 GiB | **12,246 (79.7%)** | 3,114 (20.3%) | **87.9 tok/s** *(was 8.4)* | **569.1 tok/s** *(was 35.3)* | **`10.5×` (`C=1`) / `16.1×` (`C=16`)** via CE cold-UVA staging + LFU swap |
 | **2× RTX PRO 6000 Max-Q (96 GiB, 300/325 W stock)** | 192 GiB | **8,142 (53.0%)** | 7,218 (47.0%) | **74.7 tok/s** *(was 4.7)* | **327.2 tok/s** *(was 20.8)* | **`15.9×` (`C=1`) / `15.7×` (`C=16`)** via CE cold-UVA staging + LFU swap |
 | **1× RTX 5090 / 1× RTX PRO 6000 Max-Q** *(same `sm_120a`)* | 32–96 GiB | ~15%–25% | ~75%–85% | *Designed for, not yet tested* | *Designed for, not yet tested* | Auto-enables single-GPU CE staging + Lookahead + Zen 5 AVX-512 `q*` co-execution |
@@ -186,6 +192,7 @@ Because PCIe 5.0 without NVLink and 300 W Max-Q power caps force zero waste, mos
 4. **2-Wave 1×-Weight-Read YOCO + Layer-20 Dead-Tail Skip:** Running two causal sliding-window waves (`<= 128` + `<= 128`) before one shared MoE pass cuts YOCO prefill MoE weight traffic by `2×–4×` (`+45%` real cold prefill speed) and skipping Layer 20's unused post-KV-scatter tail saves free FLOPs on YOCO models.
 5. **`CacheSlide` In-Place FP4 RoPE Shift + `O_DIRECT` `KvPark` L3:** Coding agents routinely edit the middle of 50k–200k-token prompts. Exploiting DeepSeek-V4.1's exact NoPE/RoPE quantization group boundary (`448 % 16 == 0`) yields `11.6×–18.1×` TTFT speedups, and bypassing Linux `mm/fadvise.c`'s dirty-page no-op with reusable `O_DIRECT` DMA slabs prevents host-RAM page-cache storms on multi-tenant serving nodes.
 6. **Two-Level `top_p < 1.0` `lm_head` Stripping + Native Raw-MXFP8 Engram:** Eliminating the 20× `head_weight` reload cliff during nucleus sampling at `C=4096+` and skipping host BF16 dequantization for Engram tables should apply directly to large-vocabulary datacenter MoE deployments.
+7. **Zero-VRAM-Overhead Routed-Expert `TP=2 × EP=2` (`inter_dim=1152`) + Automatic Per-GiB `POSIX_FADV_RANDOM` Engram Warming:** Slicing routed experts across GPU pairs cuts MoE EP straggler skew in half with `0 B` extra VRAM and `0` extra interconnect bytes while keeping exact 128-wide MMA alignment, and per-GiB `POSIX_FADV_RANDOM` warming prevents Linux 7.0 MGLRU from silently evicting multi-hundred-gigabyte host embedding tables.
 
 ---
 
@@ -211,7 +218,7 @@ Measured directly on Blackwell SM120 silicon:
    - Extending the greedy single-stream verify ladder to **`k=15/31` (`B=16/32`)** via `prediction` + a zero-VRAM CPU `PredictionIndex` cursor (`WINDOW_RING_CAP=256` preserves 100% DSpark KV sync) hit **`1,075.5–1,221.8 tok/s`** single-stream (`28.97 tok/step`, `bit_exact=True`).
 6. **Long-Context Indexer/MLA + `CacheSlide` + `O_DIRECT` `KvPark` L3:**
    - Slot-coalesced `Q_TILE` FP4 Lightning Indexer + single-stage `KV_STAGES=1` FP4 Sparse MLA + concurrent-safe `CacheSlide` in-place FP4 RoPE shift (`11.61×–18.10×` TTFT on mid-file codebase edits) + reusable 4 MiB **`O_DIRECT` `KvPark` L3** DMA slabs (eliminating Linux `mm/fadvise.c` dirty-page no-ops that previously leaked 200+ GiB of page cache and evicted Engram `mmap`).
-7. **Zero-VRAM-Overhead `TP=2 × EP=2` Routed MoE (`SAGE_EXPERT_TP=2` default on ≥4 GPUs) + `CP4` Cold Prefill + Automatic `100.0%` DDR5 Engram (Waves 38–42):**
+7. **Zero-VRAM-Overhead `TP=2 × EP=2` Routed MoE (`SAGE_EXPERT_TP=2` default on ≥4 GPUs) + `CP4` Cold Prefill + Automatic `100.0%` DDR5 Engram (`v0.2.0`):**
    - Splitting each routed expert's `inter_dim = 2304` into **`TP=2 × EP=2` (`local_inter = 1152 = 9 × 128`, `0` half-tile padding waste, `cp_async_ca_4` fast path)** uses the exact same `72.2 GiB/GPU` VRAM and `0` extra PCIe bytes as `EP=4`, while cutting EP straggler skew in half — pushing `C=1` Tetris to **`466–524 tok/s`**, `kvpark30k C=128` to **`3,915.5 DEC`**, and `C=4096` to **`22,315–23,051 DEC`**.
    - **Mirrored-KV Narrow `TP=4`** + **`CP4` sequence-parallel prefill** (`max_m=8192` + YOCO Dead-L20 Skip) engages all 4 GPUs on `C=1` decode and cold prefill (`5.2K -> 41.0K tok/s`, `0.80 s` TTFT on `32.7K`).
    - **Automatic DDR5-Resident Engram Warmer (`SAGE_PIN_ENGRAM_RAM=async`):** Unconditionally evicts dead non-Engram shards (`286 GiB`) once 100% GDDR7-resident, then warms `model-00047/00048` (`189.13 GiB`) using a fresh `POSIX_FADV_RANDOM` file descriptor per `1 GiB` chunk (preventing Linux 7.0 MGLRU single-fd streaming drop-behind) — reaching **`residency_pct=100.0` in `20.3 s`** automatically on every boot (`+100–200 tok/s` at `C=1`, `+700 tok/s` at `C=64`).
