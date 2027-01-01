@@ -1517,3 +1517,137 @@
         // Direct zero-recompute fast path covers C=1..=128 even at K=7 (896 rows <= 1024 MXFP8 cap).
         assert!(draft_logits_cap_rows <= PROGRESSIVE_LM_HEAD_MAX_M);
     }
+
+    #[test]
+    fn wave58a_dp_superbatch_decoupling_and_single_chunk_draft() {
+        // 4x 96 GiB (est_post_weight_free_gib ~ 11.35 < 15.0 -> vram_lmb_cap = 1024):
+        // Wave 58A decouples `local_step_cap = 2048`, `attn_strip_cap = 1280`, and
+        // `dp_max_global_b = 8192` while keeping `window_kv` slots at `local_max_slots = 1024`!
+        let caps = compute_dp_superbatch_caps(true, 4, 1024, 1024, NARROW_MAX_SLOTS, 11.35, true);
+        assert!(caps.enabled);
+        assert_eq!(caps.local_max_slots, 1024);
+        assert_eq!(caps.slot_stride, 1024 + NARROW_MAX_SLOTS + 1);
+        assert_eq!(caps.local_step_cap, 2048);
+        assert_eq!(caps.attn_strip_cap, 1280);
+        assert_eq!(caps.dp_max_global_b, 8192);
+
+        // Single-chunk C=1024 x block=5 drafting fits completely inside `attn_strip_cap = 1280`
+        // AND `dp_max_global_b = 8192` -> 1 single 100%-CUDA-graphed pass!
+        let block = ds41::DSPARK_BLOCK_SIZE; // 5
+        let local_streams_c1024 = 1024usize / 4; // 256
+        assert_eq!(local_streams_c1024 * block, 1280);
+        assert!(local_streams_c1024 * block <= caps.attn_strip_cap);
+        assert!(1024 * block <= caps.dp_max_global_b);
+        assert_eq!(caps.attn_strip_cap / block, local_streams_c1024);
+
+        // C=1024 x K=5 verify (`local_b = 1536`, `b_global = 6144`) and K=7 (`2048`, `8192`) fit!
+        assert!(local_streams_c1024 * 6 <= caps.local_step_cap);
+        assert!(1024 * 6 <= caps.dp_max_global_b);
+        assert!(local_streams_c1024 * 8 <= caps.local_step_cap);
+        assert!(1024 * 8 <= caps.dp_max_global_b);
+
+        // Verify `SAGE_DP_SUPERBATCH=0` reverts cleanly to legacy `dp_max_global_b = 4096`.
+        let legacy =
+            compute_dp_superbatch_caps(true, 4, 1024, 1024, NARROW_MAX_SLOTS, 11.35, false);
+        assert!(!legacy.enabled);
+        assert_eq!(legacy.local_max_slots, 1024);
+        assert_eq!(legacy.slot_stride, 1024 + NARROW_MAX_SLOTS + 1);
+        assert_eq!(legacy.local_step_cap, legacy.slot_stride);
+        assert_eq!(legacy.attn_strip_cap, legacy.slot_stride);
+        assert_eq!(legacy.dp_max_global_b, 4096);
+
+        // Verify tight VRAM gate (`est_post_weight_free_gib < 9.5`) keeps legacy sizing.
+        let tight = compute_dp_superbatch_caps(true, 4, 1024, 1024, NARROW_MAX_SLOTS, 9.0, true);
+        assert!(!tight.enabled);
+        assert_eq!(tight.dp_max_global_b, 4096);
+
+        // Verify transient arena sizing delta for `1057 -> 1280` stays compact (~18 MiB).
+        let (plan_old, _) =
+            plan_scratch_arena(caps.slot_stride, ds41::VOCAB_SIZE, GB300_ACTUAL_MAX_CONTEXT_TOKENS, true)
+                .expect("plan old");
+        let (plan_new, _) =
+            plan_scratch_arena(caps.attn_strip_cap, ds41::VOCAB_SIZE, GB300_ACTUAL_MAX_CONTEXT_TOKENS, true)
+                .expect("plan new");
+        let arena_delta = plan_new.total_bytes.saturating_sub(plan_old.total_bytes);
+        assert!(
+            arena_delta < 28 * 1024 * 1024,
+            "attn_strip_cap 1057 -> 1280 transient arena delta must be < 28 MiB, got {arena_delta} B"
+        );
+    }
+
+    #[test]
+    fn wave58a_dp_split_attn_ag_counts_edge_cases_and_strip_bound() {
+        let strip_cap = 1024usize;
+        // 1. Edge cases: c = 0, c = 1, c = 1536, c = 2048 in one ragged batch!
+        let mut rc = [0i32; 16];
+        rc[0] = 0;
+        rc[1] = 1;
+        rc[2] = 1536;
+        rc[3] = 2048;
+        let (off0, rc0, off1, rc1) = dp_attn::dp_split_attn_ag_counts(&rc, 4, false, strip_cap);
+        assert_eq!(rc0[0], 0);
+        assert_eq!(rc1[0], 0);
+        assert_eq!(rc0[1], 1);
+        assert_eq!(rc1[1], 0);
+        assert_eq!(rc0[2], 768);
+        assert_eq!(rc1[2], 768);
+        assert_eq!(rc0[3], 1024);
+        assert_eq!(rc1[3], 1024);
+        let mut expected_off = 0i32;
+        for r in 0..4 {
+            assert!(rc0[r] >= 0 && rc1[r] >= 0, "negative split on rank {r}");
+            assert_eq!(rc0[r] + rc1[r], rc[r]);
+            assert_eq!(off0[r], expected_off);
+            assert_eq!(off1[r], expected_off + rc0[r]);
+            assert!(rc0[r] <= i32::try_from(strip_cap).unwrap());
+            assert!(rc1[r] <= i32::try_from(strip_cap).unwrap());
+            expected_off += rc[r];
+        }
+        assert_eq!(expected_off, 1 + 1536 + 2048);
+
+        // 2. Sweep every c in 0..=2048 to guarantee ZERO negative counts and BOTH halves <= 1024.
+        for c in 0..=2048i32 {
+            let mut arr = [0i32; 16];
+            arr[0] = c;
+            arr[1] = c;
+            arr[2] = c;
+            arr[3] = c;
+            for enc in [false, true] {
+                let (o0, r0, o1, r1) = dp_attn::dp_split_attn_ag_counts(&arr, 4, enc, strip_cap);
+                for r in 0..4 {
+                    assert!(r0[r] >= 0 && r1[r] >= 0, "c={c} enc={enc} r={r} negative");
+                    assert_eq!(r0[r] + r1[r], c, "c={c} enc={enc} r={r} sum mismatch");
+                    assert_eq!(o0[r] + r0[r], o1[r], "c={c} enc={enc} r={r} offset mismatch");
+                    assert!(
+                        r0[r] <= i32::try_from(strip_cap).unwrap()
+                            && r1[r] <= i32::try_from(strip_cap).unwrap(),
+                        "c={c} enc={enc} r={r} exceeded strip_cap={strip_cap}: r0={} r1={}",
+                        r0[r],
+                        r1[r]
+                    );
+                }
+            }
+        }
+
+        // 3. `dp_use_attn_ag_overlap` MUST force 2-wave strip-attention whenever ANY rank > strip_cap,
+        //    even if another rank has c = 0 or c = 1!
+        assert!(dp_attn::dp_use_attn_ag_overlap(
+            1 + 1536 + 2048,
+            &rc,
+            4,
+            false,
+            false,
+            false,
+            strip_cap
+        ));
+        let mut sym_k5 = [0i32; 16];
+        sym_k5[..4].fill(1536);
+        assert!(dp_attn::dp_use_attn_ag_overlap(
+            6144, &sym_k5, 4, false, false, false, strip_cap
+        ));
+        let mut sym_k3 = [0i32; 16];
+        sym_k3[..4].fill(1024);
+        assert!(!dp_attn::dp_use_attn_ag_overlap(
+            4096, &sym_k3, 4, false, false, false, strip_cap
+        ));
+    }

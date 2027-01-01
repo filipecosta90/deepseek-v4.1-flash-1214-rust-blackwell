@@ -169,6 +169,94 @@ pub(crate) fn narrow_tp_env_enabled() -> bool {
     })
 }
 
+/// Wave 58A: Gate for decoupled DP Super-Batch (`local_step_cap = 2048`, `attn_strip_cap = 1280`,
+/// `dp_max_global_b = 8192`) on 4x 96 GiB GPUs while keeping `window_kv` slots at `1024/GPU`
+/// (`SAGE_DP_SUPERBATCH`, default ON; set `=0` to revert to legacy `dp_max_global_b = 4096`).
+#[inline]
+pub(crate) fn dp_superbatch_env_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_DP_SUPERBATCH")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// Wave 58A decoupled per-rank capacity breakdown for DP-Attention startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DpSuperbatchCaps {
+    /// Canonical KV slots owned per GPU (`<= 1024` on 4x 96 GiB; `window_kv` & `comp_state` stride base).
+    pub local_max_slots: usize,
+    /// Local KV slot table stride (`local_max_slots + narrow_max_slots + 1` in DP mode).
+    pub slot_stride: usize,
+    /// Per-GPU step token capacity (`2048` in DP superbatch mode, else `slot_stride`).
+    pub local_step_cap: usize,
+    /// Per-GPU attention/DSpark transient arena strip capacity (`1280` in DP superbatch mode ->
+    /// single-pass graphed `C=1024 x block=5` drafting + `<= 1024` 2-wave strip-attention).
+    pub attn_strip_cap: usize,
+    /// Global tokens across all GPUs in one `MoE` super-batch (`8192` in DP superbatch mode).
+    pub dp_max_global_b: usize,
+    /// Whether Wave 58A superbatch decoupling is active.
+    pub enabled: bool,
+}
+
+/// Pure helper computing Wave 58A decoupled `(local_max_slots, slot_stride, local_step_cap,
+/// attn_strip_cap, dp_max_global_b)` for arbitrary cluster VRAM & GPU count.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "pure sizing helper taking DP-Attention enable and Wave 58A env override booleans"
+)]
+#[must_use]
+pub(crate) fn compute_dp_superbatch_caps(
+    dp_attn_enabled: bool,
+    ep_size: usize,
+    lmb: usize,
+    vram_lmb_cap: usize,
+    narrow_max_slots: usize,
+    est_post_weight_free_gib: f64,
+    superbatch_env: bool,
+) -> DpSuperbatchCaps {
+    if !dp_attn_enabled {
+        return DpSuperbatchCaps {
+            local_max_slots: lmb,
+            slot_stride: lmb,
+            local_step_cap: lmb,
+            attn_strip_cap: lmb,
+            dp_max_global_b: lmb,
+            enabled: false,
+        };
+    }
+    let slot_stride = lmb + narrow_max_slots + 1;
+    let enabled = superbatch_env
+        && vram_lmb_cap >= 1024
+        && lmb >= 512
+        && est_post_weight_free_gib >= 9.5;
+    if enabled {
+        let step_cap = DP_MAX_LOCAL_BATCH
+            .min(dp_attn::DP_MAX_GLOBAL_TOKENS / ep_size.max(1))
+            .max(slot_stride);
+        let strip_cap = slot_stride.max(1280).min(step_cap);
+        let dp_max_global_b = (step_cap * ep_size).min(dp_attn::DP_MAX_GLOBAL_TOKENS);
+        DpSuperbatchCaps {
+            local_max_slots: lmb,
+            slot_stride,
+            local_step_cap: step_cap,
+            attn_strip_cap: strip_cap,
+            dp_max_global_b,
+            enabled: true,
+        }
+    } else {
+        let dp_max_global_b = (lmb * ep_size).min(dp_attn::DP_MAX_GLOBAL_TOKENS);
+        DpSuperbatchCaps {
+            local_max_slots: lmb,
+            slot_stride,
+            local_step_cap: slot_stride,
+            attn_strip_cap: slot_stride,
+            dp_max_global_b,
+            enabled: false,
+        }
+    }
+}
+
 /// Wave 38A / Wave 39B: Per-global-slot replica metadata for an active Mirrored-KV Narrow `TP=2/4` sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NarrowMirrorEntry {
@@ -1389,8 +1477,15 @@ pub struct LayerWeights {
 /// graph-colored `HBM3e` arena (`_transient_arena`) planned and verified by [`arena_color`].
 #[derive(Debug)]
 pub struct ScratchBuffers {
-    /// Packed batch rows the scratch buffers were sized for.
+    /// Local KV slot stride (`local_max_slots + narrow_max_slots + 1` in DP mode; sizes
+    /// `window_kv`, `paged_kv`, `comp_*_state`, `d_win_idxs`, and `d_slot_dec_min_win_pos`).
     pub max_batch: usize,
+    /// Per-GPU step token capacity (`>= max_batch`; `2048` in Wave 58A DP superbatch mode, sizing
+    /// per-token residual/state buffers `h_hc`, `h_norm`, `sub_out`, `cand_blocks`, `d_active_topk_idxs`).
+    pub local_step_cap: usize,
+    /// Per-GPU transient attention & `DSpark` arena strip capacity (`max_batch <= attn_strip_cap <= local_step_cap`;
+    /// `1280` in Wave 58A DP superbatch mode so `C = 1024 x block = 5` drafts in 1 single graphed pass).
+    pub attn_strip_cap: usize,
     /// Backing 256-byte-aligned `HBM3e` arena owning all colored transient [`ArenaSlice`]s.
     _transient_arena: DeviceBuf<u8>,
     /// Verified interference-graph coloring plan for `_transient_arena`.
@@ -1561,9 +1656,48 @@ impl ScratchBuffers {
         kv_unit_pages: Option<usize>,
         engram_cap: usize,
     ) -> Result<Self> {
+        Self::alloc_with_caps(
+            num_layers,
+            max_batch,
+            max_batch,
+            max_batch,
+            vocab_size,
+            kv_unit_pages,
+            engram_cap,
+        )
+    }
+
+    /// Wave 58A: Allocates per-step scratch buffers with decoupled KV slot stride (`max_batch`),
+    /// per-GPU step token capacity (`local_step_cap >= max_batch`), and transient attention/DSpark
+    /// arena strip capacity (`attn_strip_cap in max_batch..=local_step_cap`).
+    ///
+    /// # Errors
+    ///
+    /// Fails when `max_batch` or `local_step_cap` exceeds `DP_MAX_LOCAL_BATCH + 1` or any
+    /// GDDR7/UVA allocation fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single linear allocator keeping slot-indexed KV pools, transient arena, and per-token step buffers consistent"
+    )]
+    pub fn alloc_with_caps(
+        num_layers: usize,
+        max_batch: usize,
+        local_step_cap: usize,
+        attn_strip_cap: usize,
+        vocab_size: usize,
+        kv_unit_pages: Option<usize>,
+        engram_cap: usize,
+    ) -> Result<Self> {
         ensure!(
             max_batch > 0 && max_batch <= DP_MAX_LOCAL_BATCH + 1,
             "ScratchBuffers::alloc max_batch ({max_batch}) must be in 1..={}",
+            DP_MAX_LOCAL_BATCH + 1
+        );
+        let local_step_max = local_step_cap.max(max_batch);
+        let attn_strip_max = attn_strip_cap.clamp(max_batch, local_step_max);
+        ensure!(
+            local_step_max <= DP_MAX_LOCAL_BATCH + 1,
+            "ScratchBuffers::alloc local_step_cap ({local_step_max}) must be in 1..={}",
             DP_MAX_LOCAL_BATCH + 1
         );
         let d = ds41::HIDDEN_SIZE;
@@ -1605,45 +1739,45 @@ impl ScratchBuffers {
                 }
             }
         }
-        let (arena_plan, aidx) = plan_scratch_arena(max_batch, vocab_size, max_seq_len, full)?;
+        let (arena_plan, aidx) = plan_scratch_arena(attn_strip_max, vocab_size, max_seq_len, full)?;
         let transient_arena = DeviceBuf::<u8>::alloc(arena_plan.total_bytes)?;
 
-        let h_flat = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.h_flat), max_batch * d)?;
+        let h_flat = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.h_flat), attn_strip_max * d)?;
         let qr = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.qr),
-            max_batch * (ds41::Q_LORA_RANK + ds41::HEAD_DIM),
+            attn_strip_max * (ds41::Q_LORA_RANK + ds41::HEAD_DIM),
         )?;
-        let q = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.q), max_batch * q_dim)?;
-        let kv_cur = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.kv_cur), max_batch * WIN_KV_BYTES)?;
+        let q = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.q), attn_strip_max * q_dim)?;
+        let kv_cur = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.kv_cur), attn_strip_max * WIN_KV_BYTES)?;
         let attn_out = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.attn_out),
-            max_batch.min(1) * q_dim,
+            attn_strip_max.min(1) * q_dim,
         )?;
-        let o_lora = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.o_lora), max_batch * o_dim)?;
+        let o_lora = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.o_lora), attn_strip_max * o_dim)?;
         let gate_logits = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.gate_logits),
-            max_batch * ds41::N_ROUTED_EXPERTS,
+            attn_strip_max * ds41::N_ROUTED_EXPERTS,
         )?;
-        let ffn_gate = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.ffn_gate), max_batch * inter * 2)?;
-        let ffn_act = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.ffn_act), max_batch * inter)?;
+        let ffn_gate = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.ffn_gate), attn_strip_max * inter * 2)?;
+        let ffn_act = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.ffn_act), attn_strip_max * inter)?;
         let moe_act = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.moe_act),
-            max_batch * ds41::NUM_EXPERTS_PER_TOK * inter,
+            attn_strip_max * ds41::NUM_EXPERTS_PER_TOK * inter,
         )?;
-        let sub_out_f32 = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.sub_out_f32), max_batch * d)?;
+        let sub_out_f32 = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.sub_out_f32), attn_strip_max * d)?;
         let moe_w2_partial_f32 = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.moe_w2_partial_f32),
-            max_batch.min(16) * ds41::NUM_EXPERTS_PER_TOK * d,
+            attn_strip_max.min(16) * ds41::NUM_EXPERTS_PER_TOK * d,
         )?;
         let logits = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.logits),
-            max_batch.min(64) * vocab_size,
+            attn_strip_max.min(64) * vocab_size,
         )?;
         let engram_kv_proj = ArenaSlice::from_arena(
             &transient_arena,
@@ -1653,37 +1787,37 @@ impl ScratchBuffers {
         let qr_norm = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.qr_norm),
-            max_batch * ds41::Q_LORA_RANK,
+            attn_strip_max * ds41::Q_LORA_RANK,
         )?;
         let comp_kv_f32 = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.comp_kv_f32),
-            max_batch * ds41::HEAD_DIM,
+            attn_strip_max * ds41::HEAD_DIM,
         )?;
         let comp_sc_f32 = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.comp_sc_f32),
-            max_batch * ds41::HEAD_DIM,
+            attn_strip_max * ds41::HEAD_DIM,
         )?;
         let comp_latent = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.comp_latent),
-            max_batch * ds41::HEAD_DIM,
+            attn_strip_max * ds41::HEAD_DIM,
         )?;
         let idx_k_raw_f32 = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.idx_k_raw_f32),
-            max_batch * ds41::INDEX_HEAD_DIM,
+            attn_strip_max * ds41::INDEX_HEAD_DIM,
         )?;
         let idx_q_bf16 = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.idx_q_bf16),
-            max_batch * ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM,
+            attn_strip_max * ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM,
         )?;
         let idx_w_f32 = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.idx_w_f32),
-            max_batch * ds41::INDEX_N_HEADS,
+            attn_strip_max * ds41::INDEX_N_HEADS,
         )?;
         let idx_score_scratch = ArenaSlice::from_arena(
             &transient_arena,
@@ -1698,25 +1832,27 @@ impl ScratchBuffers {
 
         Ok(Self {
             max_batch,
+            local_step_cap: local_step_max,
+            attn_strip_cap: attn_strip_max,
             _transient_arena: transient_arena,
             arena_plan,
-            h_hc: DeviceBuf::alloc(max_batch * hc * d)?,
-            h_hc_alt: DeviceBuf::alloc(max_batch * hc * d)?,
+            h_hc: DeviceBuf::alloc(local_step_max * hc * d)?,
+            h_hc_alt: DeviceBuf::alloc(local_step_max * hc * d)?,
             h_flat,
-            h_norm: DeviceBuf::alloc(max_batch * d)?,
-            pre_mix: DeviceBuf::alloc(max_batch * hc)?,
-            post_mix: DeviceBuf::alloc(max_batch * hc)?,
-            comb_mix: DeviceBuf::alloc(max_batch * hc * hc)?,
-            next_pre_mix: DeviceBuf::alloc(max_batch * hc)?,
+            h_norm: DeviceBuf::alloc(local_step_max * d)?,
+            pre_mix: DeviceBuf::alloc(local_step_max * hc)?,
+            post_mix: DeviceBuf::alloc(local_step_max * hc)?,
+            comb_mix: DeviceBuf::alloc(local_step_max * hc * hc)?,
+            next_pre_mix: DeviceBuf::alloc(local_step_max * hc)?,
             qr,
             q,
             kv_cur,
             attn_out,
             o_lora,
-            sub_out: DeviceBuf::alloc(max_batch * d)?,
+            sub_out: DeviceBuf::alloc(local_step_max * d)?,
             gate_logits,
-            moe_weights: DeviceBuf::alloc(max_batch * ds41::NUM_EXPERTS_PER_TOK)?,
-            moe_indices: DeviceBuf::alloc(max_batch * ds41::NUM_EXPERTS_PER_TOK)?,
+            moe_weights: DeviceBuf::alloc(local_step_max * ds41::NUM_EXPERTS_PER_TOK)?,
+            moe_indices: DeviceBuf::alloc(local_step_max * ds41::NUM_EXPERTS_PER_TOK)?,
             ffn_gate,
             ffn_act,
             moe_act,
@@ -1727,16 +1863,16 @@ impl ScratchBuffers {
                 num_layers * max_batch * WINDOW_RING_CAP * WIN_KV_BYTES,
             )?,
             logits,
-            out_ids: UvaPinnedBuf::alloc(max_batch)?,
-            d_sample_temps: UvaPinnedBuf::alloc(max_batch)?,
-            d_sample_top_ps: UvaPinnedBuf::alloc(max_batch)?,
-            d_sample_rng_u: UvaPinnedBuf::alloc(max_batch)?,
+            out_ids: UvaPinnedBuf::alloc(local_step_max)?,
+            d_sample_temps: UvaPinnedBuf::alloc(local_step_max)?,
+            d_sample_top_ps: UvaPinnedBuf::alloc(local_step_max)?,
+            d_sample_rng_u: UvaPinnedBuf::alloc(local_step_max)?,
             d_logit_mask: UvaPinnedBuf::alloc(
                 max_batch.max(16) * crate::structured::LOGIT_MASK_WORDS,
             )?,
-            d_token_ids: UvaPinnedBuf::alloc(max_batch)?,
-            d_pos_ids: UvaPinnedBuf::alloc(max_batch)?,
-            d_init_pre: DeviceBuf::alloc(max_batch * hc)?,
+            d_token_ids: UvaPinnedBuf::alloc(local_step_max)?,
+            d_pos_ids: UvaPinnedBuf::alloc(local_step_max)?,
+            d_init_pre: DeviceBuf::alloc(local_step_max * hc)?,
             d_win_idxs: DeviceBuf::alloc(max_batch * 8)?,
             d_layer_uva_miss: {
                 let mut m = UvaPinnedBuf::alloc(num_layers.max(1) * 8)?;
@@ -1749,17 +1885,17 @@ impl ScratchBuffers {
                 u
             },
             max_seq_len,
-            d_seq_slots: UvaPinnedBuf::alloc(max_batch)?,
+            d_seq_slots: UvaPinnedBuf::alloc(local_step_max)?,
             d_slot_dec_min_win_pos: {
                 let mut d = UvaPinnedBuf::alloc(max_batch)?;
                 d.as_mut_slice().fill(0);
                 std::sync::atomic::fence(Ordering::Release);
                 d
             },
-            d_active_topk_idxs: DeviceBuf::alloc(max_batch * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK))?,
+            d_active_topk_idxs: DeviceBuf::alloc(local_step_max * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK))?,
             engram_emb_uva: [
-                UvaPinnedBuf::alloc(if full { engram_cap.max(max_batch) * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM } else { 1 })?,
-                UvaPinnedBuf::alloc(if full { engram_cap.max(max_batch) * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM } else { 1 })?,
+                UvaPinnedBuf::alloc(if full { engram_cap.max(local_step_max) * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM } else { 1 })?,
+                UvaPinnedBuf::alloc(if full { engram_cap.max(local_step_max) * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM } else { 1 })?,
             ],
             d_engram_ready: {
                 let mut f = UvaPinnedBuf::alloc(2)?;
@@ -1782,7 +1918,7 @@ impl ScratchBuffers {
             idx_score_scratch,
             cand_block_scores,
             cand_blocks: DeviceBuf::alloc(if full {
-                max_batch * ds41::CANDIDATE_TOPK_BLOCKS
+                local_step_max * ds41::CANDIDATE_TOPK_BLOCKS
             } else {
                 1
             })?,
@@ -3198,7 +3334,7 @@ pub struct DsparkBatchScratch {
 }
 
 impl DsparkBatchScratch {
-    fn alloc(stream: &CudaStream, max_tokens: usize) -> Result<Self> {
+    fn alloc(stream: &CudaStream, max_tokens: usize, init_pre_tokens: usize) -> Result<Self> {
         let m = max_tokens;
         let d = ds41::HIDDEN_SIZE;
         let hc = ds41::HC_MULT;
@@ -3206,7 +3342,7 @@ impl DsparkBatchScratch {
         let o_dim = ds41::O_GROUPS * ds41::O_LORA_RANK;
         let inter = ds41::MOE_INTERMEDIATE_SIZE;
         let topk = ds41::DSPARK_NUM_EXPERTS_PER_TOK;
-        let init_pre = vec![0.25f32; m * hc];
+        let init_pre = vec![0.25f32; init_pre_tokens.max(m) * hc];
         let d_init_pre = DeviceBuf::from_slice(&init_pre, stream)?;
         Ok(Self {
             max_tokens: m,
@@ -4934,6 +5070,8 @@ impl DsparkState {
     fn load(
         store: &SafetensorsStore,
         max_batch: usize,
+        local_step_max: usize,
+        attn_strip_max: usize,
         ep_rank: usize,
         ep_size: usize,
         expert_ep_rank: usize,
@@ -5205,15 +5343,22 @@ impl DsparkState {
 
         let max_k = crate::dspark_control::DSPARK_MAX_K;
         let max_chained_k = crate::dspark_control::MAX_CHAINED_VERIFY_K;
-        let batch_scratch_tokens = if ep_size > 1 {
-            DSPARK_MAX_LOCAL_BATCH_TOKENS
+        // Wave 58A: DP-Attention multi-stream drafting reuses idle main `ScratchBuffers`
+        // (up to `attn_strip_max = 1280` local tokens/GPU -> 1 single graphed pass at C=1024, block=5!),
+        // shrinking `DsparkBatchScratch` from `448` -> `88` tokens (-80.1 MiB/GPU) while keeping
+        // lightweight `d_init_pre` (`20 KiB`), `self_kv` (`360 KiB`), and `d_topk_idxs` (`695 KiB`)
+        // sized for the full `dspark_dp_tokens` strip.
+        let batch_scratch_tokens = DSPARK_MAX_PROB_BATCH_STREAMS * max_k;
+        let dspark_dp_tokens = if ep_size > 1 {
+            attn_strip_max.max(batch_scratch_tokens)
         } else {
-            DSPARK_MAX_PROB_BATCH_STREAMS * max_k
+            batch_scratch_tokens
         };
         let mut d_dp_prob_dspark_k_limits =
             UvaPinnedBuf::<u32>::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS)?;
         d_dp_prob_dspark_k_limits.as_mut_slice().fill(0);
-        let batch_scratch = DsparkBatchScratch::alloc(stream, batch_scratch_tokens)?;
+        let batch_scratch =
+            DsparkBatchScratch::alloc(stream, batch_scratch_tokens, dspark_dp_tokens)?;
         Ok(Self {
             main_proj,
             main_norm,
@@ -5235,12 +5380,12 @@ impl DsparkState {
             d_batch_confidence,
             layers,
             batch_scratch,
-            main_hidden: DeviceBuf::alloc(max_batch * 3 * ds41::HIDDEN_SIZE)?,
+            main_hidden: DeviceBuf::alloc(local_step_max.max(max_batch) * 3 * ds41::HIDDEN_SIZE)?,
             main_x_raw: DeviceBuf::alloc(max_batch * ds41::HIDDEN_SIZE)?,
             main_x: DeviceBuf::alloc(max_batch * ds41::HIDDEN_SIZE)?,
             main_kv_raw: DeviceBuf::alloc(max_batch * ds41::NUM_MTP_LAYERS * ds41::HEAD_DIM)?,
             window_kv,
-            self_kv: DeviceBuf::alloc(batch_scratch_tokens * COMP_KV_BYTES)?,
+            self_kv: DeviceBuf::alloc(dspark_dp_tokens * COMP_KV_BYTES)?,
             d_seed_pos: UvaPinnedBuf::alloc(max_batch)?,
             d_seed_slots: UvaPinnedBuf::alloc(max_batch)?,
             d_draft_tids: UvaPinnedBuf::alloc(max_k)?,
@@ -5248,7 +5393,7 @@ impl DsparkState {
             d_draft_slots: UvaPinnedBuf::alloc(max_k)?,
             d_start_pos: UvaPinnedBuf::alloc(1)?,
             d_topk_idxs: DeviceBuf::alloc(
-                batch_scratch_tokens * (ds41::SLIDING_WINDOW + max_k),
+                dspark_dp_tokens * (ds41::SLIDING_WINDOW + max_k),
             )?,
             d_out_ids: UvaPinnedBuf::alloc(max_k + 1)?,
             d_batch_draft_tids: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
@@ -5550,14 +5695,21 @@ impl Gb300ModelRunner {
             .filter(|&n| n >= 1);
         on_phase("Discovering NVIDIA Blackwell SM120 GPUs & enabling PCIe 5.0 P2P mesh");
         // Auto-size per-peer P2P staging: 10 MiB/peer fits local_b <= 1024 BF16 (80 MiB/GPU at N=4,
-        // 180 MiB at N=9), scaling to 20 MiB/peer when local_b = 2048 (--max-num-seqs 8192 on 4 GPUs).
+        // 180 MiB at N=9), scaling to 16 MiB/peer under Wave 58A Super-Batch (so local_b = 1280
+        // DSpark draft & local_b = 1536 K=5 verify final_norm AG hit 1-hop hardware DMA Direct CE-AG!),
+        // and up to 20 MiB/peer when --max-num-seqs 8192 on 4 GPUs.
         let est_local_batch = max_batch
             .min(dp_attn::DP_MAX_GLOBAL_TOKENS)
             .div_ceil(req_gpus.unwrap_or(4))
             .min(DP_MAX_LOCAL_BATCH);
+        let min_staging_mib = if dp_superbatch_env_enabled() && est_local_batch >= 1024 {
+            16
+        } else {
+            10
+        };
         let p2p_staging_mib = (est_local_batch * (ds41::HIDDEN_SIZE * 2))
             .div_ceil(1024 * 1024)
-            .max(10);
+            .max(min_staging_mib);
         let p2p_staging_bytes_per_peer = p2p_staging_mib * 1024 * 1024;
         let mesh = Sm120Mesh::init(req_gpus, p2p_staging_bytes_per_peer)?;
         let ep_size = mesh.world_size();
@@ -5607,7 +5759,12 @@ impl Gb300ModelRunner {
         let seed_cache = load_hot_expert_cache(ds41::NUM_HIDDEN_LAYERS, ds41::N_ROUTED_EXPERTS);
         let dp_attn_enabled = ep_size > 1
             && std::env::var("SAGE_DP_ATTN").ok().as_deref() != Some("0");
-        let (local_max_batch, dp_max_global_b, dp_shared_full) = if dp_attn_enabled {
+        let narrow_max_slots = if dp_attn_enabled && (ep_size == 2 || ep_size == 4) {
+            NARROW_MAX_SLOTS
+        } else {
+            0
+        };
+        let (caps, dp_shared_full) = if dp_attn_enabled {
             let min_gpu_free_gib = mesh
                 .initial_free_bytes
                 .iter()
@@ -5633,18 +5790,34 @@ impl Gb300ModelRunner {
                 .min(dp_attn::DP_MAX_GLOBAL_TOKENS)
                 .div_ceil(ep_size)
                 .clamp(16, vram_lmb_cap);
-            let gmb = (lmb * ep_size).min(dp_attn::DP_MAX_GLOBAL_TOKENS);
+            let caps = compute_dp_superbatch_caps(
+                true,
+                ep_size,
+                lmb,
+                vram_lmb_cap,
+                narrow_max_slots,
+                est_post_weight_free_gib,
+                dp_superbatch_env_enabled(),
+            );
             let full_shared = dp_shared_overlap_env_enabled() && est_post_weight_free_gib >= 11.0;
-            (lmb, gmb, full_shared)
+            (caps, full_shared)
         } else {
             let lmb = max_batch.clamp(16, MAX_RUNNER_TOKENS);
-            (lmb, lmb, false)
+            let caps = compute_dp_superbatch_caps(false, ep_size, lmb, lmb, 0, 0.0, false);
+            (caps, false)
         };
+        let local_max_batch = caps.local_max_slots;
+        let dp_max_global_b = caps.dp_max_global_b;
+        let local_step_cap = caps.local_step_cap;
+        let attn_strip_cap = caps.attn_strip_cap;
         if dp_attn_enabled {
             info!(
                 ep_size,
-                local_max_batch,
+                local_max_slots = local_max_batch,
+                local_step_cap,
+                attn_strip_cap,
                 dp_max_global_b,
+                dp_superbatch = caps.enabled,
                 dp_shared_full,
                 "Enabling True Arbitrary-N DP-Attention (DP=N Attention + EP=N MoE)"
             );
@@ -5653,19 +5826,14 @@ impl Gb300ModelRunner {
         // - `[0 .. local_max_batch)`: canonical Wide slots owned by this rank (`gslot / ep_size`)
         // - `[local_max_batch .. local_max_batch + narrow_max_slots)`: Wave 38A non-owner mirror slots
         // - `max_batch - 1`: reserved dummy KV sink for bucket-padded CUDA Graph rows (`pos = 0`)
-        // Scheduler caps global slots at `dp_max_global_b = local_max_batch * ep_size`, so canonical
-        // slots, mirror slots, and `dummy_slot` are strictly pairwise disjoint.
-        let narrow_max_slots = if dp_attn_enabled && (ep_size == 2 || ep_size == 4) {
-            NARROW_MAX_SLOTS
-        } else {
-            0
-        };
+        // Scheduler caps global canonical slots at `local_max_batch * ep_size`, while step token
+        // capacity decouples up to `dp_max_global_b = local_step_cap * ep_size` (`8,192`) via
+        // 2-wave strip-attention (`<= 1,024` tokens/wave), keeping canonical slots, mirror slots,
+        // and `dummy_slot` strictly pairwise disjoint with zero extra KV-slot VRAM.
         let narrow_mirror_base = local_max_batch;
-        let max_batch = if dp_attn_enabled {
-            local_max_batch + narrow_max_slots + 1
-        } else {
-            local_max_batch
-        };
+        let max_batch = caps.slot_stride;
+        let local_step_max = local_step_cap.max(max_batch);
+        let attn_strip_max = attn_strip_cap.clamp(max_batch, local_step_max);
         let shared_kvpark_l3 = kvpark_l3::KvParkL3::open_default().map(Arc::new);
         let shared_dp_l1_index = dp_attn_enabled.then(|| Arc::new(prefix_cache::DpL1PrefixIndex::new()));
         let shared_dp_slot_prefix_group: Option<Arc<[AtomicU64]>> = dp_attn_enabled.then(|| {
@@ -6070,6 +6238,8 @@ impl Gb300ModelRunner {
                             match DsparkState::load(
                                 store,
                                 max_batch,
+                                local_step_max,
+                                attn_strip_max,
                                 ep_rank,
                                 ep_size,
                                 expert_ep_rank,
@@ -6184,7 +6354,11 @@ impl Gb300ModelRunner {
                             .unwrap_or(1536);
                         let win_kv_bytes = ds41::NUM_HIDDEN_LAYERS * max_batch * WINDOW_RING_CAP * WIN_KV_BYTES;
                         let comp_st_bytes = 6 * max_batch * COMP_STATE_RING * ds41::HEAD_DIM * 4;
-                        let local_misc_bytes = max_batch * (208 * 1024) + 144 * 1024 * 1024;
+                        let local_step_extra_bytes =
+                            local_step_max.saturating_sub(max_batch) * (116 * 1024)
+                                + attn_strip_max.saturating_sub(max_batch) * (92 * 1024);
+                        let local_misc_bytes =
+                            max_batch * (208 * 1024) + local_step_extra_bytes + 144 * 1024 * 1024;
                         let dp_bytes = if dp_attn_enabled {
                             let shared_extra = if dp_shared_full {
                                 dp_max_global_b * (ds41::MOE_INTERMEDIATE_SIZE * 6)
@@ -6221,9 +6395,11 @@ impl Gb300ModelRunner {
                         } else {
                             max_batch
                         };
-                        let mut scratch = ScratchBuffers::alloc_with_kv_pages_and_engram_cap(
+                        let mut scratch = ScratchBuffers::alloc_with_caps(
                             ds41::NUM_HIDDEN_LAYERS,
                             max_batch,
+                            local_step_max,
+                            attn_strip_max,
                             ds41::VOCAB_SIZE,
                             Some(kv_unit_pages),
                             engram_cap,
@@ -6241,10 +6417,12 @@ impl Gb300ModelRunner {
                         } else {
                             None
                         };
-                        let mut init_pre = Vec::with_capacity(max_batch * ds41::HC_MULT);
+                        let mut init_pre = Vec::with_capacity(local_step_max * ds41::HC_MULT);
+                        for _ in 0..local_step_max {
+                            init_pre.extend_from_slice(&[1.0f32, 0.0, 0.0, 0.0]);
+                        }
                         let mut win_idxs = Vec::with_capacity(max_batch * 8);
                         for _ in 0..max_batch {
-                            init_pre.extend_from_slice(&[1.0f32, 0.0, 0.0, 0.0]);
                             for t in 0..8i32 {
                                 win_idxs.push(t);
                             }
@@ -6897,6 +7075,40 @@ impl Gb300ModelRunner {
     #[must_use]
     pub fn dp_max_global_b(&self) -> usize {
         self.dp_scratch.as_ref().map_or(0, |d| d.max_global_b)
+    }
+
+    /// Wave 58A: Per-GPU step token capacity (`2048` in DP superbatch mode, else `scratch.max_batch`).
+    #[inline]
+    #[must_use]
+    pub const fn local_step_cap(&self) -> usize {
+        self.scratch.local_step_cap
+    }
+
+    /// Wave 58A: Per-GPU attention/DSpark transient arena strip capacity (`1280` in DP superbatch mode).
+    #[inline]
+    #[must_use]
+    pub const fn attn_strip_cap(&self) -> usize {
+        self.scratch.attn_strip_cap
+    }
+
+    /// Wave 58A: Canonical per-GPU KV sequence slot capacity (`1024` on 4x 96 GiB; strictly disjoint
+    /// from Narrow mirror slots `[local_max_slots .. local_max_slots + narrow_max_slots)` and `dummy_slot`).
+    #[inline]
+    #[must_use]
+    pub const fn local_max_slots(&self) -> usize {
+        self.narrow_mirror_base
+    }
+
+    /// Wave 58A: Global canonical KV sequence slot capacity (`local_max_slots * ep_size` in DP mode,
+    /// e.g. `4096` on 4x 96 GiB even when `dp_max_global_b = 8192`).
+    #[inline]
+    #[must_use]
+    pub const fn max_global_slots(&self) -> usize {
+        if self.dp_attn_enabled {
+            self.narrow_mirror_base * self.ep_size
+        } else {
+            self.scratch.max_batch
+        }
     }
 
     /// O(1), zero-IPC prefix-sharing group identifier for `global_slot` (`0` if logical page 0 is

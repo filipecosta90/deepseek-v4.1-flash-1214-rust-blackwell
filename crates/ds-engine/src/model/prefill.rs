@@ -113,8 +113,9 @@ impl Gb300ModelRunner {
     /// Maximum per-GPU local tokens safely supported by `scratch` (`h_norm`, `q`, `kv_cur`, etc.)
     /// in one DP-Attention packed prefill / 2-Wave YOCO / Sarathi-Serve piggyback step.
     ///
-    /// Strictly respects both `self.scratch.max_batch` and `dp_max_global_b / ep_size` so no rank
-    /// can ever overflow its local attention/norm scratch buffers.
+    /// Strictly respects both `self.scratch.local_step_cap` (`2,048` in Wave 58A DP superbatch
+    /// mode via 2-wave strip-attention, else `max_batch`) and `dp_max_global_b / ep_size` so no
+    /// rank can ever overflow its local attention/norm scratch buffers.
     #[inline]
     #[must_use]
     pub fn max_local_prefill_chunk(&self) -> usize {
@@ -123,8 +124,8 @@ impl Gb300ModelRunner {
             let dp_local = self
                 .dp_scratch
                 .as_ref()
-                .map_or(self.scratch.max_batch, |d| d.max_global_b / ep_n);
-            self.scratch.max_batch.min(dp_local)
+                .map_or(self.scratch.local_step_cap, |d| d.max_global_b / ep_n);
+            self.scratch.local_step_cap.min(dp_local)
         } else {
             self.scratch.max_batch
         }

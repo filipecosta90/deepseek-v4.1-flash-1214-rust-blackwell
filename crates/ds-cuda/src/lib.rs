@@ -2254,6 +2254,44 @@ pub mod ffi {
             nvf4_mode: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 58B: Converts on-disk MXFP4 (`E2M1` + block-32 `UE8M0`) weights to WHT-16 rotated NVFP4 (`E2M1` + block-16 `UE4M3`).
+        pub fn ds_mxfp4_to_wht16_nvfp4_sm120(
+            src_mxfp4: *const u8,
+            src_ue8m0: *const u8,
+            dst_nvfp4: *mut u8,
+            dst_ue4m3: *mut u8,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 58B: Applies in-register orthonormal WHT-16 per 16-element K-block and quantizes BF16 activations to NVFP4 (`E2M1` + `UE4M3`).
+        pub fn ds_bf16_to_wht16_nvfp4_sm120(
+            a_bf16: *const u16,
+            dst_nvfp4: *mut u8,
+            dst_ue4m3: *mut u8,
+            m: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 58B: SM120 WHT-16 rotated `W4A4` (`NVFP4 x NVFP4`, `m16n8k64.e2m1.e2m1.ue4m3`) routed MoE forward.
+        pub fn ds_moe_prefill_wht16_nvfp4_forward(
+            a_bf16: *const u16,
+            experts: *const DsMxfp4ExpertPtrs,
+            hbm_mask: *const u64,
+            moe_indices: *const i32,
+            moe_weights: *const f32,
+            a_f16_ws: *mut u16,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            group_ws: *mut i32,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            stream: DsStream,
+        ) -> i32;
         /// Quantize local BF16 activations + pack router indices/weights into compact MXFP8+route rows for Ring AG.
         pub fn ds_moe_pack_bf16_to_mxfp8_routes(
             a_bf16: *const u16,
@@ -12740,6 +12778,1020 @@ mod tests {
                 }
                 assert_tp_matches(path_label, m, tp, &full_out, &sum_out);
             }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Wave 58B end-to-end WHT-16 round-trip, heavy-tailed differential accuracy, and 96-expert SM120 roofline speed benchmark"
+    )]
+    fn test_sm120_wht16_nvfp4_moe_accuracy_and_speed() {
+        let _dev = Gb300Device::init().expect("init Blackwell device");
+        let stream = CudaStream::new().expect("create stream");
+        let mut rng = SplitMix64(0x58B0_1616_E2D1_2026);
+
+        let wht16_f64 = |v: &mut [f64; 16]| {
+            let mut step = 1usize;
+            while step < 16 {
+                let mut i = 0usize;
+                while i < 16 {
+                    for j in 0..step {
+                        let a = v[i + j];
+                        let b = v[i + j + step];
+                        v[i + j] = a + b;
+                        v[i + j + step] = a - b;
+                    }
+                    i += step * 2;
+                }
+                step *= 2;
+            }
+            for x in v.iter_mut() {
+                *x *= 0.25;
+            }
+        };
+
+        let diff_metrics = |got: &[f32], reference: &[f64]| -> (f64, f64) {
+            assert_eq!(
+                got.len(),
+                reference.len(),
+                "differential comparison length mismatch"
+            );
+            let mut dot = 0.0f64;
+            let mut ng = 0.0f64;
+            let mut nr = 0.0f64;
+            let mut diff_sq = 0.0f64;
+            for (&g, &r) in got.iter().zip(reference) {
+                assert!(g.is_finite(), "non-finite GPU output value {g}");
+                let gf = f64::from(g);
+                dot += gf * r;
+                ng += gf * gf;
+                nr += r * r;
+                let d = gf - r;
+                diff_sq += d * d;
+            }
+            let rel_l2 = diff_sq.sqrt() / nr.sqrt().max(1e-12);
+            let cos = dot / (ng.sqrt() * nr.sqrt()).max(1e-12);
+            (rel_l2, cos)
+        };
+
+        let decode_nvfp4_row_wht16 = |fp4: &[u8], sf: &[u8], cols: usize, alpha: f64| -> Vec<f64> {
+            let mut out = vec![0.0f64; cols];
+            for blk in 0..(cols / 16) {
+                let sc = decode_e4m3fn(sf[blk]) * alpha;
+                let mut v = [0.0f64; 16];
+                for byte_i in 0..8 {
+                    let p = fp4[blk * 8 + byte_i];
+                    v[byte_i * 2] = decode_e2m1(p & 0x0F) * sc;
+                    v[byte_i * 2 + 1] = decode_e2m1(p >> 4) * sc;
+                }
+                wht16_f64(&mut v);
+                out[blk * 16..(blk + 1) * 16].copy_from_slice(&v);
+            }
+            out
+        };
+
+        let quant_naive_nvfp4_block16 = |blk: &[f64; 16]| -> [f64; 16] {
+            const E2M1: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+            let amax = blk.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
+            if amax == 0.0 {
+                return [0.0; 16];
+            }
+            let target_sf = (amax / 6.0).clamp(2.0f64.powi(-9), 448.0);
+            let mut best_sf = decode_e4m3fn(1);
+            let mut best_d = (best_sf - target_sf).abs();
+            for b in 2u8..=0x7Eu8 {
+                let cand = decode_e4m3fn(b);
+                let d = (cand - target_sf).abs();
+                if d < best_d {
+                    best_d = d;
+                    best_sf = cand;
+                }
+            }
+            let mut out = [0.0f64; 16];
+            for (dst, &x) in out.iter_mut().zip(blk) {
+                let ax = (x / best_sf).abs();
+                let mut q = 0.0f64;
+                let mut qd = ax;
+                for &lvl in &E2M1 {
+                    let d = (lvl - ax).abs();
+                    if d < qd {
+                        qd = d;
+                        q = lvl;
+                    }
+                }
+                *dst = (if x < 0.0 { -q } else { q }) * best_sf;
+            }
+            out
+        };
+
+        // ---------------------------------------------------------------------
+        // 1. Exact WHT-16 round-trip on CPU & GPU (`ds_bf16_to_wht16_nvfp4_sm120`
+        //    and `ds_mxfp4_to_wht16_nvfp4_sm120`).
+        // ---------------------------------------------------------------------
+        for _ in 0..16 {
+            let mut orig = [0.0f64; 16];
+            for x in &mut orig {
+                *x = rng.next_f64_signed() * 10.0;
+            }
+            let mut rt = orig;
+            wht16_f64(&mut rt);
+            wht16_f64(&mut rt);
+            for (a, b) in orig.iter().zip(&rt) {
+                assert!(
+                    (a - b).abs() < 1e-12,
+                    "CPU WHT-16 round-trip failed: orig={a}, rt={b}"
+                );
+            }
+        }
+
+        // GPU BF16 -> WHT-16 NVFP4 exact impulse round-trip (24.0 * e_j -> all +-6.0, sf=1.0).
+        let mut imp_bf16 = vec![bf16::from_f32(0.0).to_bits(); 16 * 16];
+        for j in 0..16 {
+            imp_bf16[j * 16 + j] = bf16::from_f32(24.0).to_bits();
+        }
+        let imp_bf16_d = DeviceBuf::from_slice(&imp_bf16, &stream).expect("upload impulse bf16");
+        let mut imp_fp4_d = DeviceBuf::<u8>::alloc(16 * 8).expect("alloc impulse fp4");
+        let mut imp_sf_d = DeviceBuf::<u8>::alloc(16).expect("alloc impulse sf");
+        check_cuda(
+            // SAFETY: valid device buffers for [16, 16] BF16 -> [16, 8] NVFP4 + [16, 1] UE4M3.
+            unsafe {
+                ffi::ds_bf16_to_wht16_nvfp4_sm120(
+                    imp_bf16_d.as_ptr(),
+                    imp_fp4_d.as_mut_ptr(),
+                    imp_sf_d.as_mut_ptr(),
+                    16,
+                    16,
+                    stream.raw(),
+                )
+            },
+            "ds_bf16_to_wht16_nvfp4_sm120_impulse",
+        )
+        .expect("impulse bf16->wht16 nvfp4");
+        let mut imp_fp4_h = vec![0u8; 16 * 8];
+        let mut imp_sf_h = vec![0u8; 16];
+        imp_fp4_d
+            .copy_to_host(&mut imp_fp4_h, &stream)
+            .expect("d2h impulse fp4");
+        imp_sf_d
+            .copy_to_host(&mut imp_sf_h, &stream)
+            .expect("d2h impulse sf");
+        stream.sync().expect("sync impulse bf16");
+        for j in 0..16 {
+            let rec =
+                decode_nvfp4_row_wht16(&imp_fp4_h[j * 8..(j + 1) * 8], &imp_sf_h[j..=j], 16, 1.0);
+            for (c, &val) in rec.iter().enumerate() {
+                let expected = if c == j { 24.0 } else { 0.0 };
+                assert!(
+                    (val - expected).abs() < 1e-5,
+                    "GPU BF16 WHT-16 impulse round-trip mismatch at row={j}, col={c}: got={val}, exp={expected}"
+                );
+            }
+        }
+
+        // GPU MXFP4 -> WHT-16 NVFP4 exact impulse round-trip (6.0 * 2^-4 * e_j -> +-1.5/16 -> exact!).
+        let mut w_imp_mx = vec![0u8; 16 * 16];
+        let w_imp_sc = vec![123u8; 16]; // 2^(123-127) = 2^-4 = 0.0625
+        for j in 0..16 {
+            let byte_idx = j / 2;
+            w_imp_mx[j * 16 + byte_idx] = if (j & 1) == 0 { 0x07 } else { 0x70 }; // +6.0 nibble
+        }
+        let w_imp_mx_d = DeviceBuf::from_slice(&w_imp_mx, &stream).expect("upload impulse w_mx");
+        let w_imp_sc_d = DeviceBuf::from_slice(&w_imp_sc, &stream).expect("upload impulse w_sc");
+        let mut w_imp_nv_d = DeviceBuf::<u8>::alloc(16 * 16).expect("alloc impulse w_nv");
+        let mut w_imp_u43_d = DeviceBuf::<u8>::alloc(16 * 2).expect("alloc impulse w_u43");
+        check_cuda(
+            // SAFETY: valid device buffers for [16, 32] MXFP4 -> WHT-16 NVFP4.
+            unsafe {
+                ffi::ds_mxfp4_to_wht16_nvfp4_sm120(
+                    w_imp_mx_d.as_ptr(),
+                    w_imp_sc_d.as_ptr(),
+                    w_imp_nv_d.as_mut_ptr(),
+                    w_imp_u43_d.as_mut_ptr(),
+                    16,
+                    32,
+                    stream.raw(),
+                )
+            },
+            "ds_mxfp4_to_wht16_nvfp4_sm120_impulse",
+        )
+        .expect("impulse mxfp4->wht16 nvfp4");
+        let mut w_imp_nv_h = vec![0u8; 16 * 16];
+        let mut w_imp_u43_h = vec![0u8; 16 * 2];
+        w_imp_nv_d
+            .copy_to_host(&mut w_imp_nv_h, &stream)
+            .expect("d2h impulse w_nv");
+        w_imp_u43_d
+            .copy_to_host(&mut w_imp_u43_h, &stream)
+            .expect("d2h impulse w_u43");
+        stream.sync().expect("sync impulse w");
+        for j in 0..16 {
+            let rec = decode_nvfp4_row_wht16(
+                &w_imp_nv_h[j * 16..(j + 1) * 16],
+                &w_imp_u43_h[j * 2..(j + 1) * 2],
+                32,
+                0.0625,
+            );
+            for (c, &val) in rec.iter().enumerate() {
+                let expected = if c == j { 6.0 * 0.0625 } else { 0.0 };
+                assert!(
+                    (val - expected).abs() < 1e-5,
+                    "GPU MXFP4 WHT-16 impulse round-trip mismatch at row={j}, col={c}: got={val}, exp={expected}"
+                );
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // 2. Small-problem differential accuracy (m=64, k=512, inter=256, 4 experts)
+        //    with realistic heavy-tailed outlier activations (std=1.0 + 5% at 15..25).
+        // ---------------------------------------------------------------------
+        let m_acc = 64usize;
+        let k_acc = 512usize;
+        let inter_acc = 256usize;
+        let n_exp_acc = 4usize;
+        let topk_acc = 2usize;
+        let swiglu_limit = 7.0f32;
+
+        // SAFETY: ensures tile cap covers all local experts across the entire test.
+        unsafe {
+            ffi::ds_moe_set_ep_max_local_experts(96);
+        }
+
+        // Heavy-tailed outlier activations: std ~ 1.0 + 5% outlier channels (26 of 512) at 15..25.
+        let mut is_outlier = vec![false; k_acc];
+        for c in (0..k_acc).step_by(20) {
+            is_outlier[c] = true;
+        }
+        let mut a_acc_bf16 = Vec::with_capacity(m_acc * k_acc);
+        let mut a_acc_f64 = Vec::with_capacity(m_acc * k_acc);
+        for _ in 0..m_acc {
+            for &out_ch in &is_outlier {
+                let v = if out_ch {
+                    let sign = if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
+                    sign * (15.0 + 10.0 * rng.next_f64_signed().abs())
+                } else {
+                    // Irwin-Hall (sum of 3 Uniform[-1, 1]) has mean 0, std = 1.0.
+                    rng.next_f64_signed() + rng.next_f64_signed() + rng.next_f64_signed()
+                };
+                let b = bf16::from_f32(nar32(v));
+                a_acc_bf16.push(b.to_bits());
+                a_acc_f64.push(f64::from(b.to_f32()));
+            }
+        }
+        let a_acc_d = DeviceBuf::from_slice(&a_acc_bf16, &stream).expect("upload a_acc");
+
+        // Compare GPU WHT-16 NVFP4 vs Naive NVFP4 directly on the heavy-tailed activation tensor!
+        let mut a_wht_fp4_d = DeviceBuf::<u8>::alloc(m_acc * (k_acc / 2)).expect("alloc a_wht_fp4");
+        let mut a_wht_sf_d = DeviceBuf::<u8>::alloc(m_acc * (k_acc / 16)).expect("alloc a_wht_sf");
+        check_cuda(
+            // SAFETY: valid device buffers sized for [m_acc, k_acc].
+            unsafe {
+                ffi::ds_bf16_to_wht16_nvfp4_sm120(
+                    a_acc_d.as_ptr(),
+                    a_wht_fp4_d.as_mut_ptr(),
+                    a_wht_sf_d.as_mut_ptr(),
+                    d32(m_acc),
+                    d32(k_acc),
+                    stream.raw(),
+                )
+            },
+            "ds_bf16_to_wht16_nvfp4_sm120_acc",
+        )
+        .expect("quantize outlier activations via WHT-16");
+        let mut a_wht_fp4_h = vec![0u8; m_acc * (k_acc / 2)];
+        let mut a_wht_sf_h = vec![0u8; m_acc * (k_acc / 16)];
+        a_wht_fp4_d
+            .copy_to_host(&mut a_wht_fp4_h, &stream)
+            .expect("d2h a_wht_fp4");
+        a_wht_sf_d
+            .copy_to_host(&mut a_wht_sf_h, &stream)
+            .expect("d2h a_wht_sf");
+        stream.sync().expect("sync a_wht");
+
+        let mut a_wht_rec = Vec::with_capacity(m_acc * k_acc);
+        let mut a_naive_rec = Vec::with_capacity(m_acc * k_acc);
+        for r in 0..m_acc {
+            let rec_row = decode_nvfp4_row_wht16(
+                &a_wht_fp4_h[r * (k_acc / 2)..(r + 1) * (k_acc / 2)],
+                &a_wht_sf_h[r * (k_acc / 16)..(r + 1) * (k_acc / 16)],
+                k_acc,
+                1.0,
+            );
+            for x in rec_row {
+                a_wht_rec.push(nar32(x));
+            }
+            for blk in 0..(k_acc / 16) {
+                let mut b = [0.0f64; 16];
+                b.copy_from_slice(&a_acc_f64[r * k_acc + blk * 16..r * k_acc + (blk + 1) * 16]);
+                let q = quant_naive_nvfp4_block16(&b);
+                for x in q {
+                    a_naive_rec.push(nar32(x));
+                }
+            }
+        }
+        let (act_naive_l2, act_naive_cos) = diff_metrics(&a_naive_rec, &a_acc_f64);
+        let (act_wht_l2, act_wht_cos) = diff_metrics(&a_wht_rec, &a_acc_f64);
+        eprintln!(
+            "[Wave 58B Act Quant | outliers 5% @ 15-25] Naive NVFP4: rel_l2={act_naive_l2:.5}, cos={act_naive_cos:.6} | WHT-16 NVFP4: rel_l2={act_wht_l2:.5}, cos={act_wht_cos:.6}"
+        );
+        assert!(
+            act_wht_l2 < act_naive_l2 && act_wht_cos >= 0.995,
+            "WHT-16 NVFP4 activation quant should beat Naive NVFP4 and reach cos >= 0.995 (wht={act_wht_l2:.5}/{act_wht_cos:.6}, naive={act_naive_l2:.5}/{act_naive_cos:.6})"
+        );
+
+        // Build 4 MXFP4 experts + GPU-converted WHT-16 NVFP4 experts.
+        struct AccExpert {
+            w1_mx: Vec<u8>,
+            w1_sc: Vec<u8>,
+            w2_mx: Vec<u8>,
+            w2_sc: Vec<u8>,
+            w3_mx: Vec<u8>,
+            w3_sc: Vec<u8>,
+            w1_wht_f64: Vec<f64>,
+            w2_wht_f64: Vec<f64>,
+            w3_wht_f64: Vec<f64>,
+        }
+        let mut acc_exps = Vec::with_capacity(n_exp_acc);
+        let mut mx_bufs = Vec::with_capacity(n_exp_acc);
+        let mut wht_bufs = Vec::with_capacity(n_exp_acc);
+        let mut mx_ptrs = Vec::with_capacity(n_exp_acc);
+        let mut wht_ptrs = Vec::with_capacity(n_exp_acc);
+
+        let convert_mat = |src_mx: &[u8],
+                           src_sc: &[u8],
+                           rows: usize,
+                           cols: usize|
+         -> (
+            DeviceBuf<u8>,
+            DeviceBuf<u8>,
+            DeviceBuf<u8>,
+            DeviceBuf<u8>,
+            Vec<f64>,
+        ) {
+            let s_mx_d = DeviceBuf::from_slice(src_mx, &stream).expect("upload src_mx");
+            let s_sc_d = DeviceBuf::from_slice(src_sc, &stream).expect("upload src_sc");
+            let mut d_nv_d = DeviceBuf::<u8>::alloc(rows * (cols / 2)).expect("alloc d_nv");
+            let mut d_u43_d = DeviceBuf::<u8>::alloc(rows * (cols / 16)).expect("alloc d_u43");
+            check_cuda(
+                // SAFETY: device buffers sized for [rows, cols] MXFP4 -> WHT-16 NVFP4.
+                unsafe {
+                    ffi::ds_mxfp4_to_wht16_nvfp4_sm120(
+                        s_mx_d.as_ptr(),
+                        s_sc_d.as_ptr(),
+                        d_nv_d.as_mut_ptr(),
+                        d_u43_d.as_mut_ptr(),
+                        d32(rows),
+                        d32(cols),
+                        stream.raw(),
+                    )
+                },
+                "ds_mxfp4_to_wht16_nvfp4_sm120",
+            )
+            .expect("convert expert matrix to WHT-16 NVFP4");
+            let mut d_nv_h = vec![0u8; rows * (cols / 2)];
+            let mut d_u43_h = vec![0u8; rows * (cols / 16)];
+            d_nv_d
+                .copy_to_host(&mut d_nv_h, &stream)
+                .expect("d2h wht nvfp4");
+            d_u43_d
+                .copy_to_host(&mut d_u43_h, &stream)
+                .expect("d2h wht ue4m3");
+            stream.sync().expect("sync wht convert");
+            let mut dec = Vec::with_capacity(rows * cols);
+            for r in 0..rows {
+                let row = decode_nvfp4_row_wht16(
+                    &d_nv_h[r * (cols / 2)..(r + 1) * (cols / 2)],
+                    &d_u43_h[r * (cols / 16)..(r + 1) * (cols / 16)],
+                    cols,
+                    0.0625,
+                );
+                dec.extend_from_slice(&row);
+            }
+            (s_mx_d, s_sc_d, d_nv_d, d_u43_d, dec)
+        };
+
+        for _ in 0..n_exp_acc {
+            let w1_mx: Vec<u8> = (0..inter_acc * (k_acc / 2))
+                .map(|_| rng.next_u8())
+                .collect();
+            let w1_sc: Vec<u8> = (0..inter_acc * (k_acc / 32))
+                .map(|_| 119u8 + u8::try_from(rng.next_usize(3)).expect("fits u8"))
+                .collect();
+            let w2_mx: Vec<u8> = (0..k_acc * (inter_acc / 2))
+                .map(|_| rng.next_u8())
+                .collect();
+            let w2_sc: Vec<u8> = (0..k_acc * (inter_acc / 32))
+                .map(|_| 119u8 + u8::try_from(rng.next_usize(3)).expect("fits u8"))
+                .collect();
+            let w3_mx: Vec<u8> = (0..inter_acc * (k_acc / 2))
+                .map(|_| rng.next_u8())
+                .collect();
+            let w3_sc: Vec<u8> = (0..inter_acc * (k_acc / 32))
+                .map(|_| 119u8 + u8::try_from(rng.next_usize(3)).expect("fits u8"))
+                .collect();
+
+            let (w1_d, w1s_d, w1_nv_d, w1_u43_d, w1_wht_f64) =
+                convert_mat(&w1_mx, &w1_sc, inter_acc, k_acc);
+            let (w2_d, w2s_d, w2_nv_d, w2_u43_d, w2_wht_f64) =
+                convert_mat(&w2_mx, &w2_sc, k_acc, inter_acc);
+            let (w3_d, w3s_d, w3_nv_d, w3_u43_d, w3_wht_f64) =
+                convert_mat(&w3_mx, &w3_sc, inter_acc, k_acc);
+
+            mx_ptrs.push(ffi::DsMxfp4ExpertPtrs {
+                w1: w1_d.as_ptr(),
+                w1_scale: w1s_d.as_ptr(),
+                w2: w2_d.as_ptr(),
+                w2_scale: w2s_d.as_ptr(),
+                w3: w3_d.as_ptr(),
+                w3_scale: w3s_d.as_ptr(),
+                is_hbm: 1,
+            });
+            wht_ptrs.push(ffi::DsMxfp4ExpertPtrs {
+                w1: w1_nv_d.as_ptr(),
+                w1_scale: w1_u43_d.as_ptr(),
+                w2: w2_nv_d.as_ptr(),
+                w2_scale: w2_u43_d.as_ptr(),
+                w3: w3_nv_d.as_ptr(),
+                w3_scale: w3_u43_d.as_ptr(),
+                is_hbm: 1,
+            });
+            mx_bufs.push([w1_d, w1s_d, w2_d, w2s_d, w3_d, w3s_d]);
+            wht_bufs.push([w1_nv_d, w1_u43_d, w2_nv_d, w2_u43_d, w3_nv_d, w3_u43_d]);
+            acc_exps.push(AccExpert {
+                w1_mx,
+                w1_sc,
+                w2_mx,
+                w2_sc,
+                w3_mx,
+                w3_sc,
+                w1_wht_f64,
+                w2_wht_f64,
+                w3_wht_f64,
+            });
+        }
+        let mx_ptrs_d = DeviceBuf::from_slice(&mx_ptrs, &stream).expect("upload mx_ptrs");
+        let wht_ptrs_d = DeviceBuf::from_slice(&wht_ptrs, &stream).expect("upload wht_ptrs");
+
+        let mut idx_acc_h = Vec::with_capacity(m_acc * topk_acc);
+        let mut wt_acc_h = Vec::with_capacity(m_acc * topk_acc);
+        for t in 0..m_acc {
+            let e0 = (t * 3 + t / 5) % n_exp_acc;
+            let e1 = (e0 + 1 + (t % (n_exp_acc - 1))) % n_exp_acc;
+            idx_acc_h.push(d32(e0));
+            idx_acc_h.push(d32(e1));
+            let w0 = 0.55f32 + 0.02f32 * f32::from(u8::try_from(t % 11).expect("fits u8"));
+            wt_acc_h.push(w0);
+            wt_acc_h.push(1.0f32 - w0);
+        }
+        let idx_acc_d = DeviceBuf::from_slice(&idx_acc_h, &stream).expect("upload idx_acc");
+        let wt_acc_d = DeviceBuf::from_slice(&wt_acc_h, &stream).expect("upload wt_acc");
+
+        // CPU FP32 references: (a) original MXFP4 weights, (b) WHT-16 converted weights.
+        let decode_mxfp4_mat = |mx: &[u8], sc: &[u8], rows: usize, cols: usize| -> Vec<f64> {
+            let mut out = vec![0.0f64; rows * cols];
+            for r in 0..rows {
+                for b32 in 0..(cols / 32) {
+                    let s = ue8m0_scale(sc[r * (cols / 32) + b32]);
+                    for byte_i in 0..16 {
+                        let p = mx[r * (cols / 2) + b32 * 16 + byte_i];
+                        let base = r * cols + b32 * 32 + byte_i * 2;
+                        out[base] = decode_e2m1(p & 0x0F) * s;
+                        out[base + 1] = decode_e2m1(p >> 4) * s;
+                    }
+                }
+            }
+            out
+        };
+        let cpu_moe_ref = |a_rows: &[f64], use_wht_weights: bool| -> Vec<f64> {
+            let decoded: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = acc_exps
+                .iter()
+                .map(|e| {
+                    if use_wht_weights {
+                        (
+                            e.w1_wht_f64.clone(),
+                            e.w3_wht_f64.clone(),
+                            e.w2_wht_f64.clone(),
+                        )
+                    } else {
+                        (
+                            decode_mxfp4_mat(&e.w1_mx, &e.w1_sc, inter_acc, k_acc),
+                            decode_mxfp4_mat(&e.w3_mx, &e.w3_sc, inter_acc, k_acc),
+                            decode_mxfp4_mat(&e.w2_mx, &e.w2_sc, k_acc, inter_acc),
+                        )
+                    }
+                })
+                .collect();
+            let mut out = vec![0.0f64; m_acc * k_acc];
+            for t in 0..m_acc {
+                let x = &a_rows[t * k_acc..(t + 1) * k_acc];
+                for sl in 0..topk_acc {
+                    let e_id = uz(idx_acc_h[t * topk_acc + sl]);
+                    let w_route = f64::from(wt_acc_h[t * topk_acc + sl]);
+                    let (w1, w3, w2) = &decoded[e_id];
+                    let mut h = vec![0.0f64; inter_acc];
+                    for n in 0..inter_acc {
+                        let mut g = 0.0f64;
+                        let mut u = 0.0f64;
+                        let w1_r = &w1[n * k_acc..(n + 1) * k_acc];
+                        let w3_r = &w3[n * k_acc..(n + 1) * k_acc];
+                        for c in 0..k_acc {
+                            g += x[c] * w1_r[c];
+                            u += x[c] * w3_r[c];
+                        }
+                        h[n] = clamped_swiglu_f64(g, u, f64::from(swiglu_limit)) * w_route;
+                    }
+                    for o in 0..k_acc {
+                        let w2_r = &w2[o * inter_acc..(o + 1) * inter_acc];
+                        let mut acc = 0.0f64;
+                        for n in 0..inter_acc {
+                            acc += h[n] * w2_r[n];
+                        }
+                        out[t * k_acc + o] += acc;
+                    }
+                }
+            }
+            out
+        };
+        let ref_mx = cpu_moe_ref(&a_acc_f64, false);
+        let ref_wht_w = cpu_moe_ref(&a_acc_f64, true);
+
+        let mut a_ws_acc = DeviceBuf::<u16>::alloc(m_acc * k_acc).expect("alloc a_ws_acc");
+        let mut act_ws_acc =
+            DeviceBuf::<u16>::alloc(m_acc * topk_acc * inter_acc).expect("alloc act_ws_acc");
+        let mut out_acc_d = DeviceBuf::<f32>::alloc(m_acc * k_acc).expect("alloc out_acc");
+        let mut gws_acc = DeviceBuf::<i32>::alloc(16_384).expect("alloc gws_acc");
+
+        let mut run_mxfp4_mode = |mode: i32, lbl: &str| -> Vec<f32> {
+            check_cuda(
+                // SAFETY: all device buffers sized for m_acc tokens, k_acc hidden, inter_acc inter.
+                unsafe {
+                    ffi::ds_moe_prefill_mxfp4_forward_mode(
+                        a_acc_d.as_ptr(),
+                        mx_ptrs_d.as_ptr(),
+                        std::ptr::null(),
+                        idx_acc_d.as_ptr(),
+                        wt_acc_d.as_ptr(),
+                        a_ws_acc.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        act_ws_acc.as_mut_ptr(),
+                        out_acc_d.as_mut_ptr(),
+                        gws_acc.as_mut_ptr(),
+                        d32(m_acc),
+                        d32(topk_acc),
+                        d32(n_exp_acc),
+                        d32(k_acc),
+                        d32(inter_acc),
+                        swiglu_limit,
+                        mode,
+                        stream.raw(),
+                    )
+                },
+                lbl,
+            )
+            .expect(lbl);
+            let mut host = vec![0.0f32; m_acc * k_acc];
+            out_acc_d
+                .copy_to_host(&mut host, &stream)
+                .expect("d2h mxfp4 out");
+            stream.sync().expect("sync mxfp4");
+            host
+        };
+
+        let out_w4a8 = run_mxfp4_mode(0, "w4a8_acc");
+        let out_naive_w4a4 = run_mxfp4_mode(2, "naive_w4a4_acc");
+
+        check_cuda(
+            // SAFETY: all device buffers sized for m_acc tokens, k_acc hidden, inter_acc inter.
+            unsafe {
+                ffi::ds_moe_prefill_wht16_nvfp4_forward(
+                    a_acc_d.as_ptr(),
+                    wht_ptrs_d.as_ptr(),
+                    std::ptr::null(),
+                    idx_acc_d.as_ptr(),
+                    wt_acc_d.as_ptr(),
+                    a_ws_acc.as_mut_ptr(),
+                    act_ws_acc.as_mut_ptr(),
+                    out_acc_d.as_mut_ptr(),
+                    gws_acc.as_mut_ptr(),
+                    d32(m_acc),
+                    d32(topk_acc),
+                    d32(n_exp_acc),
+                    d32(k_acc),
+                    d32(inter_acc),
+                    swiglu_limit,
+                    stream.raw(),
+                )
+            },
+            "wht16_w4a4_acc",
+        )
+        .expect("ds_moe_prefill_wht16_nvfp4_forward_acc");
+        let mut out_wht16 = vec![0.0f32; m_acc * k_acc];
+        out_acc_d
+            .copy_to_host(&mut out_wht16, &stream)
+            .expect("d2h wht16 out");
+        stream.sync().expect("sync wht16");
+
+        let (l2_w4a8, cos_w4a8) = diff_metrics(&out_w4a8, &ref_mx);
+        let (l2_naive, cos_naive) = diff_metrics(&out_naive_w4a4, &ref_mx);
+        let (l2_wht_ww, cos_wht_ww) = diff_metrics(&out_wht16, &ref_wht_w);
+        let (l2_wht_mx, cos_wht_mx) = diff_metrics(&out_wht16, &ref_mx);
+        eprintln!(
+            "[Wave 58B MoE Acc | m={m_acc} k={k_acc} inter={inter_acc} E={n_exp_acc}] \
+             W4A8: rel_l2={l2_w4a8:.5} cos={cos_w4a8:.6} | \
+             Naive W4A4: rel_l2={l2_naive:.5} cos={cos_naive:.6} | \
+             WHT-16 W4A4 (vs W_wht): rel_l2={l2_wht_ww:.5} cos={cos_wht_ww:.6} | \
+             WHT-16 W4A4 (vs W_mx): rel_l2={l2_wht_mx:.5} cos={cos_wht_mx:.6}"
+        );
+        assert!(
+            cos_w4a8 >= 0.995,
+            "W4A8 reference sanity check failed: cos={cos_w4a8:.6}"
+        );
+        assert!(
+            l2_wht_ww < l2_naive && cos_wht_ww >= 0.985 && cos_wht_mx >= 0.970,
+            "WHT-16 W4A4 MoE accuracy check failed: wht_ww={l2_wht_ww:.5}/{cos_wht_ww:.6}, naive={l2_naive:.5}/{cos_naive:.6}, wht_mx={l2_wht_mx:.5}/{cos_wht_mx:.6}"
+        );
+
+        // Exact-input MoE kernel sanity check: sparse 1-per-16 impulses (24.0 * e_{t%16}) have
+        // ZERO input quantization error in WHT-16 NVFP4, verifying W13 + 4-lane WHT-16 epilogue + W2.
+        let mut a_exact_bf16 = vec![bf16::from_f32(0.0).to_bits(); m_acc * k_acc];
+        let mut a_exact_f64 = vec![0.0f64; m_acc * k_acc];
+        for t in 0..m_acc {
+            for blk in 0..(k_acc / 16) {
+                let pos = blk * 16 + ((t + blk) & 15);
+                let val = if ((t ^ blk) & 1) == 0 {
+                    6.0f32
+                } else {
+                    -6.0f32
+                };
+                a_exact_bf16[t * k_acc + pos] = bf16::from_f32(val).to_bits();
+                a_exact_f64[t * k_acc + pos] = f64::from(val);
+            }
+        }
+        let a_exact_d = DeviceBuf::from_slice(&a_exact_bf16, &stream).expect("upload a_exact");
+        let ref_exact_ww = cpu_moe_ref(&a_exact_f64, true);
+        check_cuda(
+            // SAFETY: valid device buffers for exact-input WHT-16 MoE kernel check.
+            unsafe {
+                ffi::ds_moe_prefill_wht16_nvfp4_forward(
+                    a_exact_d.as_ptr(),
+                    wht_ptrs_d.as_ptr(),
+                    std::ptr::null(),
+                    idx_acc_d.as_ptr(),
+                    wt_acc_d.as_ptr(),
+                    a_ws_acc.as_mut_ptr(),
+                    act_ws_acc.as_mut_ptr(),
+                    out_acc_d.as_mut_ptr(),
+                    gws_acc.as_mut_ptr(),
+                    d32(m_acc),
+                    d32(topk_acc),
+                    d32(n_exp_acc),
+                    d32(k_acc),
+                    d32(inter_acc),
+                    swiglu_limit,
+                    stream.raw(),
+                )
+            },
+            "wht16_exact_input_check",
+        )
+        .expect("exact-input WHT-16 MoE forward");
+        let mut out_exact_h = vec![0.0f32; m_acc * k_acc];
+        out_acc_d
+            .copy_to_host(&mut out_exact_h, &stream)
+            .expect("d2h exact-input out");
+        stream.sync().expect("sync exact-input");
+        let (l2_exact, cos_exact) = diff_metrics(&out_exact_h, &ref_exact_ww);
+        eprintln!(
+            "[Wave 58B Kernel Exact-Input Check] WHT-16 W4A4 vs FP32(W_wht): rel_l2={l2_exact:.5}, cos={cos_exact:.6}"
+        );
+        assert!(
+            cos_exact >= 0.995,
+            "WHT-16 exact-input kernel check failed: rel_l2={l2_exact:.5}, cos={cos_exact:.6}"
+        );
+        drop((mx_bufs, wht_bufs));
+
+        // ---------------------------------------------------------------------
+        // 3. Roofline GPU Speed Benchmark (CUDA events, 1 warmup + 5 iters) at
+        //    m = 4096 and m = 8192 (hidden=5120, inter=2304, topk=6, 96 experts —
+        //    exact 1-GPU EP=4 shape of DeepSeek-V4.1-Flash!).
+        // ---------------------------------------------------------------------
+        let hidden_b = 5120usize;
+        let inter_b = 2304usize;
+        let topk_b = 6usize;
+        let n_exp_b = 96usize;
+        let max_m_b = 8192usize;
+
+        let w1_bytes = inter_b * (hidden_b / 2);
+        let w1_sc32_bytes = inter_b * (hidden_b / 32);
+        let w1_sc16_bytes = inter_b * (hidden_b / 16);
+        let w2_bytes = hidden_b * (inter_b / 2);
+        let w2_sc32_bytes = hidden_b * (inter_b / 32);
+        let w2_sc16_bytes = hidden_b * (inter_b / 16);
+
+        // Build 1 template expert on CPU (< 20 ms) and replicate across 96 distinct GPU addresses via D2D.
+        let fill_random_bytes = |len: usize, rng: &mut SplitMix64| -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            for chunk in out.chunks_exact_mut(8) {
+                chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+            }
+            out
+        };
+        let tmpl_w1 = fill_random_bytes(w1_bytes, &mut rng);
+        let tmpl_w1_sc = vec![120u8; w1_sc32_bytes];
+        let tmpl_w2 = fill_random_bytes(w2_bytes, &mut rng);
+        let tmpl_w2_sc = vec![120u8; w2_sc32_bytes];
+        let tmpl_w3 = fill_random_bytes(w1_bytes, &mut rng);
+        let tmpl_w3_sc = vec![120u8; w1_sc32_bytes];
+
+        let align256 = |n: usize| (n + 255) & !255;
+        let mx_w1_off = 0usize;
+        let mx_w1s_off = align256(mx_w1_off + w1_bytes);
+        let mx_w2_off = align256(mx_w1s_off + w1_sc32_bytes);
+        let mx_w2s_off = align256(mx_w2_off + w2_bytes);
+        let mx_w3_off = align256(mx_w2s_off + w2_sc32_bytes);
+        let mx_w3s_off = align256(mx_w3_off + w1_bytes);
+        let mx_stride = align256(mx_w3s_off + w1_sc32_bytes);
+
+        let wht_w1_off = 0usize;
+        let wht_w1s_off = align256(wht_w1_off + w1_bytes);
+        let wht_w2_off = align256(wht_w1s_off + w1_sc16_bytes);
+        let wht_w2s_off = align256(wht_w2_off + w2_bytes);
+        let wht_w3_off = align256(wht_w2s_off + w2_sc16_bytes);
+        let wht_w3s_off = align256(wht_w3_off + w1_bytes);
+        let wht_stride = align256(wht_w3s_off + w1_sc16_bytes);
+
+        let mut tmpl_mx_slab = vec![0u8; mx_stride];
+        tmpl_mx_slab[mx_w1_off..mx_w1_off + w1_bytes].copy_from_slice(&tmpl_w1);
+        tmpl_mx_slab[mx_w1s_off..mx_w1s_off + w1_sc32_bytes].copy_from_slice(&tmpl_w1_sc);
+        tmpl_mx_slab[mx_w2_off..mx_w2_off + w2_bytes].copy_from_slice(&tmpl_w2);
+        tmpl_mx_slab[mx_w2s_off..mx_w2s_off + w2_sc32_bytes].copy_from_slice(&tmpl_w2_sc);
+        tmpl_mx_slab[mx_w3_off..mx_w3_off + w1_bytes].copy_from_slice(&tmpl_w3);
+        tmpl_mx_slab[mx_w3s_off..mx_w3s_off + w1_sc32_bytes].copy_from_slice(&tmpl_w3_sc);
+
+        let mut mx_slab_d =
+            DeviceBuf::<u8>::alloc(n_exp_b * mx_stride).expect("alloc 96-exp mx slab");
+        let mut wht_slab_d =
+            DeviceBuf::<u8>::alloc(n_exp_b * wht_stride).expect("alloc 96-exp wht slab");
+        check_cuda(
+            // SAFETY: destination slab has capacity >= mx_stride bytes.
+            unsafe {
+                ffi::ds_cuda_memcpy_h2d(
+                    mx_slab_d.as_mut_ptr().cast(),
+                    tmpl_mx_slab.as_ptr().cast(),
+                    mx_stride,
+                    stream.raw(),
+                )
+            },
+            "h2d_tmpl_expert",
+        )
+        .expect("upload template expert");
+
+        // Convert expert 0 once on GPU, then replicate both slabs across all 96 distinct GDDR7 slots!
+        let mx_base = mx_slab_d.as_mut_ptr();
+        let wht_base = wht_slab_d.as_mut_ptr();
+        for &(src_o, sc_o, dst_o, u43_o, rows, cols) in &[
+            (
+                mx_w1_off,
+                mx_w1s_off,
+                wht_w1_off,
+                wht_w1s_off,
+                inter_b,
+                hidden_b,
+            ),
+            (
+                mx_w2_off,
+                mx_w2s_off,
+                wht_w2_off,
+                wht_w2s_off,
+                hidden_b,
+                inter_b,
+            ),
+            (
+                mx_w3_off,
+                mx_w3s_off,
+                wht_w3_off,
+                wht_w3s_off,
+                inter_b,
+                hidden_b,
+            ),
+        ] {
+            check_cuda(
+                // SAFETY: all offsets lie inside expert 0 of mx_slab_d and wht_slab_d.
+                unsafe {
+                    ffi::ds_mxfp4_to_wht16_nvfp4_sm120(
+                        mx_base.wrapping_add(src_o),
+                        mx_base.wrapping_add(sc_o),
+                        wht_base.wrapping_add(dst_o),
+                        wht_base.wrapping_add(u43_o),
+                        d32(rows),
+                        d32(cols),
+                        stream.raw(),
+                    )
+                },
+                "convert_bench_tmpl",
+            )
+            .expect("convert template expert to WHT-16 NVFP4");
+        }
+        for e in 1..n_exp_b {
+            check_cuda(
+                // SAFETY: non-overlapping slots within mx_slab_d.
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2d(
+                        mx_base.wrapping_add(e * mx_stride).cast(),
+                        mx_base.cast(),
+                        mx_stride,
+                        stream.raw(),
+                    )
+                },
+                "d2d_mx_exp",
+            )
+            .expect("replicate mx expert");
+            check_cuda(
+                // SAFETY: non-overlapping slots within wht_slab_d.
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2d(
+                        wht_base.wrapping_add(e * wht_stride).cast(),
+                        wht_base.cast(),
+                        wht_stride,
+                        stream.raw(),
+                    )
+                },
+                "d2d_wht_exp",
+            )
+            .expect("replicate wht expert");
+        }
+
+        let mut mx_b_ptrs = Vec::with_capacity(n_exp_b);
+        let mut wht_b_ptrs = Vec::with_capacity(n_exp_b);
+        for e in 0..n_exp_b {
+            let mb = mx_base.wrapping_add(e * mx_stride);
+            mx_b_ptrs.push(ffi::DsMxfp4ExpertPtrs {
+                w1: mb.wrapping_add(mx_w1_off),
+                w1_scale: mb.wrapping_add(mx_w1s_off),
+                w2: mb.wrapping_add(mx_w2_off),
+                w2_scale: mb.wrapping_add(mx_w2s_off),
+                w3: mb.wrapping_add(mx_w3_off),
+                w3_scale: mb.wrapping_add(mx_w3s_off),
+                is_hbm: 1,
+            });
+            let wb = wht_base.wrapping_add(e * wht_stride);
+            wht_b_ptrs.push(ffi::DsMxfp4ExpertPtrs {
+                w1: wb.wrapping_add(wht_w1_off),
+                w1_scale: wb.wrapping_add(wht_w1s_off),
+                w2: wb.wrapping_add(wht_w2_off),
+                w2_scale: wb.wrapping_add(wht_w2s_off),
+                w3: wb.wrapping_add(wht_w3_off),
+                w3_scale: wb.wrapping_add(wht_w3s_off),
+                is_hbm: 1,
+            });
+        }
+        let mx_b_ptrs_d = DeviceBuf::from_slice(&mx_b_ptrs, &stream).expect("upload bench mx ptrs");
+        let wht_b_ptrs_d =
+            DeviceBuf::from_slice(&wht_b_ptrs, &stream).expect("upload bench wht ptrs");
+
+        // Fast synthetic activations for m = 8192 (fill 16-row pattern, replicate on GPU).
+        let a_pat_h: Vec<u16> = (0..16 * hidden_b)
+            .map(|i| {
+                let v = if (i % 20) == 0 {
+                    18.0f32
+                } else {
+                    nar32(rng.next_f64_signed())
+                };
+                bf16::from_f32(v).to_bits()
+            })
+            .collect();
+        let mut a_b_d = DeviceBuf::<u16>::alloc(max_m_b * hidden_b).expect("alloc bench a_bf16");
+        for chunk in 0..(max_m_b / 16) {
+            check_cuda(
+                // SAFETY: chunk offset stays within max_m_b * hidden_b u16s.
+                unsafe {
+                    ffi::ds_cuda_memcpy_h2d(
+                        a_b_d
+                            .as_mut_ptr()
+                            .wrapping_add(chunk * 16 * hidden_b)
+                            .cast(),
+                        a_pat_h.as_ptr().cast(),
+                        16 * hidden_b * std::mem::size_of::<u16>(),
+                        stream.raw(),
+                    )
+                },
+                "h2d_bench_a",
+            )
+            .expect("upload bench activations");
+        }
+
+        let mut a_ws_b = DeviceBuf::<u16>::alloc(max_m_b * hidden_b).expect("alloc bench a_ws");
+        let mut act_ws_b =
+            DeviceBuf::<u16>::alloc(max_m_b * topk_b * inter_b).expect("alloc bench act_ws");
+        let mut out_b_d = DeviceBuf::<f32>::alloc(max_m_b * hidden_b).expect("alloc bench out");
+        let mut gws_b = DeviceBuf::<i32>::alloc(65_536).expect("alloc bench group_ws");
+
+        let ev_start = CudaEvent::new_timed().expect("create start event");
+        let ev_stop = CudaEvent::new_timed().expect("create stop event");
+
+        for &m_b in &[4096usize, 8192usize] {
+            let mut idx_h = Vec::with_capacity(m_b * topk_b);
+            let mut wt_h = Vec::with_capacity(m_b * topk_b);
+            for t in 0..m_b {
+                let base_e = (t * 7 + t / 13) % n_exp_b;
+                for s in 0..topk_b {
+                    idx_h.push(d32((base_e + s * 11) % n_exp_b));
+                    wt_h.push(1.0f32 / f32::from(u8::try_from(topk_b).expect("fits u8")));
+                }
+            }
+            let idx_d = DeviceBuf::from_slice(&idx_h, &stream).expect("upload bench idx");
+            let wt_d = DeviceBuf::from_slice(&wt_h, &stream).expect("upload bench wt");
+            stream.sync().expect("sync before bench");
+
+            let iters = 5usize;
+
+            // Warmup + 5 timed iterations: W4A8 m128 (`nvf4_mode = 0`)
+            for it in 0..=iters {
+                if it == 1 {
+                    ev_start.record(&stream).expect("record w4a8 start");
+                }
+                check_cuda(
+                    // SAFETY: all bench buffers sized for m_b <= 8192.
+                    unsafe {
+                        ffi::ds_moe_prefill_mxfp4_forward_mode(
+                            a_b_d.as_ptr(),
+                            mx_b_ptrs_d.as_ptr(),
+                            std::ptr::null(),
+                            idx_d.as_ptr(),
+                            wt_d.as_ptr(),
+                            a_ws_b.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            act_ws_b.as_mut_ptr(),
+                            out_b_d.as_mut_ptr(),
+                            gws_b.as_mut_ptr(),
+                            d32(m_b),
+                            d32(topk_b),
+                            d32(n_exp_b),
+                            d32(hidden_b),
+                            d32(inter_b),
+                            swiglu_limit,
+                            0,
+                            stream.raw(),
+                        )
+                    },
+                    "bench_w4a8",
+                )
+                .expect("bench w4a8");
+            }
+            ev_stop.record(&stream).expect("record w4a8 stop");
+            ev_stop.sync().expect("sync w4a8 stop");
+            let w4a8_ms =
+                ev_stop.elapsed_us(&ev_start).expect("w4a8 elapsed") / (1000.0 * f64_of(iters));
+
+            // Warmup + 5 timed iterations: WHT-16 W4A4
+            for it in 0..=iters {
+                if it == 1 {
+                    ev_start.record(&stream).expect("record wht16 start");
+                }
+                check_cuda(
+                    // SAFETY: all bench buffers sized for m_b <= 8192.
+                    unsafe {
+                        ffi::ds_moe_prefill_wht16_nvfp4_forward(
+                            a_b_d.as_ptr(),
+                            wht_b_ptrs_d.as_ptr(),
+                            std::ptr::null(),
+                            idx_d.as_ptr(),
+                            wt_d.as_ptr(),
+                            a_ws_b.as_mut_ptr(),
+                            act_ws_b.as_mut_ptr(),
+                            out_b_d.as_mut_ptr(),
+                            gws_b.as_mut_ptr(),
+                            d32(m_b),
+                            d32(topk_b),
+                            d32(n_exp_b),
+                            d32(hidden_b),
+                            d32(inter_b),
+                            swiglu_limit,
+                            stream.raw(),
+                        )
+                    },
+                    "bench_wht16",
+                )
+                .expect("bench wht16");
+            }
+            ev_stop.record(&stream).expect("record wht16 stop");
+            ev_stop.sync().expect("sync wht16 stop");
+            let wht16_ms =
+                ev_stop.elapsed_us(&ev_start).expect("wht16 elapsed") / (1000.0 * f64_of(iters));
+
+            let flops = 6.0 * f64_of(m_b * topk_b) * f64_of(hidden_b) * f64_of(inter_b);
+            let w4a8_tflops = flops / (w4a8_ms * 1e9);
+            let wht16_tflops = flops / (wht16_ms * 1e9);
+            let speedup = w4a8_ms / wht16_ms.max(1e-6);
+            eprintln!(
+                "[Wave 58B Bench | m={m_b} D={hidden_b} I={inter_b} topk={topk_b} E={n_exp_b}] \
+                 W4A8 m128: {w4a8_ms:.3} ms ({w4a8_tflops:.1} TFLOP/s) | \
+                 WHT-16 W4A4: {wht16_ms:.3} ms ({wht16_tflops:.1} TFLOP/s) | \
+                 speedup = {speedup:.2}x"
+            );
+            assert!(
+                w4a8_ms > 0.0 && wht16_ms > 0.0,
+                "benchmark timings must be positive: w4a8={w4a8_ms}, wht16={wht16_ms}"
+            );
         }
     }
 }

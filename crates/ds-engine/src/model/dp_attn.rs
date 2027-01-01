@@ -448,17 +448,29 @@ fn dp_use_dbo(
     skip_lm_head: bool,
     encoder_only: bool,
     has_cold_uva: bool,
+    local_step_cap: usize,
 ) -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let env_on = *ENABLED.get_or_init(|| {
-        std::env::var("SAGE_DBO").map_or(true, |v| v != "0" && v != "false")
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("SAGE_DBO").ok().as_deref() {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => 0,
+        Some(v) if v.eq_ignore_ascii_case("force") => 2,
+        _ => 1,
     });
+    if mode == 0 {
+        return false;
+    }
+    // Wave 58C: When Wave 58A Super-Batch (`local_step_cap > 1024`) is active, 1x-weight-read
+    // 100%-CUDA-graphed 2-wave strip-attention + local Shared Expert + 2-strip overlapped
+    // `dspark_seed_kv` beats 2x-weight-read ungraphed DBO for `b_global = 2048..=8192`!
+    // Set `SAGE_DBO=force` to explicitly opt back into legacy DBO on superbatch rigs.
+    if mode == 1 && local_step_cap > 1024 {
+        return false;
+    }
     // Wave 23A: Never run 2x-weight-read DBO on YOCO encoder (`encoder_only`) — 2-Half
     // Sequential-Chunk `Attn/AG` + 1x-weight-read `b_global=4096` MoE + 4-slice W2||Q8-RS
     // cuts YOCO MoE weight traffic 4.0x while staying 100% CUDA-Graph captured!
     // Also disable DBO whenever cold UVA staging is active (`has_cold_uva`) so Copy Engine owns `swap_stream`.
-    env_on
-        && !encoder_only
+    !encoder_only
         && !has_cold_uva
         && ep_size > 1
         && skip_lm_head
@@ -644,24 +656,42 @@ fn dp_split_rank_counts(rank_counts: &[i32; 16], ep_size: usize) -> ([i32; 16], 
     (rc_a, rc_b, ga, gb)
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "pure dispatch predicate mirroring DP step flags (skip_lm_head, encoder_only, has_cold_uva)"
+)]
 #[inline]
-fn dp_use_attn_ag_overlap(
+pub(super) fn dp_use_attn_ag_overlap(
     b_global: usize,
     rank_counts: &[i32; 16],
     ep_size: usize,
     skip_lm_head: bool,
     encoder_only: bool,
     has_cold_uva: bool,
+    max_single_wave_b: usize,
 ) -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let env_on = *ENABLED.get_or_init(|| {
         std::env::var("SAGE_ATTN_AG_OVERLAP").is_ok_and(|v| v == "1" || v == "true")
     });
-    if has_cold_uva || ep_size <= 1 || b_global < 96
+    if has_cold_uva || ep_size <= 1
         || ds41::HIDDEN_SIZE != 5120
         || ds41::NUM_EXPERTS_PER_TOK != 6
-        || !(0..ep_size).all(|r| rank_counts[r] >= 16)
     {
+        return false;
+    }
+    // Wave 58A: Whenever ANY rank exceeds `max_single_wave_b` (1024 in DP superbatch mode,
+    // enabling `b_global = 4097..=8192` with `local_b = 1025..=2048`), ALWAYS run 2-wave
+    // strip-attention (`Attn_0 -> AG_0 || Attn_1 -> AG_1`) so every attention strip stays
+    // `<= max_single_wave_b` (`<= attn_strip_cap`) and feeds ONE weight-stationary MoE pass!
+    let max_rank_b = (0..ep_size.min(16))
+        .map(|r| idx_usize(rank_counts[r]))
+        .max()
+        .unwrap_or(0);
+    if max_rank_b > max_single_wave_b {
+        return true;
+    }
+    if b_global < 96 || !(0..ep_size).all(|r| rank_counts[r] >= 16) {
         return false;
     }
     // Wave 23A / Wave 26: 2-Half Sequential-Chunk Attn/AG for 21-layer YOCO cold prefill
@@ -683,13 +713,22 @@ fn dp_use_attn_ag_overlap(
 }
 
 /// Split per-rank counts for 2-Half Attention/AG overlap:
-/// - `encoder_only`: exact 50% / 50% split (`c / 2` + `c - c / 2`) matching 2-wave YOCO token packing.
-/// - decode: asymmetric 62.5% / 37.5% (5/8 + 3/8, 16-row aligned) split per rank.
+/// - `c <= 0`: `(0, 0)` (zero-rank guard — never produces negative `rc1`!).
+/// - `c == 1`: `(1, 0)`.
+/// - `c > attn_strip_cap`: exact 50% / 50% bisection (`c / 2` + `c - c / 2`) guaranteeing
+///   BOTH halves stay strictly `<= attn_strip_cap` (e.g. `1536 -> 768 + 768`, `2048 -> 1024 + 1024`).
+/// - `encoder_only`: exact 50% / 50% split matching 2-wave YOCO token packing.
+/// - decode (`c <= attn_strip_cap`): asymmetric 62.5% / 37.5% (5/8 + 3/8, 16-row aligned).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "pure helper matching 2-wave YOCO encoder vs decode split flag"
+)]
 #[inline]
-fn dp_split_attn_ag_counts(
+pub(super) fn dp_split_attn_ag_counts(
     rank_counts: &[i32; 16],
     ep_size: usize,
     encoder_only: bool,
+    attn_strip_cap: usize,
 ) -> ([i32; 16], [i32; 16], [i32; 16], [i32; 16]) {
     let mut off0 = [0i32; 16];
     let mut rc0 = [0i32; 16];
@@ -698,19 +737,24 @@ fn dp_split_attn_ag_counts(
     let mut cur = 0i32;
     for r in 0..ep_size.min(16) {
         let c = rank_counts[r];
-        let c0 = if encoder_only {
-            (c / 2).max(1)
+        let c0 = if c <= 0 {
+            0
+        } else if c == 1 {
+            1
+        } else if idx_usize(c) > attn_strip_cap || encoder_only {
+            c / 2
         } else if c >= 32 {
             let raw0 = (c * 5) / 8;
             ((raw0 + 8) & !15).clamp(16, c - 16)
         } else {
-            (c / 2).max(1)
+            c / 2
         };
+        let c1 = (c - c0).max(0);
         off0[r] = cur;
         rc0[r] = c0;
         off1[r] = cur + c0;
-        rc1[r] = c - c0;
-        cur += c;
+        rc1[r] = c1;
+        cur += c.max(0);
     }
     (off0, rc0, off1, rc1)
 }
@@ -718,7 +762,7 @@ fn dp_split_attn_ag_counts(
 /// Returns `true` when Wave 34C coarse symmetric bucket-padded DP CUDA Graphs are enabled
 /// (`SAGE_DP_GRAPH_BUCKET`, default ON).
 #[inline]
-fn dp_graph_bucket_enabled() -> bool {
+pub(super) fn dp_graph_bucket_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("SAGE_DP_GRAPH_BUCKET")
@@ -1459,11 +1503,11 @@ impl Gb300ModelRunner {
                             aux,
                         );
                     }
-                    if local_b > 8 && local_b <= dsp.batch_scratch.max_tokens {
+                    if local_b > 8 && local_b <= self.scratch.attn_strip_cap {
                         let _ = ffi::ds_cublaslt_bf16_gemm_f32(
-                            dsp.batch_scratch.h_norm.as_ptr(),
+                            self.scratch.h_norm.as_ptr(),
                             dlayer.gate_weight.as_ptr(),
-                            dsp.batch_scratch.gate_logits.as_ptr().cast_mut(),
+                            self.scratch.gate_logits.as_ptr().cast_mut(),
                             count_i32(local_b),
                             count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
                             d,
@@ -1596,7 +1640,12 @@ impl Gb300ModelRunner {
         rank_counts: &[i32; 16],
         ep_size: usize,
     ) -> Result<()> {
-        self.warm_dp_cublaslt_plans_on(local_b, b_global, true)?;
+        let full_local_warm = if local_b <= self.scratch.attn_strip_cap {
+            local_b
+        } else {
+            0
+        };
+        self.warm_dp_cublaslt_plans_on(full_local_warm, b_global, true)?;
         let (rc_a, rc_b, ga, gb) = dp_split_rank_counts(rank_counts, ep_size);
         let la = idx_usize(rc_a[self.ep_rank]);
         let lb2 = idx_usize(rc_b[self.ep_rank]);
@@ -1642,8 +1691,19 @@ impl Gb300ModelRunner {
         attn_ag_halves: Option<(usize, usize)>,
         use_gc: bool,
     ) -> Result<()> {
-        self.warm_dp_cublaslt_plans_on(warm_local_b, b_global, use_gc)?;
-        if extra_dspark_local_b > 0 && extra_dspark_local_b != warm_local_b {
+        // Wave 58A: In 2-wave strip-attention (`local_b > attn_strip_cap`), never launch full-size
+        // local warmup GEMMs into `attn_strip_cap`-sized transient arena; warm `b_global` plus the
+        // two strip sizes `(h0, h1)` (`<= 1024 <= attn_strip_cap`) instead.
+        let safe_local_b = if attn_ag_halves.is_some() && warm_local_b > self.scratch.attn_strip_cap {
+            0
+        } else {
+            warm_local_b
+        };
+        self.warm_dp_cublaslt_plans_on(safe_local_b, b_global, use_gc)?;
+        if extra_dspark_local_b > 0
+            && extra_dspark_local_b != safe_local_b
+            && extra_dspark_local_b <= self.scratch.attn_strip_cap
+        {
             self.warm_dp_cublaslt_plans_on(extra_dspark_local_b, 0, use_gc)?;
         }
         if let Some((h0, h1)) = attn_ag_halves {
@@ -2015,6 +2075,141 @@ impl Gb300ModelRunner {
             }
 
             if !local_shared_overlap_ran {
+                // Wave 58C: When `skip_ag && self.dp_shared_full` (2-wave strip-attention Super-Batch
+                // & 2-wave YOCO), every rank's `self.scratch.h_norm[0..local_b]` is STILL intact!
+                // Run local `SharedExpert` on ONLY this rank's `local_b` rows on `aux_stream`
+                // behind `W13` (4x less Shared Expert compute on Rank 0, ZERO `dp.sub_out` memset,
+                // and `HAS_WORK = false` `Q8-RS`!), split into `(h0, h1)` strips matching
+                // `dp_split_attn_ag_counts` whenever `local_b > strip_limit` so cuBLASLt plans are
+                // already pre-warmed on `aux_stream`.
+                if skip_ag && self.dp_shared_full {
+                    self.ev_fork_shared.record(stream)?;
+                    self.ev_fork_shared.wait_on(aux_stream)?;
+                    static RS_NULL_WORK_SKIPAG_ENV: std::sync::OnceLock<bool> =
+                        std::sync::OnceLock::new();
+                    let rs_null_work_env = *RS_NULL_WORK_SKIPAG_ENV.get_or_init(|| {
+                        std::env::var("SAGE_RS_NULL_WORK")
+                            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    });
+                    let q8_rs_null_work_ok = rs_null_work_env
+                        && self.ep_size > 1
+                        && b_global >= 64
+                        && dp_use_q8_reducescatter_env()
+                        && (ds41::HIDDEN_SIZE & 31) == 0
+                        && !tiled_w2_rs_enabled();
+                    if !q8_rs_null_work_ok {
+                        check_cuda(
+                            // SAFETY: zeroes `[b_global, 5120]` BF16 when fallback BF16/tiled RS reads `dp.sub_out`.
+                            unsafe {
+                                ffi::ds_cuda_memset_async(
+                                    dp.sub_out.as_ptr().cast_mut().cast(),
+                                    0,
+                                    b_global * ds41::HIDDEN_SIZE * std::mem::size_of::<u16>(),
+                                    aux_stream.raw(),
+                                )
+                            },
+                            "dp_zero_sub_out_for_2wave_local_shared",
+                        )?;
+                    }
+                    if local_b > 0 {
+                        let strip_limit = self.scratch.attn_strip_cap.min(1024);
+                        let strips: [(usize, usize); 2] = if local_b > strip_limit {
+                            let c0 = local_b / 2;
+                            [(0, c0), (c0, local_b - c0)]
+                        } else {
+                            [(0, local_b), (local_b, 0)]
+                        };
+                        for (row_off, sb) in strips {
+                            if sb == 0 {
+                                continue;
+                            }
+                            // SAFETY: `scratch.h_norm` holds `>= row_off + sb` BF16 rows, read-only until `shared_w2` overwrites in-place after `shared_w13` finishes on `aux_stream`.
+                            let h_ptr = unsafe {
+                                self.scratch.h_norm.as_ptr().add(row_off * ds41::HIDDEN_SIZE)
+                            };
+                            check_cuda(
+                                unsafe {
+                                    if sb == 1 {
+                                        ffi::ds_fp8_block32_gemm_bf16(
+                                            h_ptr,
+                                            layer.shared_w13.weight.as_ptr(),
+                                            layer.shared_w13.scale.as_ptr(),
+                                            dp.ffn_gate.as_ptr().cast_mut(),
+                                            1,
+                                            count_i32(layer.shared_w13.n),
+                                            count_i32(layer.shared_w13.k),
+                                            aux_stream.raw(),
+                                        )
+                                    } else {
+                                        ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
+                                            h_ptr,
+                                            layer.shared_w13.weight.as_ptr(),
+                                            layer.shared_w13.scale_swizzled.as_ptr(),
+                                            dp.ffn_gate.as_ptr().cast_mut(),
+                                            count_i32(sb),
+                                            count_i32(layer.shared_w13.n),
+                                            count_i32(layer.shared_w13.k),
+                                            aux_stream.raw(),
+                                        )
+                                    }
+                                },
+                                "dp_2wave_local_shared_w13",
+                            )?;
+                            check_cuda(
+                                unsafe {
+                                    if sb == 1 {
+                                        ffi::ds_swiglu_stacked_bf16(
+                                            dp.ffn_gate.as_ptr(),
+                                            dp.ffn_act.as_ptr().cast_mut(),
+                                            1,
+                                            shared_inter,
+                                            ds41::SWIGLU_LIMIT,
+                                            aux_stream.raw(),
+                                        )
+                                    } else {
+                                        ffi::ds_swiglu_stacked_mxfp8_aux(
+                                            dp.ffn_gate.as_ptr(),
+                                            count_i32(sb),
+                                            shared_inter,
+                                            ds41::SWIGLU_LIMIT,
+                                            aux_stream.raw(),
+                                        )
+                                    }
+                                },
+                                "dp_2wave_local_shared_swiglu",
+                            )?;
+                            check_cuda(
+                                unsafe {
+                                    if sb == 1 {
+                                        ffi::ds_fp8_block32_gemm_bf16(
+                                            dp.ffn_act.as_ptr(),
+                                            layer.shared_w2.weight.as_ptr(),
+                                            layer.shared_w2.scale.as_ptr(),
+                                            h_ptr.cast_mut(),
+                                            1,
+                                            count_i32(layer.shared_w2.n),
+                                            count_i32(layer.shared_w2.k),
+                                            aux_stream.raw(),
+                                        )
+                                    } else {
+                                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                            layer.shared_w2.weight.as_ptr(),
+                                            layer.shared_w2.scale_swizzled.as_ptr(),
+                                            h_ptr.cast_mut(),
+                                            count_i32(sb),
+                                            count_i32(layer.shared_w2.n),
+                                            count_i32(layer.shared_w2.k),
+                                            aux_stream.raw(),
+                                        )
+                                    }
+                                },
+                                "dp_2wave_local_shared_w2",
+                            )?;
+                        }
+                    }
+                    self.ev_join_ffn.record(aux_stream)?;
+                    local_shared_overlap_ran = true;
+                } else {
                 // Fork aux_stream for shared expert reading pre-quantized `(a_fp8, a_sf)` directly!
                 // When `dp_shared_full && skip_ag` (2-wave YOCO), only Rank 0 computes the full shared
                 // expert while Ranks 1..N zero `dp.sub_out` so RS produces the exact 1.0x shared sum.
@@ -2078,6 +2273,7 @@ impl Gb300ModelRunner {
                     )?;
                 }
                 self.ev_join_ffn.record(aux_stream)?;
+                }
             }
 
             // Main stream: SM120 routed MXFP4 MoE directly on pre-quantized `(a_fp8, a_sf)`!
@@ -4170,6 +4366,7 @@ impl Gb300ModelRunner {
             &self.swap_stream
         };
 
+        let strip_limit = self.scratch.attn_strip_cap.min(1024);
         let use_attn_ag = dp_use_attn_ag_overlap(
             b_global,
             rank_counts,
@@ -4177,6 +4374,7 @@ impl Gb300ModelRunner {
             skip_lm_head,
             encoder_only,
             has_cold_uva,
+            strip_limit,
         );
 
         let single_owner_tp = if narrow_tp {
@@ -4193,7 +4391,8 @@ impl Gb300ModelRunner {
         };
 
         let mut dspark_seed_inflight = false;
-        let allow_dspark_seed = skip_lm_head || (local_b <= 1024 && b_global <= 4096);
+        let allow_dspark_seed =
+            skip_lm_head || (local_b <= self.scratch.local_step_cap && b_global <= dp.max_global_b);
         let engram_raw_cap_rows = engram_use_raw_mxfp8(b_global).then_some(b_global);
         if narrow_tp {
             // Wave 38A / Wave 39B / Wave 43B-1: Mirrored-KV Narrow `TP=2/4` Decode (`C=1..32`, `B <= 128`
@@ -4283,17 +4482,19 @@ impl Gb300ModelRunner {
                 }
             }
         } else if use_attn_ag {
-            // Wave 21A / 23A: 2-Half Full-Attention Overlap (`AG_0 || Attn_H1`) with 1.0x full-batch
-            // MoE reads + 4-slice W2/Q8-RS overlap — 100% CUDA-Graph safe!
+            // Wave 21A / 23A / 58A: 2-Wave Strip-Attention (`Attn_0 -> AG_0 || Attn_1 -> AG_1`)
+            // into ONE weight-stationary Super-Batch MoE pass (`B_global <= 8,192`) + 4-slice
+            // W2/Q8-RS overlap + 2-strip overlapped Layer-39 `DSpark` KV seeding — 100% CUDA-Graph safe!
             const PACKED_ROW_BYTES: usize =
                 ds41::HIDDEN_SIZE + (ds41::HIDDEN_SIZE >> 5) + ds41::NUM_EXPERTS_PER_TOK * 8;
             let (off0, rc0, off1, rc1) =
-                dp_split_attn_ag_counts(rank_counts, self.ep_size, encoder_only);
+                dp_split_attn_ag_counts(rank_counts, self.ep_size, encoder_only, strip_limit);
             let h0 = idx_usize(rc0[self.ep_rank]);
             let h1 = idx_usize(rc1[self.ep_rank]);
             let my_off0 = idx_usize(off0[self.ep_rank]);
             let my_off1 = idx_usize(off1[self.ep_rank]);
             let ag_buf = dp.h_norm_global.as_ptr().cast::<u8>().cast_mut();
+            let hc = count_i32(ds41::HC_MULT);
 
             let mut skipped_last_post_moe = false;
             for lid in 0..active_layers {
@@ -4333,6 +4534,29 @@ impl Gb300ModelRunner {
                     break;
                 }
                 if h0 > 0 {
+                    if !encoder_only
+                        && allow_dspark_seed
+                        && (37..=39).contains(&lid)
+                        && let Some(ref dsp) = self.dspark
+                    {
+                        check_cuda(
+                            // SAFETY: `h_hc` and `dsp.main_hidden` are sized for `local_step_cap >= h0`;
+                            // extraction does not touch cuBLASLt's prequant activation buffer.
+                            unsafe {
+                                ffi::ds_extract_hc_mean_bf16(
+                                    self.scratch.h_hc.as_ptr(),
+                                    dsp.main_hidden.as_ptr().cast_mut(),
+                                    count_i32(lid - 37),
+                                    3,
+                                    count_i32(h0),
+                                    d,
+                                    hc,
+                                    s,
+                                )
+                            },
+                            "dp_attn_ag_dspark_extract_h0",
+                        )?;
+                    }
                     let _ = self.record_layer_attn_inner_slice(
                         lid,
                         0,
@@ -4378,6 +4602,42 @@ impl Gb300ModelRunner {
                     )?;
                 }
                 if h1 > 0 {
+                    if !encoder_only
+                        && allow_dspark_seed
+                        && (37..=39).contains(&lid)
+                        && let Some(ref dsp) = self.dspark
+                    {
+                        // SAFETY: `h0 + h1 == local_b <= local_step_cap`; `h_hc` holds `local_step_cap` rows.
+                        let h_src = unsafe {
+                            self.scratch
+                                .h_hc
+                                .as_ptr()
+                                .add(h0 * ds41::HC_MULT * ds41::HIDDEN_SIZE)
+                        };
+                        // SAFETY: `dsp.main_hidden` holds `local_step_cap` rows.
+                        let main_dst = unsafe {
+                            dsp.main_hidden
+                                .as_ptr()
+                                .cast_mut()
+                                .add(h0 * 3 * ds41::HIDDEN_SIZE)
+                        };
+                        check_cuda(
+                            // SAFETY: live device buffers sized for `h1` rows at offset `h0`.
+                            unsafe {
+                                ffi::ds_extract_hc_mean_bf16(
+                                    h_src,
+                                    main_dst,
+                                    count_i32(lid - 37),
+                                    3,
+                                    count_i32(h1),
+                                    d,
+                                    hc,
+                                    s,
+                                )
+                            },
+                            "dp_attn_ag_dspark_extract_h1",
+                        )?;
+                    }
                     let _ = self.record_layer_attn_inner_slice(
                         lid,
                         h0,
@@ -4387,7 +4647,7 @@ impl Gb300ModelRunner {
                         true,
                         true,
                         false,
-                        true,
+                        h0 > 0,
                         eff_max_ctx,
                         stream,
                         aux_st,
@@ -4434,6 +4694,10 @@ impl Gb300ModelRunner {
                     false,
                     stream,
                 )?;
+                if !encoder_only && allow_dspark_seed {
+                    dspark_seed_inflight |=
+                        self.record_dspark_seed_overlap_aux_2strip(h0, h1, stream, aux_st)?;
+                }
             }
         } else {
             for lid in 0..active_layers {
@@ -4648,6 +4912,103 @@ impl Gb300ModelRunner {
             }
         }
         Ok(())
+    }
+
+    /// Wave 58A: 2-strip overlapped Layer-39 `DSpark` KV seeding on `aux_stream` behind `lm_head`
+    /// for 2-wave strip-attention steps (`local_b = h0 + h1 <= local_step_cap = 2048`).
+    /// Each strip (`h0 <= 1024`, `h1 <= 1024`) reuses `dsp.main_x_raw` and `dsp.main_kv_raw`
+    /// (`max_batch = 1057`) with ZERO extra VRAM while keeping all 1,024 sequences' `DSpark`
+    /// sliding-window KV 100% synced at `C = 1,024 x K = 5` (`B_global = 6,144`) and `K = 7` (`8,192`)!
+    fn record_dspark_seed_overlap_aux_2strip(
+        &self,
+        h0: usize,
+        h1: usize,
+        stream: &CudaStream,
+        aux_stream: &CudaStream,
+    ) -> Result<bool> {
+        let Some(ref dsp) = self.dspark else {
+            return Ok(false);
+        };
+        let s0_ok = super::batch_size_overlaps_dspark_seed(h0);
+        let s1_ok = super::batch_size_overlaps_dspark_seed(h1);
+        if !s0_ok && !s1_ok {
+            return Ok(false);
+        }
+        let aux = aux_stream.raw();
+        let layer_stride_bytes =
+            self.scratch.max_batch * super::WINDOW_RING_CAP * super::WIN_KV_BYTES;
+        self.ev_fork_shared.record(stream)?;
+        self.ev_fork_shared.wait_on(aux_stream)?;
+        for (row_off, strip_b) in [(0usize, h0), (h0, h1)] {
+            if !super::batch_size_overlaps_dspark_seed(strip_b) {
+                continue;
+            }
+            // SAFETY: `dsp.main_hidden` holds `local_step_cap >= row_off + strip_b` rows.
+            let main_hidden_src =
+                unsafe { dsp.main_hidden.as_ptr().add(row_off * 3 * ds41::HIDDEN_SIZE) };
+            check_cuda(
+                // SAFETY: `main_hidden_src` and `dsp.main_x_raw` (`max_batch >= strip_b <= 1024`) are live.
+                unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
+                        main_hidden_src,
+                        dsp.main_proj.weight.as_ptr(),
+                        dsp.main_proj.scale_swizzled.as_ptr(),
+                        dsp.main_x_raw.as_ptr().cast_mut(),
+                        count_i32(strip_b),
+                        count_i32(dsp.main_proj.n),
+                        count_i32(dsp.main_proj.k),
+                        aux,
+                    )
+                },
+                "dp_dspark_main_proj_aux_2strip",
+            )?;
+            check_cuda(
+                // SAFETY: fused `RMSNorm(main_x_raw, main_norm)` + merged 3-layer `main_kv_proj`.
+                unsafe {
+                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_aux(
+                        dsp.main_x_raw.as_ptr(),
+                        dsp.main_norm.as_ptr(),
+                        dsp.main_kv_proj.weight.as_ptr(),
+                        dsp.main_kv_proj.scale_swizzled.as_ptr(),
+                        dsp.main_kv_raw.as_ptr().cast_mut(),
+                        count_i32(strip_b),
+                        count_i32(dsp.main_kv_proj.n),
+                        count_i32(dsp.main_kv_proj.k),
+                        ds41::RMS_NORM_EPS,
+                        aux,
+                    )
+                },
+                "dp_dspark_main_kv_proj_aux_2strip",
+            )?;
+            // SAFETY: `d_pos_ids` holds `local_step_cap >= row_off + strip_b` entries.
+            let pos_slice = unsafe { self.scratch.d_pos_ids.as_ptr().add(row_off) };
+            // SAFETY: `d_seq_slots` holds `local_step_cap >= row_off + strip_b` entries.
+            let slot_slice = unsafe { self.scratch.d_seq_slots.as_ptr().add(row_off) };
+            check_cuda(
+                // SAFETY: `dsp.window_kv` uses `layer_stride_bytes` keyed by `scratch.max_batch`.
+                unsafe {
+                    ffi::ds_kv_norm_rope_scatter_multi_layer_mxfp8(
+                        dsp.main_kv_raw.as_ptr(),
+                        dsp.main_kv_norm.as_ptr(),
+                        self.rope_cos_sin_sw.as_ptr(),
+                        pos_slice,
+                        slot_slice,
+                        dsp.window_kv.as_ptr().cast_mut(),
+                        layer_stride_bytes,
+                        count_i32(ds41::NUM_MTP_LAYERS),
+                        count_i32(super::WINDOW_RING_CAP),
+                        count_i32(strip_b),
+                        count_i32(ds41::HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
+                        ds41::RMS_NORM_EPS,
+                        aux,
+                    )
+                },
+                "dp_dspark_seed_kv_scatter_multi_aux_2strip",
+            )?;
+        }
+        self.ev_join_ffn.record(aux_stream)?;
+        Ok(true)
     }
 
     /// Local router gate + top-k + in-place MXFP8+routes pack for one DBO micro-batch slice.
@@ -5386,9 +5747,9 @@ impl Gb300ModelRunner {
         for r in 0..ep_n {
             let cnt = per_rank_indices[r].len();
             ensure!(
-                cnt <= self.scratch.max_batch,
-                "DP rank {r} received {cnt} tokens > local max_batch {}",
-                self.scratch.max_batch
+                cnt <= self.scratch.local_step_cap,
+                "DP rank {r} received {cnt} tokens > local_step_cap {}",
+                self.scratch.local_step_cap
             );
             rank_offsets[r] = cur_off;
             rank_counts[r] = count_i32(cnt);
@@ -5397,7 +5758,7 @@ impl Gb300ModelRunner {
         }
 
         let has_cold_uva = self.loaded_uva_experts > 0;
-        let real_local_cap = dp_max / ep_n;
+        let real_local_cap = (dp_max / ep_n).min(self.scratch.local_step_cap);
         let has_reserved_dummy_slot =
             self.scratch.max_batch > self.narrow_mirror_base + self.narrow_max_slots;
         let raw_use_dbo = dp_use_dbo(
@@ -5407,6 +5768,7 @@ impl Gb300ModelRunner {
             skip_lm_head,
             encoder_only,
             has_cold_uva,
+            self.scratch.local_step_cap,
         );
 
         // Wave 38A / Wave 39B: Mirrored-KV Narrow `TP=2/4` entry (capped by `SAGE_NARROW_TP_MAX_B`
@@ -5722,8 +6084,8 @@ impl Gb300ModelRunner {
         self.last_dp_step_seeded_dspark = self.dspark.is_some()
             && !encoder_only
             && !use_dbo
-            && max_exec_local <= 1024
-            && (skip_lm_head || exec_b_global <= 4096);
+            && max_exec_local <= self.scratch.local_step_cap
+            && (skip_lm_head || exec_b_global <= dp_max);
         let use_gc_dec = !use_dbo
             && !use_narrow_tp
             && dp_use_gc_decode(exec_b_global, ep_n, skip_lm_head, encoder_only, has_cold_uva);
@@ -5982,6 +6344,7 @@ impl Gb300ModelRunner {
                 // SM-partitioned CUDA Green Context Decode (`172 Compute SMs` + `16 Comm SMs`):
                 // Pre-warm plans on GC streams, launch eager step asynchronously, overlap 100% of
                 // Engram gather behind Layers 0..13, then capture the GC CUDA Graph!
+                let strip_limit = self.scratch.attn_strip_cap.min(1024);
                 let attn_ag_halves = dp_use_attn_ag_overlap(
                     exec_b_global,
                     &exec_rank_counts,
@@ -5989,10 +6352,11 @@ impl Gb300ModelRunner {
                     skip_lm_head,
                     encoder_only,
                     has_cold_uva,
+                    strip_limit,
                 )
                 .then(|| {
                     let (_, rc0, _, rc1) =
-                        dp_split_attn_ag_counts(&exec_rank_counts, ep_n, encoder_only);
+                        dp_split_attn_ag_counts(&exec_rank_counts, ep_n, encoder_only, strip_limit);
                     (idx_usize(rc0[0]), idx_usize(rc1[0]))
                 });
                 self.warm_dp_step_plans_synced(
@@ -6098,7 +6462,8 @@ impl Gb300ModelRunner {
                 exec_local_b0
             };
             let extra_dspark_b0 = if use_narrow_tp { exec_local_b0 } else { 0 };
-            let attn_ag_halves = (!use_narrow_tp
+            let strip_limit = self.scratch.attn_strip_cap.min(1024);
+            let use_attn_ag_r0 = !use_narrow_tp
                 && dp_use_attn_ag_overlap(
                     exec_b_global,
                     &exec_rank_counts,
@@ -6106,9 +6471,11 @@ impl Gb300ModelRunner {
                     skip_lm_head,
                     encoder_only,
                     has_cold_uva,
-                ))
-            .then(|| {
-                let (_, rc0, _, rc1) = dp_split_attn_ag_counts(&exec_rank_counts, ep_n, encoder_only);
+                    strip_limit,
+                );
+            let attn_ag_halves = use_attn_ag_r0.then(|| {
+                let (_, rc0, _, rc1) =
+                    dp_split_attn_ag_counts(&exec_rank_counts, ep_n, encoder_only, strip_limit);
                 (idx_usize(rc0[0]), idx_usize(rc1[0]))
             });
             self.warm_dp_step_plans_synced(
@@ -6129,6 +6496,7 @@ impl Gb300ModelRunner {
                 && self.ep_rank == 0
                 && !encoder_only
                 && !use_narrow_tp
+                && !use_attn_ag_r0
                 && single_owner_tp.is_none()
             {
                 let n_layers = self.layers.len();
@@ -8005,7 +8373,8 @@ impl Gb300ModelRunner {
             cmd.local_b
         };
         let extra_dspark_b = if cmd.narrow_tp { cmd.local_b } else { 0 };
-        let attn_ag_halves = (!cmd.narrow_tp
+        let strip_limit = self.scratch.attn_strip_cap.min(1024);
+        let use_attn_ag_w = !cmd.narrow_tp
             && dp_use_attn_ag_overlap(
                 cmd.b_global,
                 &cmd.rank_counts,
@@ -8013,10 +8382,11 @@ impl Gb300ModelRunner {
                 cmd.skip_lm_head,
                 cmd.encoder_only,
                 has_cold_uva,
-            ))
-        .then(|| {
+                strip_limit,
+            );
+        let attn_ag_halves = use_attn_ag_w.then(|| {
             let (_, rc0, _, rc1) =
-                dp_split_attn_ag_counts(&cmd.rank_counts, self.ep_size, cmd.encoder_only);
+                dp_split_attn_ag_counts(&cmd.rank_counts, self.ep_size, cmd.encoder_only, strip_limit);
             (idx_usize(rc0[self.ep_rank]), idx_usize(rc1[self.ep_rank]))
         });
         self.warm_dp_step_plans_synced(
@@ -8038,14 +8408,7 @@ impl Gb300ModelRunner {
             && !use_gc_dec
             && !cmd.encoder_only
             && !cmd.narrow_tp
-            && !dp_use_attn_ag_overlap(
-                cmd.b_global,
-                &cmd.rank_counts,
-                self.ep_size,
-                cmd.skip_lm_head,
-                cmd.encoder_only,
-                has_cold_uva,
-            )
+            && !use_attn_ag_w
             && cmd.b_global >= 128
         {
             let eff_max_ctx = dp_eff_max_ctx(cmd.ctx_bucket, self.scratch.max_seq_len);

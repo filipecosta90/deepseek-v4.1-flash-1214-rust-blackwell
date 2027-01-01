@@ -1350,7 +1350,29 @@ impl DsparkController {
             let draft_us = if k == 0 {
                 0.0
             } else {
-                self.estimated_dp_draft_us(max_rank_cnt.saturating_mul(k), k, ep_n)
+                // Wave 58C: `DSpark` always executes `block = 5` for `k <= 5` (`7` for `k <= 7`,
+                // `9` for `k <= 9`, `11` for `k <= 11`) and `observe_dp_draft_bucket` records at
+                // `max_rank_cnt * block`. Price `k` using its true measured `block` bucket when
+                // observed (falling back to the legacy `max_rank_cnt * k` bucket if pre-populated
+                // by tests, else analytic `block` cost) so `K = 1..3` never under-price `block = 5`!
+                let draft_block = if k > 9 {
+                    11
+                } else if k > 7 {
+                    9
+                } else if k > 5 {
+                    7
+                } else {
+                    5
+                };
+                let block_toks = max_rank_cnt.saturating_mul(draft_block);
+                let k_toks = max_rank_cnt.saturating_mul(k);
+                if let Some(med) = self.dp_draft_bucket_us[dp_bucket_idx(block_toks)].median() {
+                    med
+                } else if let Some(med) = self.dp_draft_bucket_us[dp_bucket_idx(k_toks)].median() {
+                    med
+                } else {
+                    self.estimated_dp_draft_us(block_toks, k, ep_n)
+                }
             };
             let exp_tok = self.expected_committed_tokens_for_cb(k, cb, is_stochastic);
             let tps = exp_tok / (verify_us + draft_us).max(1.0);
@@ -1434,10 +1456,11 @@ impl DsparkController {
                 }
             }
         }
-        // Wave 56A: On cold start for high-concurrency batches (`C = 257..=1024`, e.g. `C = 512`
-        // or `1024` stochastic), probe the largest legal `K <= 5` bucket (`K = 5` at `C = 512`,
-        // `K = 3` at `C = 1024`) once while it is unmeasured so the controller measures real GPU
-        // step time and full-depth acceptance instead of locking to `K = 0` or narrow `K = 1`.
+        // Wave 56A / 58A: On cold start for high-concurrency batches (`C = 257..=1024`, e.g.
+        // `C = 512` or `1024` stochastic), probe the largest legal `K <= 5` bucket (`K = 5` at
+        // `C = 1024` under Wave 58A `local_cap = 2048, scratch_max_batch = 8192` -> `local_b = 1536`,
+        // or `K = 3` under legacy `1024 / 4096`) once while it is unmeasured so the controller
+        // measures real GPU step time and full-depth acceptance instead of locking to `K = 0`.
         if nb > 256 && max_legal_k > 0 {
             let probe_k = CANDIDATES
                 .iter()
@@ -4064,6 +4087,52 @@ mod tests {
         assert_eq!(
             k_1024_meas, 3,
             "measured C=1024 with strong acceptance must select K=3, got {k_1024_meas}"
+        );
+    }
+
+    #[test]
+    fn wave58a_c1024_superbatch_probes_and_locks_k5() {
+        // Under Wave 58A Super-Batch (`local_cap = 2048`, `scratch_max_batch = 8192`), C=1024
+        // (`max_rank_cnt = 256`) fits K=5 (`local_b = 1536 <= 2048`, `b_global = 6144 <= 8192`)
+        // and MUST probe K=5 on cold start at both cb=0 and cb=1!
+        let mut ctrl_cb0 = DsparkController::new();
+        let k_cold_cb0 = ctrl_cb0.choose_dp_adaptive_dspark_k_capped(
+            1024, 256, 4, 2048, 8192, 0, true, true, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_cold_cb0, 5,
+            "Wave 58A cold-start C=1024 (local_cap=2048, global=8192, cb=0) must probe K=5, got {k_cold_cb0}"
+        );
+
+        let mut ctrl_cb1 = DsparkController::new();
+        let k_cold_cb1 = ctrl_cb1.choose_dp_adaptive_dspark_k_capped(
+            1024, 256, 4, 2048, 8192, 1, true, true, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_cold_cb1, 5,
+            "Wave 58A cold-start C=1024 (local_cap=2048, global=8192, cb=1) must probe K=5, got {k_cold_cb1}"
+        );
+
+        // With single-pass graphed draft (~6 ms) and weight-stationary Super-Batch MoE verify
+        // (~165 ms at local_b=1536 vs ~130 ms at local_b=1024) + strong acceptance, K=5 wins!
+        for _ in 0..3 {
+            ctrl_cb0.observe_dp_step_bucket(256, 0, 60_000.0);
+            ctrl_cb0.observe_dp_step_bucket(512, 0, 88_000.0);
+            ctrl_cb0.observe_dp_step_bucket(768, 0, 110_000.0);
+            ctrl_cb0.observe_dp_step_bucket(1024, 0, 130_000.0);
+            ctrl_cb0.observe_dp_step_bucket(1536, 0, 165_000.0);
+            ctrl_cb0.observe_dp_draft_bucket(1280, 6_000.0);
+            ctrl_cb0.observe_dp_draft_bucket(768, 5_500.0);
+        }
+        for _ in 0..8 {
+            ctrl_cb0.observe_dp_batch_acceptance(5, &[5, 5, 5, 4, 4, 5], true);
+        }
+        let k_meas = ctrl_cb0.choose_dp_adaptive_dspark_k_capped(
+            1024, 256, 4, 2048, 8192, 0, true, true, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_meas, 5,
+            "Wave 58A measured C=1024 with strong acceptance and 6ms single-pass draft must select K=5, got {k_meas}"
         );
     }
 }

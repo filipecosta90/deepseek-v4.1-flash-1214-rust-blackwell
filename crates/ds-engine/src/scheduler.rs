@@ -502,15 +502,16 @@ fn can_defer_plain_decode_seq(seq: &ActiveSeq, tok: u32) -> bool {
         && !seq.tx.is_disconnected()
 }
 
-/// Choose the DP-Attention batched DSpark draft depth `k` (`5` up to `C=512`, stepping down
-/// to `3` for `C=513..=1024` or tight rank/scratch budgets so `C * (k + 1) <= scratch_max_batch`
-/// and per-rank tokens `<= local_max_batch`).
+/// Choose the DP-Attention batched `DSpark` draft depth `k` (`7` for low-C `nb <= 32`, `5` up to
+/// `C=1024` under Wave 58A `dp_max_global_b = 8192 / local_step_cap = 2048`, stepping down to `3`
+/// on tight legacy `4096 / 1024` scratch budgets so `C * (k + 1) <= scratch_max_batch` and
+/// per-rank tokens `<= local_step_cap`).
 #[inline]
 fn choose_dp_batched_dspark_k(
     nb: usize,
     max_rank_cnt: usize,
     ep_n: usize,
-    local_max_batch: usize,
+    local_step_cap: usize,
     scratch_max_batch: usize,
     max_batch_streams: usize,
 ) -> Option<usize> {
@@ -524,15 +525,12 @@ fn choose_dp_batched_dspark_k(
     if nb <= 32
         && crate::dspark_control::dspark_max_k_env() >= 7
         && nb.saturating_mul(8) <= scratch_max_batch
-        && max_rank_cnt <= local_max_batch / 8
+        && max_rank_cnt <= local_step_cap / 8
     {
         Some(7)
-    } else if nb <= 512
-        && nb.saturating_mul(6) <= scratch_max_batch
-        && max_rank_cnt <= local_max_batch / 6
-    {
+    } else if nb.saturating_mul(6) <= scratch_max_batch && max_rank_cnt <= local_step_cap / 6 {
         Some(5)
-    } else if nb.saturating_mul(4) <= scratch_max_batch && max_rank_cnt <= local_max_batch / 4 {
+    } else if nb.saturating_mul(4) <= scratch_max_batch && max_rank_cnt <= local_step_cap / 4 {
         Some(3)
     } else {
         None
@@ -1641,13 +1639,15 @@ impl EngineHandle {
                     max_batch,
                     &mut on_phase,
                 )?;
-                if max_batch > r.scratch_max_batch() {
+                let slot_cap = r.max_global_slots();
+                if max_batch > slot_cap {
                     tracing::warn!(
                         requested = max_batch,
-                        runner_capacity = r.scratch_max_batch(),
-                        "Clamping max_num_seqs to VRAM-sized runner capacity for this GPU count"
+                        runner_slot_capacity = slot_cap,
+                        step_token_capacity = r.scratch_max_batch(),
+                        "Clamping max_num_seqs to VRAM-sized runner slot capacity for this GPU count"
                     );
-                    max_batch = r.scratch_max_batch();
+                    max_batch = slot_cap;
                 }
                 on_phase("Warming SM103 B=1..16 real-KV + Engram CUDA Graphs");
                 r.warmup_real_b1()?;
@@ -2396,10 +2396,12 @@ impl EngineHandle {
                                                         let seeded_this_step = r.has_dspark()
                                                             && r.dp_attn_enabled()
                                                             && r.last_dp_step_seeded_dspark()
-                                                            && nb < 2048
-                                                            && crate::model::batch_size_overlaps_dspark_seed(
-                                                                max_local_align,
-                                                            );
+                                                            && max_local_align <= r.local_step_cap()
+                                                            && (r.local_step_cap() > 1024
+                                                                || (nb < 2048
+                                                                    && crate::model::batch_size_overlaps_dspark_seed(
+                                                                        max_local_align,
+                                                                    )));
                                                         for (bi, &idx) in
                                                             odd_align_indices.iter().enumerate()
                                                         {
@@ -2649,11 +2651,14 @@ impl EngineHandle {
                                             ep_n,
                                             dp_prefill_max_b(),
                                         );
-                                        // Keep 40-layer DSpark-eligible packed prefills (`<= 1024`
-                                        // seqs) strictly below the `b_global >= 2048` DBO threshold
-                                        // so Layer 39 always overlaps `dspark_seed_kv` on `aux_stream`!
-                                        // (21-layer YOCO `encoder_only` cold prefill stays at full 8,192.)
+                                        // Wave 58C: When Wave 58A Super-Batch (`local_step_cap > 1024`)
+                                        // is active, 2-wave strip-attention + 2-strip overlapped
+                                        // `dspark_seed_kv` runs up to `dp_max_global_b = 8,192` with
+                                        // 1x MoE weight reads and 100% DSpark KV sync! On legacy
+                                        // `local_step_cap <= 1024`, keep packed prefills `< 2,048`
+                                        // below the DBO threshold so Layer 39 seeds `DSpark` KV.
                                         let prefill_global_cap = if r.has_dspark()
+                                            && r.local_step_cap() <= 1024
                                             && pack_indices.len() <= 1024
                                         {
                                             raw_prefill_global_cap.min(2_040)
@@ -2879,10 +2884,12 @@ impl EngineHandle {
                                                     let seeded_this_step = r.has_dspark()
                                                         && r.dp_attn_enabled()
                                                         && r.last_dp_step_seeded_dspark()
-                                                        && plan.total_tokens < 2048
-                                                        && crate::model::batch_size_overlaps_dspark_seed(
-                                                            plan.max_local_tokens,
-                                                        );
+                                                        && plan.max_local_tokens <= r.local_step_cap()
+                                                        && (r.local_step_cap() > 1024
+                                                            || (plan.total_tokens < 2048
+                                                                && crate::model::batch_size_overlaps_dspark_seed(
+                                                                    plan.max_local_tokens,
+                                                                )));
                                                     for (pi, c) in
                                                         plan.prefill_chunks.iter().enumerate()
                                                     {
@@ -2945,7 +2952,11 @@ impl EngineHandle {
                                                         seq.engram_hist[2] = cid;
                                                         seq.pos += 1;
                                                         slot_dspark_win[slot_u].on_decode_step(
-                                                            plan.max_local_tokens,
+                                                            if seeded_this_step {
+                                                                plan.max_local_tokens.min(1024)
+                                                            } else {
+                                                                plan.max_local_tokens
+                                                            },
                                                             1,
                                                             decode_dspark_avail,
                                                         );
@@ -3927,7 +3938,7 @@ impl EngineHandle {
                                             spec.len(),
                                             max_rank_cnt,
                                             ep_n,
-                                            r.local_max_batch(),
+                                            r.local_step_cap(),
                                             r.scratch_max_batch(),
                                             crate::model::DSPARK_MAX_BATCH_STREAMS,
                                         )
@@ -4346,7 +4357,7 @@ impl EngineHandle {
                                     let batch_res = {
                                         let active_ref = &active;
                                         let corpora_ref = &fleet_corpora;
-                                        r.forward_real_dspark_decode_batch_with_chain(
+                                        r.forward_real_dspark_decode_batch_superbatch_with_chain(
                                             &mut batch_items,
                                             batch_avail,
                                             |lane_idx, draft_prefix, k_cap, temp| {
@@ -8124,7 +8135,7 @@ mod tests {
 
     #[test]
     fn dp_batched_dspark_k_scales_to_1024_streams_with_k5_to_k3_stepdown() {
-        // 4-GPU DP=4 (`local_max_batch = 1024`, `scratch_max_batch = 4096`, `max_streams = 1024`).
+        // Legacy 4-GPU DP=4 (`local_step_cap = 1024`, `scratch_max_batch = 4096`, `max_streams = 1024`).
         assert_eq!(
             choose_dp_batched_dspark_k(256, 64, 4, 1024, 4096, 1024),
             Some(5),
@@ -8136,9 +8147,14 @@ mod tests {
             "C=512 uses full k=5 (512 * 6 = 3072 <= 4096)"
         );
         assert_eq!(
-            choose_dp_batched_dspark_k(513, 129, 4, 1024, 4096, 1024),
+            choose_dp_batched_dspark_k(682, 170, 4, 1024, 4096, 1024),
+            Some(5),
+            "C=682 fits k=5 in 4096 scratch (682 * 6 = 4092 <= 4096, 170 <= 1024/6)"
+        );
+        assert_eq!(
+            choose_dp_batched_dspark_k(683, 171, 4, 1024, 4096, 1024),
             Some(3),
-            "C=513 steps down cleanly to k=3"
+            "C=683 steps down cleanly to k=3 when 683 * 6 > 4096"
         );
         assert_eq!(
             choose_dp_batched_dspark_k(1024, 256, 4, 1024, 4096, 1024),
@@ -8155,6 +8171,13 @@ mod tests {
             choose_dp_batched_dspark_k(512, 180, 4, 1024, 4096, 1024),
             Some(3),
             "rank imbalance between local/6 and local/4 steps down to k=3"
+        );
+        // Wave 58A Super-Batch 4-GPU DP=4 (`local_step_cap = 2048`, `scratch_max_batch = 8192`):
+        // C=1024 unlocks full K=5 (`1024 * 6 = 6144 <= 8192`, `256 <= 2048 / 6 = 341`)!
+        assert_eq!(
+            choose_dp_batched_dspark_k(1024, 256, 4, 2048, 8192, 1024),
+            Some(5),
+            "Wave 58A: C=1024 with scratch_max_batch=8192 and local_step_cap=2048 must select Some(5)"
         );
     }
 

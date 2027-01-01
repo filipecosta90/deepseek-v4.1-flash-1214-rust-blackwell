@@ -1553,6 +1553,39 @@ int ds_moe_prefill_mxfp4_forward_mode(
     float swiglu_limit,
     int nvf4_mode,
     ds_stream_t stream);
+// Wave 58B: In-Register 16-Point Walsh-Hadamard (WHT-16) Rotated W4A4 (NVFP4 x NVFP4) MoE
+int ds_mxfp4_to_wht16_nvfp4_sm120(
+    const uint8_t* src_mxfp4,
+    const uint8_t* src_ue8m0,
+    uint8_t* dst_nvfp4,
+    uint8_t* dst_ue4m3,
+    int n,
+    int k,
+    ds_stream_t stream);
+int ds_bf16_to_wht16_nvfp4_sm120(
+    const uint16_t* a_bf16,
+    uint8_t* dst_nvfp4,
+    uint8_t* dst_ue4m3,
+    int m,
+    int k,
+    ds_stream_t stream);
+int ds_moe_prefill_wht16_nvfp4_forward(
+    const uint16_t* a_bf16,
+    const DsMxfp4ExpertPtrs* experts,
+    const uint64_t* hbm_mask,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* a_f16_ws,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int32_t* group_ws,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream);
 int ds_moe_pack_bf16_to_mxfp8_routes(
     const uint16_t* a_bf16,
     const int32_t* moe_indices,
